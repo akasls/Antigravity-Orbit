@@ -924,16 +924,19 @@
         <div class="oauth-step-box">
           <div class="oauth-step-header">
             <span class="oauth-step-badge">1</span>
-            <span>浏览器快捷授权 (自动回调)</span>
+            <span>复制授权链接，自行在浏览器或无痕窗口打开登录</span>
           </div>
+          <textarea id="oauth-auth-url-box" class="prompt-textarea" style="height: 76px; border: 1px solid var(--border-card); border-radius: var(--radius-sm); font-size: 11px; margin: 4px 0 6px; resize: none;" readonly placeholder="正在生成 Google 授权链接..."></textarea>
           <div style="display: flex; gap: 8px;">
-            <button class="btn btn-primary btn-sm" id="btn-start-oauth-browser" style="flex: 1;">
-              <svg style="width: 13px; height: 13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24"/><path d="m14.83 9.17 4.24-4.24"/><path d="m14.83 14.83 4.24 4.24"/><path d="m9.17 14.83-4.24 4.24"/></svg>
-              <span>打开浏览器登录 Google</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-oauth-url" onclick="handleCopyOAuthUrl()" style="flex: 1;">
+              <span>复制授权链接</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-start-oauth-browser">
+              <span>刷新链接</span>
             </button>
           </div>
           <div class="oauth-status-box" id="oauth-status-text">
-            <span>点击上方按钮将在系统默认浏览器打开授权页</span>
+            <span>正在生成授权链接并启动本地回调监听...</span>
           </div>
         </div>
 

@@ -682,8 +682,8 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "message": f"删除账号失败: {e}"}
 
-    def start_oauth_login(self, open_browser: bool = True) -> dict:
-        """启动 Google OAuth 网页授权流程并尝试唤起浏览器"""
+    def start_oauth_login(self, open_browser: bool = False) -> dict:
+        """启动 Google OAuth 网页授权监听并返回授权 URL (默认不自动打开浏览器，由用户自行复制打开)"""
         try:
             res = self._account_mgr.start_oauth_login(port=51121)
             auth_url = res.get("auth_url")

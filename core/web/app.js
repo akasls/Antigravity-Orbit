@@ -1560,13 +1560,17 @@ function handleOpenOAuthModal() {
   const statusBox = document.getElementById('oauth-status-text');
   const codeInput = document.getElementById('input-oauth-code');
   const nameInput = document.getElementById('input-oauth-name');
+  const urlBox = document.getElementById('oauth-auth-url-box');
   if (codeInput) codeInput.value = '';
   if (nameInput) nameInput.value = '';
+  if (urlBox) urlBox.value = '';
   if (statusBox) {
     statusBox.className = 'oauth-status-box';
-    statusBox.innerHTML = '点击上方按钮将在系统默认浏览器打开授权页';
+    statusBox.innerHTML = '正在生成 Google 授权链接并启动本地回调监听...';
   }
   if (modal) modal.classList.add('active');
+  // 打开弹窗时自动生成授权链接并启动本地回调监听，不自动打开浏览器
+  handleStartOAuthBrowser();
 }
 
 function handleCloseOAuthModal() {
@@ -1581,29 +1585,54 @@ function handleCloseOAuthModal() {
   }
 }
 
+function handleCopyOAuthUrl() {
+  const urlBox = document.getElementById('oauth-auth-url-box');
+  const url = (urlBox ? urlBox.value : '').trim();
+  if (!url) {
+    showToast("授权链接尚未生成，请点击「刷新链接」", "warning");
+    return;
+  }
+  navigator.clipboard.writeText(url).then(() => {
+    showToast("Google 授权链接已复制到剪贴板，请在浏览器打开登录", "success");
+  }).catch(() => {
+    urlBox.select();
+    document.execCommand('copy');
+    showToast("Google 授权链接已复制", "success");
+  });
+}
+
 async function handleStartOAuthBrowser() {
   if (!window.pywebview || !window.pywebview.api) {
-    showToast("当前运行于演示模式，无法打开系统浏览器", "warning");
+    showToast("当前运行于演示模式，无法生成授权链接", "warning");
     return;
   }
 
   const statusBox = document.getElementById('oauth-status-text');
+  const urlBox = document.getElementById('oauth-auth-url-box');
   if (statusBox) {
     statusBox.className = 'oauth-status-box active';
-    statusBox.innerHTML = '<span class="status-dot-pulse"></span> 浏览器已唤起，等待网页端登录回调 (127.0.0.1:51121)...';
+    statusBox.innerHTML = '<span class="status-dot-pulse"></span> 正在生成授权链接...';
   }
 
-  showToast("正在启动授权并打开系统默认浏览器...", "warning");
   try {
-    const res = await window.pywebview.api.start_oauth_login(true);
+    const res = await window.pywebview.api.start_oauth_login(false);
     if (res && res.success) {
+      if (urlBox) urlBox.value = res.auth_url || '';
+      if (statusBox) {
+        statusBox.className = 'oauth-status-box active';
+        statusBox.innerHTML = '<span class="status-dot-pulse"></span> 链接已就绪，请复制后自行打开浏览器登录，完成后将自动回调绑定 (127.0.0.1:51121)...';
+      }
       if (oauthPollTimer) clearInterval(oauthPollTimer);
       oauthPollTimer = setInterval(pollOAuthStatus, 1200);
     } else {
-      showToast(res ? res.message : "启动授权失败", "error");
+      if (statusBox) {
+        statusBox.className = 'oauth-status-box';
+        statusBox.innerHTML = `✕ 生成授权链接失败: ${res ? res.message : '未知错误'}`;
+      }
+      showToast(res ? res.message : "生成授权链接失败", "error");
     }
   } catch (e) {
-    showToast("启动授权异常: " + e, "error");
+    showToast("生成授权链接异常: " + e, "error");
   }
 }
 
