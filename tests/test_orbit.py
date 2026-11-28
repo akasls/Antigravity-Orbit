@@ -1746,6 +1746,86 @@ console.log('OK_EMBED');
                 zdata = json.loads(zf.read("antigravity-demo@example.com.json").decode("utf-8"))
                 self.assertEqual(zdata["email"], "demo@example.com")
 
+    def test_account_scheduling_resilience_and_concurrency(self):
+        """深度测试账号池调度容错：失效候选自动顺延、并发刷新删号不复活、全局冷却防乒乓、2.36.0 StoredToken 字段保留及待重载单次执行"""
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc_a",
+                "accounts": [
+                    {"id": "acc_a", "email": "a@example.com", "token": {"refresh_token": "rt_a", "access_token": "at_a", "auth_method": "consumer"}, "quota": {"status": "HEALTHY", "five_hour_percent": 5, "weekly_percent": 90}},
+                    {"id": "acc_b", "email": "b_revoked@example.com", "token": {"refresh_token": "rt_b", "access_token": "at_b", "auth_method": "consumer"}, "quota": {"status": "HEALTHY", "five_hour_percent": 95, "weekly_percent": 95}},
+                    {"id": "acc_c", "email": "c_healthy@example.com", "token": {"refresh_token": "rt_c", "access_token": "at_c", "auth_method": "consumer"}, "quota": {"status": "HEALTHY", "five_hour_percent": 80, "weekly_percent": 90}},
+                    {"id": "acc_d", "email": "d_error@example.com", "token": {"refresh_token": "rt_d", "access_token": "at_d", "auth_method": "consumer"}, "quota": {"status": "ERROR", "five_hour_percent": 100, "weekly_percent": 100}},
+                ],
+            }
+            mgr.save_pool()
+
+            # 1. 验证 ERROR 状态账号被严格排除
+            ranked = mgr.get_ranked_healthy_accounts(exclude_account_id="acc_a")
+            self.assertEqual([a["id"] for a in ranked], ["acc_b", "acc_c"])
+
+            # 2. 验证首选候选 acc_b 凭据已吊销 (invalid_grant) 时：绝不写入死凭据，标记 acc_b EXPIRED，并自动顺延切换至 acc_c！
+            written_payloads = []
+            def fake_refresh(rf, **kwargs):
+                if rf == "rt_b":
+                    return False, None, "Token 刷新失败: Token 已失效、过期或被 Google 吊销 (invalid_grant)"
+                return True, {"access_token": "at_c_fresh", "expires_in": 3599, "id_token": "id_c"}, "OK"
+
+            AccountPoolManager._last_auto_switch_ts = 0.0
+            with patch.object(mgr, "refresh_google_token", side_effect=fake_refresh), \
+                 patch.object(mgr, "read_system_credential", return_value=(True, {"writer_id": "wid-123", "aicode_scope_sign_out_attempted_at": 1700000000}, "OK")), \
+                 patch.object(mgr, "write_system_credential", side_effect=lambda p: (written_payloads.append(p) or (True, "OK"))), \
+                 patch.object(LocalizationManager, "is_running", return_value=True), \
+                 patch.object(LocalizationManager, "reload_language_server", return_value=(True, "内存热切换成功")):
+                ok, new_acc, msg = mgr.auto_switch_on_low_quota(threshold_pct=10.0, force=True, respect_cooldown=True, cooldown_sec=60.0)
+                self.assertTrue(ok, msg)
+                self.assertEqual(new_acc["id"], "acc_c")
+                self.assertEqual(len(written_payloads), 1)
+                self.assertEqual(written_payloads[0]["id_token_email"], "c_healthy@example.com")
+                self.assertEqual(written_payloads[0]["writer_id"], "wid-123")
+                self.assertEqual(written_payloads[0]["aicode_scope_sign_out_attempted_at"], 1700000000)
+
+                # acc_b 必须已被标记为 EXPIRED，acc_a 必须已被标记为 EXHAUSTED
+                mgr.load_pool()
+                acc_map = {a["id"]: a for a in mgr._pool_cache["accounts"]}
+                self.assertEqual(acc_map["acc_b"]["quota"]["status"], "EXPIRED")
+                self.assertEqual(acc_map["acc_a"]["quota"]["status"], "EXHAUSTED")
+
+                # 3. 验证全局冷却防乒乓：紧接着再次触发自动切号必须被冷却拦截
+                ok2, _, msg2 = mgr.auto_switch_on_low_quota(threshold_pct=10.0, force=True, respect_cooldown=True, cooldown_sec=60.0)
+                self.assertFalse(ok2)
+                self.assertIn("冷却", msg2)
+
+            # 4. 验证并发刷新期间删除账号绝不复活已删账号
+            def slow_quota(at):
+                mgr.delete_account("acc_d")
+                return {"status": "HEALTHY", "five_hour_percent": 85, "weekly_percent": 90}
+
+            with patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "at_x", "expires_in": 3599}, "OK")), \
+                 patch.object(mgr, "fetch_account_quota_data", side_effect=slow_quota):
+                mgr.refresh_all_quotas(interval_sec=0.0)
+            mgr.load_pool()
+            self.assertNotIn("acc_d", [a["id"] for a in mgr._pool_cache["accounts"]])
+
+            # 5. 验证双线程并发 execute_pending_reload_if_idle 仅执行一次重载
+            AccountPoolManager.set_pending_reload(True, email="c_healthy@example.com")
+            reload_calls = []
+            with patch.object(LocalizationManager, "is_running", return_value=True), \
+                 patch.object(LocalizationManager, "is_any_task_running", return_value=False), \
+                 patch.object(LocalizationManager, "reload_language_server", side_effect=lambda: (reload_calls.append(1) or (True, "OK"))):
+                t1 = threading.Thread(target=AccountPoolManager.execute_pending_reload_if_idle)
+                t2 = threading.Thread(target=AccountPoolManager.execute_pending_reload_if_idle)
+                t1.start(); t2.start(); t1.join(); t2.join()
+            self.assertEqual(len(reload_calls), 1)
+            self.assertFalse(AccountPoolManager.has_pending_reload())
+
 
 if __name__ == "__main__":
     unittest.main()

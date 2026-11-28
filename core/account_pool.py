@@ -298,6 +298,30 @@ class AccountPoolManager:
         except Exception:
             return False
 
+    _pending_reload_exec_lock = threading.Lock()
+    _switch_lock = threading.RLock()
+    _last_auto_switch_ts: float = 0.0
+
+    @classmethod
+    def execute_pending_reload_if_idle(cls) -> Tuple[bool, str]:
+        """线程安全地执行一次待重载接力（防止 monitor 与 watcher 双线程并发重复重载）"""
+        if not cls._pending_reload_exec_lock.acquire(blocking=False):
+            return False, "重载接力已在执行中"
+        try:
+            if not cls.has_pending_reload():
+                return False, "无待重载任务"
+            from core.localization import LocalizationManager
+            if not LocalizationManager.is_running():
+                cls.set_pending_reload(False)
+                return False, "反重力未运行"
+            if LocalizationManager.is_any_task_running():
+                return False, "任务仍在执行中"
+            r_ok, r_desc = LocalizationManager.reload_language_server()
+            cls.set_pending_reload(False)
+            return r_ok, r_desc
+        finally:
+            cls._pending_reload_exec_lock.release()
+
     @classmethod
     def _start_pending_reload_watcher(cls):
         """启动后台线程监听正在运行的长任务，一旦长任务结束进入空闲状态，立即执行免重启平滑重载"""
@@ -316,16 +340,13 @@ class AccountPoolManager:
                     time.sleep(1.5)
                     if not cls.has_pending_reload():
                         break
-                    # 若反重力未运行，直接重置
                     if not LocalizationManager.is_running():
                         cls.set_pending_reload(False)
                         break
-                    # 探测当前是否有活跃长任务在执行
                     if not LocalizationManager.is_any_task_running():
-                        # 长任务已彻底完成并回到 IDLE 状态，安全执行平滑热重载
-                        r_ok, r_desc = LocalizationManager.reload_language_server()
-                        cls.set_pending_reload(False)
-                        Logger.log(f"【零中断长任务接力】长任务已完成，后台会话已平滑热重载新账号生效: {r_desc}")
+                        r_ok, r_desc = cls.execute_pending_reload_if_idle()
+                        if r_ok or "已" in r_desc:
+                            Logger.log(f"【零中断长任务接力】长任务已完成，后台会话已平滑热重载新账号生效: {r_desc}")
                         break
             except Exception:
                 pass
@@ -456,11 +477,12 @@ class AccountPoolManager:
                     custom = cfg.get("customization", {})
                     if custom.get("auto_switch_on_low_quota", True):
                         thresh = float(custom.get("low_quota_threshold_pct", 10))
+                        cooldown = float(custom.get("auto_switch_cooldown_sec", 60))
                         active_id = self.get_active_account_id()
                         if active_id:
                             curr_acc = next((a for a in self._pool_cache.get("accounts", []) if a.get("id") == active_id), None)
                             if curr_acc and self.get_account_quota_pct(curr_acc) <= thresh:
-                                self.auto_switch_on_low_quota(threshold_pct=thresh)
+                                self.auto_switch_on_low_quota(threshold_pct=thresh, respect_cooldown=True, cooldown_sec=cooldown)
                 except Exception:
                     pass
                 time.sleep(45)
@@ -1631,126 +1653,173 @@ class AccountPoolManager:
                 })
         return cockpit_list
 
+    def _update_account_fields_locked(
+        self,
+        account_id: str,
+        token_updates: Optional[Dict[str, Any]] = None,
+        quota: Optional[Dict[str, Any]] = None,
+        last_used: Optional[int] = None,
+        set_active: bool = False
+    ) -> bool:
+        """在原子锁内重新加载最新账号池并仅更新指定账号字段，绝不覆盖并发删除/新增的账号"""
+        with self._pool_io_lock:
+            self.load_pool()
+            target = next((a for a in self._pool_cache.get("accounts", []) if a.get("id") == account_id), None)
+            if target is None:
+                return False
+            if token_updates:
+                target.setdefault("token", {}).update(token_updates)
+            if quota is not None:
+                target["quota"] = quota
+            if last_used is not None:
+                target["last_used"] = last_used
+            if set_active:
+                self._pool_cache["active_account_id"] = account_id
+            self.save_pool()
+            return True
+
     def switch_account(self, account_id: str, reload_session: bool = True, force_reload: bool = False) -> Tuple[bool, str]:
-        """一键极速切换到目标账号 (支持内存零中断热重载与长任务保护)"""
-        self.load_pool()
-        target_acc = None
-        for acc in self._pool_cache.get("accounts", []):
-            if acc.get("id") == account_id:
-                target_acc = acc
-                break
+        """一键极速切换到目标账号 (支持内存零中断热重载、失效凭据拦截与长任务保护)"""
+        with self._switch_lock:
+            self.load_pool()
+            target_acc = None
+            for acc in self._pool_cache.get("accounts", []):
+                if acc.get("id") == account_id:
+                    target_acc = acc
+                    break
 
-        if not target_acc:
-            return False, f"未找到指定账号 (ID: {account_id})"
+            if not target_acc:
+                return False, f"未找到指定账号 (ID: {account_id})"
 
-        token_data = target_acc.get("token", {})
-        refresh_token = token_data.get("refresh_token")
-        cid = token_data.get("client_id")
-        csec = token_data.get("client_secret")
+            token_data = dict(target_acc.get("token", {}) or {})
+            refresh_token = token_data.get("refresh_token")
+            cid = token_data.get("client_id")
+            csec = token_data.get("client_secret")
 
-        # 校验并刷新 token 保证切换后处于可用状态，且包含最新 id_token 与未来 expiry
-        if refresh_token:
-            ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token, client_id=cid, client_secret=csec)
-            if ref_ok and ref_data:
-                token_data["access_token"] = ref_data.get("access_token") or token_data.get("access_token")
-                token_data["expiry"] = _compute_token_expiry(ref_data.get("expires_in", 3599))
-                if ref_data.get("id_token"):
-                    token_data["id_token"] = ref_data["id_token"]
-                if ref_data.get("_used_client_id"):
-                    token_data["client_id"] = ref_data["_used_client_id"]
-                    token_data["client_secret"] = ref_data.get("_used_client_secret", "")
+            # 校验并刷新 token 保证切换后处于可用状态，且包含最新 id_token 与未来 expiry
+            if refresh_token:
+                ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token, client_id=cid, client_secret=csec)
+                if ref_ok and ref_data:
+                    token_data["access_token"] = ref_data.get("access_token") or token_data.get("access_token")
+                    token_data["expiry"] = _compute_token_expiry(ref_data.get("expires_in", 3599))
+                    if ref_data.get("id_token"):
+                        token_data["id_token"] = ref_data["id_token"]
+                    if ref_data.get("_used_client_id"):
+                        token_data["client_id"] = ref_data["_used_client_id"]
+                        token_data["client_secret"] = ref_data.get("_used_client_secret", "")
+                elif "invalid_grant" in (ref_msg or "").lower() or "已失效" in (ref_msg or ""):
+                    # 严格拦截已吊销/失效凭据，绝不把失效 Token 写入 Windows 凭据管理器破坏当前登录态！
+                    expired_quota = {
+                        "subscription_tier": target_acc.get("quota", {}).get("subscription_tier", "FREE"),
+                        "tier_display": target_acc.get("quota", {}).get("tier_display", "Free"),
+                        "five_hour_percent": 0,
+                        "weekly_percent": 0,
+                        "claude_5h_percent": 0,
+                        "claude_weekly_percent": 0,
+                        "gemini_5h_percent": 0,
+                        "gemini_weekly_percent": 0,
+                        "models": {},
+                        "status": "EXPIRED",
+                        "error": f"授权凭据已失效 ({ref_msg})",
+                        "last_refreshed": int(time.time()),
+                    }
+                    self._update_account_fields_locked(account_id, quota=expired_quota)
+                    return False, f"切换中止：{target_acc.get('email')} 授权凭据已失效 ({ref_msg})"
 
-        access_token = token_data.get("access_token")
-        expiry = token_data.get("expiry")
-        if not expiry:
-            expiry = _compute_token_expiry(3599)
-        else:
-            try:
-                dt_exp = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
-                if dt_exp <= datetime.now(timezone.utc):
-                    expiry = _compute_token_expiry(3599)
-            except Exception:
+            access_token = token_data.get("access_token")
+            expiry = token_data.get("expiry")
+            if not expiry:
                 expiry = _compute_token_expiry(3599)
+            else:
+                try:
+                    dt_exp = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+                    if dt_exp <= datetime.now(timezone.utc):
+                        expiry = _compute_token_expiry(3599)
+                except Exception:
+                    expiry = _compute_token_expiry(3599)
 
-        auth_method = token_data.get("auth_method", "consumer")
-        if auth_method not in ("consumer", "gcp"):
-            auth_method = "consumer"
+            auth_method = token_data.get("auth_method", "consumer")
+            if auth_method not in ("consumer", "gcp"):
+                auth_method = "consumer"
 
-        tok_payload: Dict[str, Any] = {
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "refresh_token": refresh_token,
-            "expiry": expiry,
-            "expires_in": 3599,
-        }
-        if token_data.get("id_token"):
-            tok_payload["id_token"] = token_data["id_token"]
+            tok_payload: Dict[str, Any] = {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "refresh_token": refresh_token,
+                "expiry": expiry,
+                "expires_in": 3599,
+            }
+            if token_data.get("id_token"):
+                tok_payload["id_token"] = token_data["id_token"]
 
-        # 构建 Windows Credential Manager 目标载荷 (严格匹配 Antigravity 2.36+ StoredToken 结构)
-        # 保留或填充 writer_id 与 aicode_scope_sign_out_attempted_at，防止 2.36+ 重启时触发强制登出重授权
-        existing_writer_id = ""
-        existing_signout_ts = 0
-        try:
-            has_old, old_cred, _ = self.read_system_credential()
-            if has_old and isinstance(old_cred, dict):
-                existing_writer_id = old_cred.get("writer_id") or ""
-                existing_signout_ts = int(old_cred.get("aicode_scope_sign_out_attempted_at") or 0)
-        except Exception:
-            pass
-
-        payload: Dict[str, Any] = {
-            "token": tok_payload,
-            "auth_method": auth_method,
-            "aicode_scope_sign_out_attempted_at": existing_signout_ts or int(time.time()),
-        }
-        if existing_writer_id:
-            payload["writer_id"] = existing_writer_id
-        target_email = (target_acc.get("email") or "").strip()
-        if "@" in target_email:
-            payload["id_token_email"] = target_email
-
-        # 写入系统凭据管理器
-        w_ok, w_msg = self.write_system_credential(payload)
-        if not w_ok:
-            return False, f"切换失败: {w_msg}"
-
-        self._pool_cache["active_account_id"] = account_id
-        target_acc["last_used"] = int(time.time())
-        self.save_pool()
-
-        reload_msg = ""
-        if reload_session:
+            # 构建 Windows Credential Manager 目标载荷 (严格匹配 Antigravity 2.36+ StoredToken 结构)
+            # 保留或填充 writer_id 与 aicode_scope_sign_out_attempted_at，防止 2.36+ 重启时触发强制登出重授权
+            existing_writer_id = ""
+            existing_signout_ts = 0
             try:
-                from core.localization import LocalizationManager
-                if LocalizationManager.is_running():
-                    r_ok, r_desc = LocalizationManager.reload_language_server(
-                        force=force_reload,
-                        expected_email=target_acc.get("email", ""),
-                    )
-                    if r_ok:
-                        self.set_pending_reload(False)
-                        reload_msg = f"（已无感热重载生效，反重力窗口保持打开：{r_desc}）"
-                    elif not force_reload and LocalizationManager.is_any_task_running():
-                        self.set_pending_reload(True, email=target_acc.get("email", ""))
-                        self._start_pending_reload_watcher()
-                        reload_msg = "（检测到长任务正在运行，已启用零中断保护：系统凭据已更新，将在任务完成后自动无感重载生效）"
+                has_old, old_cred, _ = self.read_system_credential()
+                if has_old and isinstance(old_cred, dict):
+                    existing_writer_id = old_cred.get("writer_id") or ""
+                    existing_signout_ts = int(old_cred.get("aicode_scope_sign_out_attempted_at") or 0)
+            except Exception:
+                pass
+
+            payload: Dict[str, Any] = {
+                "token": tok_payload,
+                "auth_method": auth_method,
+                "aicode_scope_sign_out_attempted_at": existing_signout_ts or int(time.time()),
+            }
+            if existing_writer_id:
+                payload["writer_id"] = existing_writer_id
+            target_email = (target_acc.get("email") or "").strip()
+            if "@" in target_email:
+                payload["id_token_email"] = target_email
+
+            # 写入系统凭据管理器
+            w_ok, w_msg = self.write_system_credential(payload)
+            if not w_ok:
+                return False, f"切换失败: {w_msg}"
+
+            self._update_account_fields_locked(
+                account_id,
+                token_updates=token_data,
+                last_used=int(time.time()),
+                set_active=True,
+            )
+
+            reload_msg = ""
+            if reload_session:
+                try:
+                    from core.localization import LocalizationManager
+                    if LocalizationManager.is_running():
+                        r_ok, r_desc = LocalizationManager.reload_language_server(
+                            force=force_reload,
+                            expected_email=target_acc.get("email", ""),
+                        )
+                        if r_ok:
+                            self.set_pending_reload(False)
+                            reload_msg = f"（已无感热重载生效，反重力窗口保持打开：{r_desc}）"
+                        elif not force_reload and LocalizationManager.is_any_task_running():
+                            self.set_pending_reload(True, email=target_acc.get("email", ""))
+                            self._start_pending_reload_watcher()
+                            reload_msg = "（检测到长任务正在运行，已启用零中断保护：系统凭据已更新，将在任务完成后自动无感重载生效）"
+                        else:
+                            self.set_pending_reload(False)
+                            reload_msg = f"（{r_desc}）"
                     else:
                         self.set_pending_reload(False)
-                        reload_msg = f"（{r_desc}）"
-                else:
-                    self.set_pending_reload(False)
-                    reload_msg = "（反重力未运行，下次启动将自动使用该账号）"
-            except Exception as ex:
-                reload_msg = f"（热重载提示: {ex}）"
+                        reload_msg = "（反重力未运行，下次启动将自动使用该账号）"
+                except Exception as ex:
+                    reload_msg = f"（热重载提示: {ex}）"
 
-        return True, f"已成功切换至账号: {target_acc.get('email')}{reload_msg}"
+            return True, f"已成功切换至账号: {target_acc.get('email')}{reload_msg}"
 
-    def find_best_healthy_account(self, exclude_account_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """从账号池中智能挑选当前额度最充沛、状态最健康的最佳备用账号"""
+    def get_ranked_healthy_accounts(self, exclude_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """按综合健康得分从高到低返回所有可用的健康备用账号列表 (严格排除失效/受限/耗尽/异常账号)"""
         self.load_pool()
         accounts = self._pool_cache.get("accounts", [])
         if not accounts:
-            return None
+            return []
 
         candidates = []
         for acc in accounts:
@@ -1765,7 +1834,7 @@ class AccountPoolManager:
             status = acc.get("status", "HEALTHY")
             q = acc.get("quota", {})
             q_status = q.get("status", "HEALTHY")
-            if status == "AUTH_EXPIRED" or q_status in ("EXPIRED", "FORBIDDEN"):
+            if status in ("AUTH_EXPIRED", "EXHAUSTED") or q_status in ("EXPIRED", "FORBIDDEN", "EXHAUSTED", "ERROR"):
                 continue
 
             pct_5h = self.get_account_quota_pct(acc)
@@ -1783,87 +1852,101 @@ class AccountPoolManager:
                 score += 5.0
             elif status == "WARNING" or q_status == "LOW":
                 score -= 10.0
-            elif status == "EXHAUSTED" or q_status == "EXHAUSTED":
-                score -= 25.0
 
             candidates.append((score, acc))
 
-        if not candidates:
-            return None
-
         candidates.sort(key=lambda x: x[0], reverse=True)
-        return candidates[0][1]
+        return [c[1] for c in candidates]
 
-    def auto_switch_on_low_quota(self, threshold_pct: float = 10.0, force: bool = False) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    def find_best_healthy_account(self, exclude_account_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """从账号池中智能挑选当前额度最充沛、状态最健康的最佳备用账号"""
+        ranked = self.get_ranked_healthy_accounts(exclude_account_id=exclude_account_id)
+        return ranked[0] if ranked else None
+
+    def auto_switch_on_low_quota(
+        self,
+        threshold_pct: float = 10.0,
+        force: bool = False,
+        respect_cooldown: bool = False,
+        cooldown_sec: float = 60.0
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
-        低额度自动无感热切换账号 (免杀进程，内存级热更新系统凭据与会话)
+        低额度自动无感热切换账号 (全局互斥锁保护 + 多候选账号自动容错顺延 + 内存级热更新系统凭据与会话)
         :param threshold_pct: 触发切号的额度百分比阈值 (例如 10.0 表示 5h 剩余额度 <= 10% 时切号)
         :param force: 是否强制切号 (如在 429 配额用尽告警时直接切号)
+        :param respect_cooldown: 是否受全局类级冷却时间约束 (后台自动巡检传 True，手动/单测默认 False)
+        :param cooldown_sec: 全局自动切号冷却秒数
         :return: (是否切换成功, 切换到的新账号字典, 状态描述消息)
         """
-        self.load_pool()
-        curr_id = self.get_active_account_id()
-        accounts = self._pool_cache.get("accounts", [])
-        curr_acc = next((a for a in accounts if a.get("id") == curr_id), None)
+        with self._switch_lock:
+            now_ts = time.time()
+            if respect_cooldown and (now_ts - AccountPoolManager._last_auto_switch_ts) < max(5.0, float(cooldown_sec)):
+                return False, None, "自动切号冷却中，跳过本次重复触发"
 
-        should_switch = force
-        curr_desc = ""
-        if curr_acc:
-            pct = self.get_account_quota_pct(curr_acc)
-            curr_desc = f"{curr_acc.get('email')} (剩余约 {pct:.0f}%)"
-            if pct <= threshold_pct:
+            self.load_pool()
+            curr_id = self.get_active_account_id()
+            accounts = self._pool_cache.get("accounts", [])
+            curr_acc = next((a for a in accounts if a.get("id") == curr_id), None)
+
+            should_switch = force
+            curr_desc = ""
+            if curr_acc:
+                pct = self.get_account_quota_pct(curr_acc)
+                curr_desc = f"{curr_acc.get('email')} (剩余约 {pct:.0f}%)"
+                if pct <= threshold_pct:
+                    should_switch = True
+            else:
                 should_switch = True
-        else:
-            should_switch = True
 
-        if not should_switch:
-            return False, curr_acc, f"当前账号额度充足 ({curr_desc})，无需切换"
+            if not should_switch:
+                return False, curr_acc, f"当前账号额度充足 ({curr_desc})，无需切换"
 
-        # 若因 429 限流或实时 0% 强制切号，先标记当前账号已耗尽，避免后续巡检误切回该账号
-        if force and curr_acc:
-            q_curr = curr_acc.get("quota")
-            if not isinstance(q_curr, dict):
-                q_curr = {}
-                curr_acc["quota"] = q_curr
-            q_curr["status"] = "EXHAUSTED"
-            q_curr["five_hour_percent"] = 0
-            q_curr["five_hour_pct"] = 0
-            q_curr["last_refreshed"] = int(time.time())
-            try:
-                self.save_pool()
-            except Exception:
-                pass
+            # 若因 429 限流或实时 0% 强制切号，先标记当前账号所有 5h 维度为已耗尽，避免后续巡检误切回该账号
+            if force and curr_acc:
+                q_curr = dict(curr_acc.get("quota") or {})
+                q_curr["status"] = "EXHAUSTED"
+                q_curr["five_hour_percent"] = 0
+                q_curr["five_hour_pct"] = 0
+                q_curr["claude_5h_percent"] = 0
+                q_curr["gemini_5h_percent"] = 0
+                q_curr["last_refreshed"] = int(time.time())
+                self._update_account_fields_locked(curr_acc["id"], quota=q_curr)
 
-        best_acc = self.find_best_healthy_account(exclude_account_id=curr_id)
-        if not best_acc:
-            return False, curr_acc, "账号池中暂无可用的健康备用账号 (全部账号额度偏低或凭据失效)"
+            ranked_candidates = self.get_ranked_healthy_accounts(exclude_account_id=curr_id)
+            if not ranked_candidates:
+                return False, curr_acc, "账号池中暂无可用的健康备用账号 (全部账号额度偏低或凭据失效)"
 
-        if not force and self.get_account_quota_pct(best_acc) <= threshold_pct:
-            return False, curr_acc, f"账号池中备用账号额度均低于阈值 ({threshold_pct:.0f}%)，暂不切换"
+            # 依次尝试得分最高的健康候选账号；若首选候选凭据刚失效，自动顺延尝试下一候选账号
+            last_fail_msg = ""
+            for best_acc in ranked_candidates:
+                if not force and self.get_account_quota_pct(best_acc) <= threshold_pct:
+                    return False, curr_acc, f"账号池中备用账号额度均低于阈值 ({threshold_pct:.0f}%)，暂不切换"
 
-        target_id = best_acc.get("id")
-        ok, msg = self.switch_account(target_id)
-        if not ok:
-            return False, curr_acc, f"自动热切换失败: {msg}"
+                target_id = best_acc.get("id")
+                ok, msg = self.switch_account(target_id)
+                if ok:
+                    AccountPoolManager._last_auto_switch_ts = time.time()
+                    b_pct = self.get_account_quota_pct(best_acc)
+                    b_pct_str = f"约 {b_pct:.0f}%"
+                    pending_note = "（检测到长任务正在运行，已启用零中断保护，任务完成后自动无感重载）" if self.has_pending_reload() else ""
+                    return True, best_acc, f"已成功自动热切换至健康账号: {best_acc.get('email')} (剩余额度: {b_pct_str}){pending_note}"
+                last_fail_msg = msg
 
-        b_pct = self.get_account_quota_pct(best_acc)
-        b_pct_str = f"约 {b_pct:.0f}%"
-        pending_note = "（检测到长任务正在运行，已启用零中断保护，任务完成后自动无感重载）" if self.has_pending_reload() else ""
-        return True, best_acc, f"已成功自动热切换至健康账号: {best_acc.get('email')} (剩余额度: {b_pct_str}){pending_note}"
+            return False, curr_acc, f"自动热切换失败（已顺延尝试 {len(ranked_candidates)} 个备用账号）: {last_fail_msg}"
 
     def refresh_single_account_quota(self, account_id: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-        """刷新单个账号的最新额度"""
+        """刷新单个账号的最新额度 (并发安全：仅回写该账号，绝不覆盖并发增删)"""
         self.load_pool()
         target_acc = None
         for acc in self._pool_cache.get("accounts", []):
             if acc.get("id") == account_id:
-                target_acc = acc
+                target_acc = dict(acc)
                 break
 
         if not target_acc:
             return False, None, "账号不存在"
 
-        tok = target_acc.get("token", {})
+        tok = dict(target_acc.get("token", {}) or {})
         refresh_token = tok.get("refresh_token")
         cid = tok.get("client_id")
         csec = tok.get("client_secret")
@@ -1882,7 +1965,7 @@ class AccountPoolManager:
                     tok["client_id"] = ref_data["_used_client_id"]
                     tok["client_secret"] = ref_data.get("_used_client_secret", "")
             else:
-                target_acc["quota"] = {
+                expired_quota = {
                     "subscription_tier": target_acc.get("quota", {}).get("subscription_tier", "FREE"),
                     "tier_display": target_acc.get("quota", {}).get("tier_display", "Free"),
                     "five_hour_percent": 0,
@@ -1896,94 +1979,57 @@ class AccountPoolManager:
                     "error": f"授权凭据已失效 ({ref_msg})",
                     "last_refreshed": int(time.time()),
                 }
-                self.save_pool()
-                return False, target_acc["quota"], f"账号凭据已失效: {ref_msg}"
+                self._update_account_fields_locked(account_id, quota=expired_quota)
+                return False, expired_quota, f"账号凭据已失效: {ref_msg}"
 
         if not access_token:
             return False, None, "缺少有效 Token"
 
         # 重新获取配额
         quota = self.fetch_account_quota_data(access_token)
-        target_acc["quota"] = quota
-        self.save_pool()
+        self._update_account_fields_locked(account_id, token_updates=tok, quota=quota)
 
         return True, quota, f"账号 {target_acc.get('email')} 额度已更新"
 
     def refresh_all_quotas(self, interval_sec: float = 1.0) -> Tuple[bool, int, str]:
-        """批量自动刷新所有账号的额度 (支持分段间隔刷新，防止并发风控)"""
+        """批量自动刷新所有账号的额度 (支持分段间隔刷新与并发增删安全合并，绝不复活已删账号)"""
         self.load_pool()
-        accounts = self._pool_cache.get("accounts", [])
-        if not accounts:
+        account_ids = [a.get("id") for a in self._pool_cache.get("accounts", []) if a.get("id")]
+        if not account_ids:
             return True, 0, "账号池为空，无需刷新"
 
+        self._is_refreshing_all = True
         success_count = 0
-        for i, acc in enumerate(accounts):
-            # 分段平滑刷新，错开请求峰值，彻底防止触发 Google 频率限制与风控
-            if i > 0 and interval_sec > 0:
-                time.sleep(interval_sec)
+        try:
+            for i, acc_id in enumerate(account_ids):
+                # 分段平滑刷新，错开请求峰值，彻底防止触发 Google 频率限制与风控
+                if i > 0 and interval_sec > 0:
+                    time.sleep(interval_sec)
 
-            try:
-                tok = acc.get("token", {})
-                refresh_token = tok.get("refresh_token")
-                cid = tok.get("client_id")
-                csec = tok.get("client_secret")
-                access_token = tok.get("access_token")
+                try:
+                    ok, quota, _ = self.refresh_single_account_quota(acc_id)
+                    if ok and isinstance(quota, dict) and quota.get("status") not in ["ERROR", "EXPIRED"]:
+                        success_count += 1
+                except Exception as e:
+                    print(f"[AccountPool] 批量刷新账号 {acc_id} 失败: {e}", file=sys.stderr)
+        finally:
+            self._is_refreshing_all = False
 
-                if refresh_token:
-                    ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token, client_id=cid, client_secret=csec)
-                    if ref_ok and ref_data:
-                        access_token = ref_data.get("access_token")
-                        tok["access_token"] = access_token
-                        tok["expiry"] = _compute_token_expiry(ref_data.get("expires_in", 3599))
-                        if ref_data.get("id_token"):
-                            tok["id_token"] = ref_data["id_token"]
-                        if ref_data.get("_used_client_id"):
-                            tok["client_id"] = ref_data["_used_client_id"]
-                            tok["client_secret"] = ref_data.get("_used_client_secret", "")
-                    else:
-                        acc["quota"] = {
-                            "subscription_tier": acc.get("quota", {}).get("subscription_tier", "FREE"),
-                            "tier_display": acc.get("quota", {}).get("tier_display", "Free"),
-                            "five_hour_percent": 0,
-                            "weekly_percent": 0,
-                            "claude_5h_percent": 0,
-                            "claude_weekly_percent": 0,
-                            "gemini_5h_percent": 0,
-                            "gemini_weekly_percent": 0,
-                            "models": {},
-                            "status": "EXPIRED",
-                            "error": f"授权凭据已失效 ({ref_msg})",
-                            "last_refreshed": int(time.time()),
-                        }
-                        self.save_pool()
-                        continue
-
-                if not access_token:
-                    continue
-
-                quota = self.fetch_account_quota_data(access_token)
-                acc["quota"] = quota
-                if quota.get("status") not in ["ERROR", "EXPIRED"]:
-                    success_count += 1
-                self.save_pool()
-            except Exception as e:
-                print(f"[AccountPool] 批量刷新账号 {acc.get('email')} 失败: {e}", file=sys.stderr)
-
-        self.save_pool()
-        return True, success_count, f"成功刷新 {success_count}/{len(accounts)} 个账号的额度"
+        return True, success_count, f"成功刷新 {success_count}/{len(account_ids)} 个账号的额度"
 
     def delete_account(self, account_id: str) -> Tuple[bool, str]:
-        """从账号池中删除账号"""
-        self.load_pool()
-        initial_len = len(self._pool_cache.get("accounts", []))
-        self._pool_cache["accounts"] = [a for a in self._pool_cache.get("accounts", []) if a.get("id") != account_id]
-        if self._pool_cache.get("active_account_id") == account_id:
-            self._pool_cache["active_account_id"] = None
+        """从账号池中安全移除账号 (受原子 I/O 锁保护)"""
+        with self._pool_io_lock:
+            self.load_pool()
+            initial_len = len(self._pool_cache.get("accounts", []))
+            self._pool_cache["accounts"] = [a for a in self._pool_cache.get("accounts", []) if a.get("id") != account_id]
+            if self._pool_cache.get("active_account_id") == account_id:
+                self._pool_cache["active_account_id"] = None
 
-        if len(self._pool_cache.get("accounts", [])) < initial_len:
-            self.save_pool()
-            return True, "已从账号池移除该账号"
-        return False, "未找到该账号"
+            if len(self._pool_cache.get("accounts", [])) < initial_len:
+                self.save_pool()
+                return True, "已从账号池移除该账号"
+            return False, "未找到该账号"
 
     # ------------------------------------------------------------------
     # Google OAuth 网页授权与本地回调支持

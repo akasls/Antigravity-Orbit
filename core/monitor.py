@@ -182,14 +182,12 @@ class AntigravityMonitor:
 
                 now_ts = time.time()
 
-                # 1. 检测是否有长任务完成后待执行的平滑热重载（零中断长任务智能接力）
+                # 1. 检测是否有长任务完成后待执行的平滑热重载（零中断长任务智能接力，互斥防重）
                 try:
                     from .account_pool import AccountPoolManager
-                    from core.localization import LocalizationManager
                     if AccountPoolManager.has_pending_reload():
-                        if not LocalizationManager.is_any_task_running():
-                            r_ok, r_desc = LocalizationManager.reload_language_server()
-                            AccountPoolManager.set_pending_reload(False)
+                        r_ok, r_desc = AccountPoolManager.execute_pending_reload_if_idle()
+                        if r_ok:
                             Logger.log(f"【零中断长任务接力】长任务已结束并进入空闲，后台会话已平滑热重载生效: {r_desc}")
                 except Exception as p_err:
                     Logger.log(f"零中断待重载巡检异常: {p_err}", echo=False)
