@@ -95,7 +95,19 @@ GOOGLE_OAUTH_SCOPES = [
 # Cloud Code Quota API 端点 (Antigravity 官方客户端统一使用 daily-cloudcode-pa.googleapis.com 获取实时真实扣减额度)
 CLOUD_CODE_PROD_URL = "https://daily-cloudcode-pa.googleapis.com"
 CLOUD_CODE_FALLBACK_URL = "https://cloudcode-pa.googleapis.com"
-USER_AGENT = "antigravity/1.20.5 windows/amd64"
+
+def _detect_antigravity_client_version() -> str:
+    try:
+        from core.localization import LocalizationManager
+        v = LocalizationManager.get_installed_antigravity_version()
+        if v:
+            return v
+    except Exception:
+        pass
+    return "2.36.0"
+
+ANTIGRAVITY_CLIENT_VERSION = _detect_antigravity_client_version()
+USER_AGENT = f"antigravity/{ANTIGRAVITY_CLIENT_VERSION} windows/amd64"
 
 OAUTH_SUCCESS_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -671,6 +683,25 @@ class AccountPoolManager:
         ("681255809395-oo8ft2oprdrnp9e5q1kpqneps41ug9lh.apps.googleusercontent.com", ""),
     ]
 
+    @staticmethod
+    def _format_oauth_error(code: int, data: Any, text: str) -> str:
+        """将 Google OAuth 返回的原始 JSON 错误压缩为清晰可读的中文诊断信息"""
+        err_code = ""
+        err_desc = ""
+        if isinstance(data, dict):
+            err_code = str(data.get("error") or "").strip()
+            err_desc = str(data.get("error_description") or "").strip()
+        if err_code == "invalid_grant":
+            return f"Token 已失效、过期或被 Google 吊销 (invalid_grant{': ' + err_desc if err_desc and err_desc != 'Bad Request' else ''})"
+        if err_code == "invalid_client":
+            return f"OAuth 客户端不匹配或不可用 (invalid_client{': ' + err_desc if err_desc else ''})"
+        if err_code == "unauthorized_client":
+            return f"OAuth 客户端未授权使用此 Token (unauthorized_client)"
+        if err_code:
+            return f"HTTP {code} {err_code}{': ' + err_desc if err_desc else ''}"
+        compact = " ".join((text or "").split())[:160]
+        return f"HTTP {code}: {compact}" if code else (compact or "网络连接失败")
+
     @classmethod
     def refresh_google_token(
         cls,
@@ -689,8 +720,9 @@ class AccountPoolManager:
             if cand not in candidates:
                 candidates.append(cand)
 
+        primary_err = ""
         last_err = ""
-        for cid, csec in candidates:
+        for idx, (cid, csec) in enumerate(candidates):
             post_fields = {
                 "client_id": cid,
                 "refresh_token": refresh_token,
@@ -705,13 +737,18 @@ class AccountPoolManager:
                 data["_used_client_secret"] = csec
                 return True, data, "Token 刷新成功"
             else:
-                last_err = f"HTTP {code}: {text}"
+                readable = cls._format_oauth_error(code, data, text)
+                if idx == 0:
+                    primary_err = readable
+                last_err = readable
                 if "invalid_grant" in text or "invalid_client" in text:
                     continue
                 else:
                     break
 
-        return False, None, f"Token 刷新失败: {last_err}"
+        # 优先回报主 Antigravity OAuth 客户端的真实报错，避免被末尾兜底客户端的 invalid_client 覆盖误导
+        final_err = primary_err or last_err or "未知错误"
+        return False, None, f"Token 刷新失败: {final_err}"
 
     @classmethod
     def fetch_user_info(cls, access_token: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
@@ -760,7 +797,7 @@ class AccountPoolManager:
                 "metadata": {
                     "ideName": "antigravity",
                     "ideType": "ANTIGRAVITY",
-                    "ideVersion": "1.20.5",
+                    "ideVersion": ANTIGRAVITY_CLIENT_VERSION,
                     "platform": "WINDOWS_AMD64",
                     "pluginType": "GEMINI"
                 },
@@ -1191,18 +1228,21 @@ class AccountPoolManager:
             return False, None, "系统凭据中未包含 refresh_token"
 
         if not fetch_network:
-            # 零网络耗时快速导入
+            # 零网络耗时快速导入 (兼容 2.36+ 顶层 id_token_email 字段)
+            hint_email = (cred_data.get("id_token_email") or "").strip()
+            display_email = hint_email if "@" in hint_email else "当前登录账号"
+            display_name = hint_email.split("@")[0] if "@" in hint_email else "Antigravity 用户"
             account_id = None
             for acc in self._pool_cache.get("accounts", []):
-                if acc.get("token", {}).get("refresh_token") == refresh_token:
+                if acc.get("token", {}).get("refresh_token") == refresh_token or (hint_email and acc.get("email") == hint_email):
                     account_id = acc["id"]
                     break
             if not account_id:
                 account_id = str(uuid.uuid4())
                 new_acc = {
                     "id": account_id,
-                    "email": "当前登录账号",
-                    "name": "Antigravity 用户",
+                    "email": display_email,
+                    "name": display_name,
                     "avatar": "",
                     "added_at": int(time.time()),
                     "token": {
@@ -1226,7 +1266,7 @@ class AccountPoolManager:
             self._pool_cache["active_account_id"] = account_id
             self.save_pool()
             threading.Thread(target=self._background_enrich_account, args=(account_id,), daemon=True).start()
-            return True, {"id": account_id, "email": "当前登录账号", "name": "Antigravity 用户"}, "快速导入成功"
+            return True, {"id": account_id, "email": display_email, "name": display_name}, "快速导入成功"
 
         # 如果 access_token 缺失或接近过期，刷新一次
         if not access_token:
@@ -1332,8 +1372,10 @@ class AccountPoolManager:
                     elif len(raw_list) == 1:
                         parsed = raw_list[0]
 
-                # 提取潜在账号名与邮箱提示
+                # 提取潜在账号名与邮箱提示 (兼容 Cockpit / CPA / Orbit 完整备份)
                 hint_email = parsed.get("email") or parsed.get("account") or parsed.get("user_email") or ""
+                if not hint_email and isinstance(parsed.get("project_id"), str) and "@" in parsed.get("project_id"):
+                    hint_email = parsed.get("project_id")
                 hint_name = parsed.get("name") or parsed.get("user_name") or ""
 
                 # 提取 client_id & client_secret
@@ -1425,16 +1467,17 @@ class AccountPoolManager:
             used_client_id = ref_data.get("_used_client_id") or used_client_id
             used_client_secret = ref_data.get("_used_client_secret") or used_client_secret
         else:
-            # 刷新未成功 (例如跨 Client ID 报错 invalid_grant)
+            # 刷新未成功 (例如 Token 已吊销/过期或跨 Client ID 报错 invalid_grant)
             # 若输入包含已有的 access_token，尝试直接验证准入
+            prefix = f"{hint_email}: " if hint_email else ""
             if access_token:
                 test_ok, test_user, test_err = self.fetch_user_info(access_token)
                 if test_ok and test_user:
                     ref_ok = True
                 else:
-                    return False, None, f"验证并刷新 Token 失败: {ref_msg or test_err}"
+                    return False, None, f"{prefix}{ref_msg or test_err}"
             else:
-                return False, None, f"验证并刷新 Token 失败: {ref_msg}"
+                return False, None, f"{prefix}{ref_msg}"
 
         # 获取用户信息
         user_ok, user_info, _ = self.fetch_user_info(access_token)
@@ -1492,8 +1535,60 @@ class AccountPoolManager:
         self.save_pool()
         return True, {"id": account_id, "email": email, "name": name}, f"成功导入账号: {email}"
 
+    @staticmethod
+    def _build_cpa_account_obj(acc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """将内部账号对象转换为标准 CPA (antigravity-<email>.json) 格式"""
+        tok = acc.get("token", {}) or {}
+        rf = (tok.get("refresh_token") or "").strip()
+        at = (tok.get("access_token") or "").strip()
+        email = (acc.get("email") or "").strip()
+        if not rf and not at:
+            return None
+        expiry = (tok.get("expiry") or "").strip()
+        if not expiry:
+            expiry = _compute_token_expiry(3599)
+        try:
+            dt_exp = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+            expiry = dt_exp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            if expiry.endswith("+00:00"):
+                expiry = expiry[:-6] + "Z"
+        return {
+            "type": "antigravity",
+            "email": email,
+            "access_token": at,
+            "refresh_token": rf,
+            "project_id": email or acc.get("id") or "antigravity",
+            "expires_at": expiry,
+        }
+
+    def build_cpa_export_files(self) -> Dict[str, str]:
+        """构建 CPA 逐账号文件映射 { 'antigravity-<email>.json': '<json>' }"""
+        self.load_pool()
+        files: Dict[str, str] = {}
+        for idx, acc in enumerate(self._pool_cache.get("accounts", [])):
+            obj = self._build_cpa_account_obj(acc)
+            if not obj:
+                continue
+            email = obj.get("email") or f"account_{idx + 1}"
+            safe_email = re.sub(r'[\\/:*?"<>|]+', '_', email)
+            fname = f"antigravity-{safe_email}.json"
+            files[fname] = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+        return files
+
+    def build_cpa_export_zip(self) -> bytes:
+        """将全部账号打包为标准 CPA 目录结构的 ZIP 压缩包 (每个账号一个 antigravity-<email>.json)"""
+        import io
+        import zipfile
+        files = self.build_cpa_export_files()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, content in files.items():
+                zf.writestr(fname, content.encode("utf-8"))
+        return buf.getvalue()
+
     def export_accounts(self, format_type: str = "cockpit") -> Any:
-        """导出账号池所有账号凭据数据（支持 Cockpit Tools 兼容格式与完整备份格式）"""
+        """导出账号池所有账号凭据数据（支持 Cockpit Tools、CPA 及完整备份格式）"""
         self.load_pool()
         accounts = self._pool_cache.get("accounts", [])
         if format_type == "full":
@@ -1503,6 +1598,14 @@ class AccountPoolManager:
                 "accounts": accounts,
                 "active_account_id": self._pool_cache.get("active_account_id")
             }
+
+        if format_type == "cpa":
+            cpa_list = []
+            for acc in accounts:
+                obj = self._build_cpa_account_obj(acc)
+                if obj:
+                    cpa_list.append(obj)
+            return cpa_list
 
         # 默认 Cockpit Tools 兼容格式: [{"email": "...", "refresh_token": "..."}]
         cockpit_list = []
@@ -1567,15 +1670,19 @@ class AccountPoolManager:
             "token_type": "Bearer",
             "refresh_token": refresh_token,
             "expiry": expiry,
+            "expires_in": 3599,
         }
         if token_data.get("id_token"):
             tok_payload["id_token"] = token_data["id_token"]
 
-        # 构建 Windows Credential Manager 目标载荷 (严格匹配 Antigravity StoredToken 结构)
-        payload = {
+        # 构建 Windows Credential Manager 目标载荷 (严格匹配 Antigravity 2.36+ StoredToken 结构)
+        payload: Dict[str, Any] = {
             "token": tok_payload,
             "auth_method": auth_method,
         }
+        target_email = (target_acc.get("email") or "").strip()
+        if "@" in target_email:
+            payload["id_token_email"] = target_email
 
         # 写入系统凭据管理器
         w_ok, w_msg = self.write_system_credential(payload)
@@ -1686,6 +1793,21 @@ class AccountPoolManager:
 
         if not should_switch:
             return False, curr_acc, f"当前账号额度充足 ({curr_desc})，无需切换"
+
+        # 若因 429 限流或实时 0% 强制切号，先标记当前账号已耗尽，避免后续巡检误切回该账号
+        if force and curr_acc:
+            q_curr = curr_acc.get("quota")
+            if not isinstance(q_curr, dict):
+                q_curr = {}
+                curr_acc["quota"] = q_curr
+            q_curr["status"] = "EXHAUSTED"
+            q_curr["five_hour_percent"] = 0
+            q_curr["five_hour_pct"] = 0
+            q_curr["last_refreshed"] = int(time.time())
+            try:
+                self.save_pool()
+            except Exception:
+                pass
 
         best_acc = self.find_best_healthy_account(exclude_account_id=curr_id)
         if not best_acc:

@@ -17,6 +17,7 @@
     "hide_ide_buttons": false,
     "clean_ui": false,
     "clean_sidebar_and_menu": true,
+    "hide_feedback_button": false,
     "opt_gpu": false,
     "opt_max_heap": false,
     "opt_nosleep": false,

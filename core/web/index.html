@@ -35,12 +35,12 @@
           <span>账号池</span>
         </div>
 
-        <!-- 2. 性能汉化 -->
+        <!-- 2. 性能/精简/汉化 -->
         <div class="nav-item" data-tab="perf_localization">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
           </svg>
-          <span>性能汉化</span>
+          <span>性能/精简/汉化</span>
         </div>
 
         <!-- 3. 规则与提示词 -->
@@ -59,12 +59,12 @@
           <span>代理服务</span>
         </div>
 
-        <!-- 5. 自愈推送 -->
+        <!-- 5. 任务重试/通知 -->
         <div class="nav-item" data-tab="healing_notify">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>
           </svg>
-          <span>自愈推送</span>
+          <span>任务重试/通知</span>
         </div>
 
         <!-- 6. 系统设置 -->
@@ -164,16 +164,16 @@
 
 
       <!-- ======================================================== -->
-      <!-- 2. 性能汉化 (Performance & Localization) -->
+      <!-- 2. 性能/精简/汉化 (Performance, Simplification & Localization) -->
       <!-- ======================================================== -->
       <section class="tab-pane" id="tab-perf_localization">
         <div class="pane-header">
           <div class="pane-header-left">
             <div style="display: flex; align-items: center; gap: 8px;">
-              <h1 class="pane-title">性能汉化</h1>
-              <span class="badge-restart">🔄 需重启生效</span>
+              <h1 class="pane-title">性能/精简/汉化</h1>
+              <span class="badge-restart">需重启生效</span>
             </div>
-            <div class="pane-desc">深度整合客户端性能补丁、界面外观定制、磁盘缓存深度瘦身与核心操作</div>
+            <div class="pane-desc">深度整合客户端性能补丁、界面精简与外观定制、磁盘缓存深度瘦身与核心操作</div>
           </div>
         </div>
 
@@ -181,7 +181,7 @@
         <div class="card">
           <div class="card-header">
             <div class="card-title">客户端性能补丁</div>
-            <span class="badge-restart">🔄 需重启生效</span>
+            <span class="badge-restart">需重启生效</span>
           </div>
           <div class="card-body">
             <div class="setting-row">
@@ -254,8 +254,8 @@
         <!-- 界面外观 -->
         <div class="card">
           <div class="card-header">
-            <div class="card-title">界面外观</div>
-            <span class="badge-restart">🔄 需重启生效</span>
+            <div class="card-title">界面精简与外观</div>
+            <span class="badge-restart">需重启生效</span>
           </div>
           <div class="card-body">
             <div class="setting-row">
@@ -274,7 +274,7 @@
               </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row" style="display: none;">
               <div class="row-info">
                 <div class="row-title">顶栏模型额度实时胶囊徽章</div>
                 <div class="row-desc">顶栏常驻展示 Gemini 与 Claude 实时可用额度</div>
@@ -308,6 +308,19 @@
               <div class="row-ctrl">
                 <label class="switch">
                   <input type="checkbox" id="custom-clean-sidebar">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">隐藏底部反馈按钮 (Give Feedback)</div>
+                <div class="row-desc">精简设置弹窗与侧边栏底部的 Give Feedback / 提供反馈 入口</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="custom-hide-feedback">
                   <span class="slider"></span>
                 </label>
               </div>
@@ -423,7 +436,7 @@
           <div class="pane-header-left">
             <div style="display: flex; align-items: center; gap: 8px;">
               <h1 class="pane-title">规则与提示词</h1>
-              <span class="badge-realtime">⚡ 实时生效</span>
+              <span class="badge-realtime">实时生效</span>
             </div>
             <div class="pane-desc">裁剪内置说明型 Skills 文档节省 Token 预算，定制全局系统规则与提示词</div>
           </div>
@@ -433,7 +446,7 @@
         <div class="card">
           <div class="card-header">
             <div class="card-title">精简说明型 Skills 规则</div>
-            <span class="badge-realtime">⚡ 实时生效</span>
+            <span class="badge-realtime">实时生效</span>
           </div>
           <div class="card-body">
             <div class="setting-row">
@@ -482,7 +495,7 @@
         <div class="card card-editor">
           <div class="card-header" style="border-bottom: 1px solid var(--border-card); margin-bottom: 0;">
             <div class="card-title">当前全局系统提示词 (~/.gemini/config/AGENTS.md)</div>
-            <span class="badge-realtime">⚡ 实时生效</span>
+            <span class="badge-realtime">实时生效</span>
           </div>
           <div class="card-body" style="padding-top: 16px;">
             <div class="editor-toolbar">
@@ -603,14 +616,14 @@
 
 
       <!-- ======================================================== -->
-      <!-- 5. 自愈推送 (Self-Healing & Push Notifications) -->
+      <!-- 5. 任务重试/通知 (Task Retry & Notifications) -->
       <!-- ======================================================== -->
       <section class="tab-pane" id="tab-healing_notify">
         <div class="pane-header">
           <div class="pane-header-left">
             <div style="display: flex; align-items: center; gap: 8px;">
-              <h1 class="pane-title">自愈推送</h1>
-              <span class="badge-realtime">⚡ 实时生效</span>
+              <h1 class="pane-title">任务重试/通知</h1>
+              <span class="badge-realtime">实时生效</span>
             </div>
             <div class="pane-desc">任务异常中断自动重试恢复与多渠道状态推送告警</div>
           </div>
@@ -783,14 +796,14 @@
           </div>
         </div>
 
-        <!-- 托盘与开机自启 -->
+        <!-- 运行与刷新设置 -->
         <div class="card">
           <div class="card-header">
-            <div class="card-title">托盘与开机自启</div>
+            <div class="card-title orbit-embedded-title-swap" data-embedded-title="运行与同步设置">托盘与开机自启</div>
             <span class="badge-realtime">⚡ 实时生效</span>
           </div>
           <div class="card-body">
-            <div class="setting-row">
+            <div class="setting-row orbit-standalone-only">
               <div class="row-info">
                 <div class="row-title">关闭窗口时最小化到托盘</div>
                 <div class="row-desc">保持后台无感驻留，持续进行额度监控与任务自愈</div>
@@ -803,7 +816,7 @@
               </div>
             </div>
 
-            <div class="setting-row">
+            <div class="setting-row orbit-standalone-only">
               <div class="row-info">
                 <div class="row-title">开机时静默启动管理中心</div>
                 <div class="row-desc">随系统登录在后台托盘静默自启动，无弹窗打扰</div>
@@ -850,9 +863,13 @@
             <div class="setting-row">
               <div class="row-info">
                 <div class="row-title">后台守护监控机制</div>
-                <div class="row-desc">
+                <div class="row-desc orbit-standalone-only">
                   <span class="badge-status-active"><span class="status-dot-pulse"></span> 自动常驻运行</span> · 
                   启动管理中心即自动在后台开启守护监控；退出管理中心后将彻底终止后台监控与额度同步。
+                </div>
+                <div class="row-desc orbit-embedded-only" style="display: none;">
+                  <span class="badge-status-active"><span class="status-dot-pulse"></span> 无头服务运行中</span> · 
+                  已集成至 Antigravity 设置弹窗，随反重力启动自动静默拉起后台监控、额度同步与热切号引擎，无需独立窗口。
                 </div>
               </div>
             </div>
@@ -939,7 +956,7 @@
 
   <!-- 模态框 2：手动添加新账号弹窗 (Token / JSON) -->
   <div class="modal-backdrop" id="modal-add-account">
-    <div class="modal-box" style="width: 480px;">
+    <div class="modal-box" style="width: 540px;">
       <div class="modal-header">
         <div class="modal-title">导入反重力凭据</div>
         <button class="modal-close" id="btn-close-modal">
@@ -948,15 +965,18 @@
       </div>
 
       <div class="modal-body">
-        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-          支持粘贴 <code>refresh_token</code> (单条或每行一条批量) 或 Cockpit Tools / Orbit 凭据 JSON 数组：
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+          支持选择 <strong>CPA 文件/文件夹</strong> (<code>antigravity-*.json</code>)，或粘贴 <code>refresh_token</code> / Cockpit / CPA / Orbit JSON：
         </div>
-        <textarea id="input-account-token" class="prompt-textarea" style="height: 120px; border: 1px solid var(--border-card); border-radius: var(--radius-sm); font-size: 11.5px;" placeholder='例如 Cockpit Tools 批量格式:
-[
-  {"email": "8334665@gmail.com", "refresh_token": "1//06V..."},
-  {"email": "8262814@gmail.com", "refresh_token": "1//06B..."}
-]
-或单条/多行 Refresh Token (一行一个)'></textarea>
+        <div style="display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-pick-cpa-files" onclick="document.getElementById('input-import-cpa-files').click()">选择 CPA 文件 (可多选)</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-pick-cpa-dir" onclick="document.getElementById('input-import-cpa-dir').click()">选择 CPA 文件夹</button>
+          <input type="file" id="input-import-cpa-files" accept=".json,application/json" multiple style="display: none;" onchange="handleImportCpaFiles(this)">
+          <input type="file" id="input-import-cpa-dir" webkitdirectory directory multiple style="display: none;" onchange="handleImportCpaFiles(this)">
+        </div>
+        <textarea id="input-account-token" class="prompt-textarea" style="height: 120px; border: 1px solid var(--border-card); border-radius: var(--radius-sm); font-size: 11.5px;" placeholder='支持 CPA 单文件/多文件 JSON:
+{"type": "antigravity", "email": "xxx@gmail.com", "access_token": "ya29...", "refresh_token": "1//...", "project_id": "xxx@gmail.com", "expires_at": "..."}
+或 Cockpit Tools 批量 JSON 数组 / 单条或多行 Refresh Token'></textarea>
         <input type="text" id="input-account-name" class="input-clean" placeholder="自定义备注名称 (批量导入时自动匹配邮箱)">
 
         <!-- 实时导入进度与状态反馈 -->
@@ -1031,8 +1051,9 @@
           <div style="font-size: 12px; color: var(--text-muted);">
             导出格式选择：
           </div>
-          <div style="display: flex; gap: 6px;">
+          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
             <button class="btn btn-xs btn-primary" id="btn-export-fmt-cockpit" onclick="switchExportFormat('cockpit')">Cockpit 兼容格式</button>
+            <button class="btn btn-xs btn-secondary" id="btn-export-fmt-cpa" onclick="switchExportFormat('cpa')">CPA 兼容格式</button>
             <button class="btn btn-xs btn-secondary" id="btn-export-fmt-full" onclick="switchExportFormat('full')">完整备份格式</button>
           </div>
         </div>
@@ -1109,7 +1130,7 @@
         <!-- 详细接口报错 -->
         <div class="account-diag-section">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
-            <span style="font-size: 12px; font-weight: 600; color: var(--text-main);">📡 接口返回详情 (API Error Details)</span>
+            <span style="font-size: 12px; font-weight: 600; color: var(--text-main);">接口返回详情 (API Error Details)</span>
             <button class="btn btn-xs btn-secondary" onclick="handleCopyDiagnosticRawError()">复制报错</button>
           </div>
           <pre id="diag-error-text" class="account-diag-error-box"></pre>
@@ -1118,7 +1139,7 @@
 
       <div class="modal-footer">
         <button class="btn btn-secondary btn-sm" onclick="handleCloseAccountStatusModal()">关闭</button>
-        <button class="btn btn-primary btn-sm" onclick="handleRecheckDiagnosingAccount()">🔄 重新检测此账号</button>
+        <button class="btn btn-primary btn-sm" onclick="handleRecheckDiagnosingAccount()">重新检测此账号</button>
       </div>
     </div>
   </div>

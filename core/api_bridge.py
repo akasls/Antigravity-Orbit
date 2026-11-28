@@ -106,6 +106,7 @@ class OrbitApi:
             "status": {
                 "installed": loc.get("installed", False),
                 "install_dir": loc.get("install_dir", ""),
+                "client_version": loc.get("client_version", ""),
                 "is_localized": loc.get("is_localized", False),
                 "asar_patched": loc.get("asar_patched", False),
                 "has_backup": loc.get("has_backup", False),
@@ -252,17 +253,30 @@ class OrbitApi:
                     "message": "检测到反重力正在执行任务，为防止掉线已自动转为【免重启热注入】并同步磁盘补丁！"
                 }
 
-            LocalizationManager.kill_running_antigravity()
-            time.sleep(0.8)
+            # 两阶段原子重启：
+            # 1) 在反重力仍运行时完成解包+补丁+打包到 app.asar.new（避免杀进程后长达 10 秒的黑屏空窗期与竞态覆盖）
+            st_ok, st_msg = LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
+            if not st_ok:
+                return {"success": False, "message": f"补丁打包失败，未关闭客户端: {st_msg}"}
 
-            # 客户端退出后 (asar 未被锁) 重新注入最新汉化与优化补丁
-            LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
-            time.sleep(0.3)
+            # 2) 异步在 200ms 后执行 <1 秒的关闭 -> 原子替换 app.asar -> ShellExecuteW 自动拉起（确保嵌入式弹窗先收到成功响应）
+            def _do_atomic_restart():
+                try:
+                    time.sleep(0.2)
+                    LocalizationManager.kill_running_antigravity()
+                    time.sleep(0.4)
+                    c_ok, _ = LocalizationManager.commit_staged_asar()
+                    if not c_ok:
+                        LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
+                    time.sleep(0.2)
+                    LocalizationManager.launch_antigravity()
+                except Exception:
+                    pass
 
-            ok, msg = LocalizationManager.launch_antigravity()
+            threading.Thread(target=_do_atomic_restart, daemon=False).start()
             return {
-                "success": ok,
-                "message": "客户端已重新拉起并应用最新补丁！" if ok else f"未能自动拉起: {msg}"
+                "success": True,
+                "message": "最新补丁已打包就绪，正在原子替换并自动重启 Antigravity 客户端..."
             }
         except Exception as e:
             return {"success": False, "message": f"重启异常: {e}"}
@@ -300,16 +314,28 @@ class OrbitApi:
                     "message": "配置已保存！检测到反重力正在执行任务，已免重启热注入汉化与代理（零掉线），底层补丁已同步写入磁盘！"
                 }
 
-            LocalizationManager.kill_running_antigravity()
-            time.sleep(0.8)
+            # 两阶段原子重启：先在反重力运行期间把补丁完整打包到 app.asar.new，再毫秒级关停 -> 替换 -> 自动拉起
+            st_ok, st_msg = LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
+            if not st_ok:
+                return {"success": False, "message": f"配置已保存，但补丁打包失败（未关闭客户端）: {st_msg}"}
 
-            LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
-            time.sleep(0.3)
+            def _do_atomic_restart():
+                try:
+                    time.sleep(0.2)
+                    LocalizationManager.kill_running_antigravity()
+                    time.sleep(0.4)
+                    c_ok, _ = LocalizationManager.commit_staged_asar()
+                    if not c_ok:
+                        LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
+                    time.sleep(0.2)
+                    LocalizationManager.launch_antigravity()
+                except Exception:
+                    pass
 
-            ok, msg = LocalizationManager.launch_antigravity()
+            threading.Thread(target=_do_atomic_restart, daemon=False).start()
             return {
-                "success": ok,
-                "message": "性能与汉化配置已保存，Antigravity 客户端已重新拉起生效！" if ok else f"配置已保存，未能自动启动客户端: {msg}"
+                "success": True,
+                "message": "性能与汉化配置已保存并打包就绪，正在自动重启 Antigravity 客户端生效..."
             }
         except Exception as e:
             return {"success": False, "message": f"保存并重启异常: {e}"}
@@ -496,36 +522,36 @@ class OrbitApi:
         return {"success": ok, "message": msg, "content": content}
 
     def test_notifier(self, channel: str, params: dict) -> dict:
-        """测试通知渠道"""
+        """测试通知渠道 (调用各 Notifier 标准 test() 方法并返回真实回执)"""
         try:
             if channel == "telegram":
                 from notifiers import TelegramNotifier
-                token = params.get("bot_token", "").strip()
-                chat_id = params.get("chat_id", "").strip()
-                proxy = params.get("proxy", "").strip()
+                token = (params.get("bot_token") or "").strip()
+                chat_id = (params.get("chat_id") or "").strip()
+                proxy = (params.get("proxy") or "").strip()
                 if not token or not chat_id:
                     return {"success": False, "message": "请先填写 Bot Token 与 Chat ID"}
-                n = TelegramNotifier(token, chat_id, proxy=proxy or None)
-                ok, err = n.send("🚀 [Antigravity Orbit] 收到来自管理中心的 Telegram 测试通知！")
-                return {"success": ok, "message": "Telegram 测试通知发送成功！" if ok else f"发送失败: {err}"}
+                n = TelegramNotifier({"bot_token": token, "chat_id": chat_id, "proxy": proxy})
+                ok, detail = n.test()
+                return {"success": ok, "message": f"Telegram 测试通知发送成功！({detail})" if ok else f"发送失败: {detail}"}
 
             elif channel == "feishu":
                 from notifiers import FeishuNotifier
-                url = params.get("webhook_url", "").strip()
+                url = (params.get("webhook_url") or "").strip()
                 if not url:
                     return {"success": False, "message": "请先填写飞书 Webhook 地址"}
-                n = FeishuNotifier(url)
-                ok, err = n.send("🚀 [Antigravity Orbit] 收到来自管理中心的飞书机器人测试通知！")
-                return {"success": ok, "message": "飞书测试通知已送达！" if ok else f"发送失败: {err}"}
+                n = FeishuNotifier({"webhook_url": url})
+                ok, detail = n.test()
+                return {"success": ok, "message": "飞书测试通知已送达！" if ok else f"发送失败: {detail}"}
 
             elif channel == "wecom":
                 from notifiers import WeComNotifier
-                url = params.get("webhook_url", "").strip()
+                url = (params.get("webhook_url") or "").strip()
                 if not url:
                     return {"success": False, "message": "请先填写企业微信 Webhook 地址"}
-                n = WeComNotifier(url)
-                ok, err = n.send("🚀 [Antigravity Orbit] 收到来自管理中心的企业微信测试通知！")
-                return {"success": ok, "message": "企业微信测试通知已送达！" if ok else f"发送失败: {err}"}
+                n = WeComNotifier({"webhook_url": url})
+                ok, detail = n.test()
+                return {"success": ok, "message": "企业微信测试通知已送达！" if ok else f"发送失败: {detail}"}
 
             return {"success": False, "message": f"未知通知渠道: {channel}"}
         except Exception as e:
@@ -862,19 +888,27 @@ class OrbitApi:
         return {"detected": False, "message": "未扫描到本机运行的可用代理服务 (请确认 v2rayN/Clash 等代理已开启)"}
 
     def export_accounts_data(self, format_type: str = "cockpit") -> dict:
-        """导出账号池所有凭据为 JSON 格式 (支持 cockpit 或 full)"""
+        """导出账号池所有凭据为 JSON 格式 (支持 cockpit / cpa / full)"""
         try:
             data = self._account_mgr.export_accounts(format_type=format_type)
             json_str = json.dumps(data, ensure_ascii=False, indent=2)
             count = len(data) if isinstance(data, list) else len(data.get("accounts", []))
-            fmt_desc = "Cockpit 兼容格式" if format_type == "cockpit" else "完整备份格式"
-            return {
+            if format_type == "cpa":
+                fmt_desc = "CPA 兼容格式"
+            elif format_type == "full":
+                fmt_desc = "完整备份格式"
+            else:
+                fmt_desc = "Cockpit 兼容格式"
+            resp = {
                 "success": True,
                 "json_str": json_str,
                 "count": count,
                 "format": format_type,
                 "message": f"成功导出 {count} 个账号数据 ({fmt_desc})"
             }
+            if format_type == "cpa":
+                resp["files"] = self._account_mgr.build_cpa_export_files()
+            return resp
         except Exception as e:
             return {"success": False, "message": f"导出账号失败: {e}", "json_str": ""}
 
@@ -894,6 +928,22 @@ class OrbitApi:
             return {"success": True, "message": f"已打开目录: {cfg_dir}"}
         except Exception as e:
             return {"success": False, "message": f"打开配置目录失败: {e}"}
+
+    def trigger_auto_switch(self, force: bool = False) -> dict:
+        """触发低额度/429 无感内存热切换至健康备用账号 (供前端自愈引擎与外部调用，零中断续跑任务)"""
+        try:
+            cfg = load_config()
+            custom = cfg.get("customization", {})
+            thresh = float(custom.get("low_quota_threshold_pct", 10))
+            ok, acc, msg = self._account_mgr.auto_switch_on_low_quota(threshold_pct=thresh, force=bool(force))
+            return {
+                "success": True,
+                "switched": bool(ok),
+                "email": (acc.get("email") if isinstance(acc, dict) else "") if ok else "",
+                "message": msg,
+            }
+        except Exception as e:
+            return {"success": False, "switched": False, "email": "", "message": f"自动热切换异常: {e}"}
 
     def open_external(self, url: str) -> dict:
         """在系统默认浏览器中打开外部链接"""

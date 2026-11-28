@@ -51,6 +51,8 @@ function parseArgs() {
             opts.en = true;
         } else if (a === '--no-kill') {
             opts.noKill = true;
+        } else if (a === '--stage-only') {
+            opts.stageOnly = true;
         } else if (a === '--config' || a === '--config-file') {
             opts.configFile = args[i + 1] || null;
             i++;

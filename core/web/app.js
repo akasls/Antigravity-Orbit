@@ -25,22 +25,98 @@ let hasInitializedApp = false;
 let tabsBound = false;
 let eventsBound = false;
 
+// 嵌入式设置弹窗模式 (http://127.0.0.1:49222/ui?embedded=1) 自动挂载 HTTP API 桥接垫片
+(function setupEmbeddedHttpBridge() {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const isEmbedded = params.get('embedded') === '1';
+    const initTheme = params.get('theme') || '';
+
+    const applyThemeClass = (theme) => {
+      if (!document.body) return;
+      if (theme === 'dark') {
+        document.body.classList.add('orbit-dark');
+      } else {
+        document.body.classList.remove('orbit-dark');
+      }
+    };
+
+    if (isEmbedded) {
+      const applyEmbedded = () => {
+        if (document.body) {
+          document.body.classList.add('orbit-embedded');
+          applyThemeClass(initTheme);
+          document.querySelectorAll('.orbit-embedded-title-swap').forEach((el) => {
+            const t = el.getAttribute('data-embedded-title');
+            if (t) el.textContent = t;
+          });
+        }
+      };
+      if (document.body) applyEmbedded();
+      else document.addEventListener('DOMContentLoaded', applyEmbedded);
+    }
+
+    // 监听宿主 Antigravity 设置弹窗的标签页切换与主题同步消息
+    window.addEventListener('message', (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'orbit-switch-tab' && msg.tab) {
+        switchToTab(msg.tab);
+      } else if (msg.type === 'orbit-theme') {
+        applyThemeClass(msg.theme || 'light');
+      }
+    });
+
+    // 当以本地 HTTP 服务加载 (无 pywebview 独立窗口) 时，自动提供透明的 window.pywebview.api HTTP 代理
+    if (!window.pywebview && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+      const apiProxy = new Proxy({}, {
+        get(_target, prop) {
+          if (typeof prop !== 'string' || prop === 'then') return undefined;
+          return async (...args) => {
+            const resp = await fetch(`/api/${encodeURIComponent(prop)}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ args }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.ok === false) {
+              throw new Error(data.error || `HTTP ${resp.status}`);
+            }
+            return data.result;
+          };
+        }
+      });
+      window.pywebview = { api: apiProxy, _isHttpBridge: true };
+    }
+  } catch (e) {}
+})();
+
 // 监听 pywebview 原生桥接就绪
 window.addEventListener('pywebviewready', () => {
   initApp();
 });
 
-// 脱机降级或浏览器直接预览兜底 (严禁在 pywebview 桥接尚未注入的 0ms 抢跑渲染假数据或重复绑定事件)
+// 脱机降级或 HTTP 嵌入模式自动初始化 (严禁在 pywebview 桥接尚未注入的 0ms 抢跑渲染假数据或重复绑定事件)
 document.addEventListener('DOMContentLoaded', () => {
   setupTabs();
   setupEvents();
+  const params = new URLSearchParams(window.location.search || '');
+  const targetTab = params.get('tab');
+
+  if (window.pywebview && window.pywebview._isHttpBridge && !hasInitializedApp) {
+    initApp().then(() => {
+      if (targetTab) {
+        switchToTab(targetTab);
+      }
+    });
+    return;
+  }
+
   setTimeout(() => {
     if (!window.pywebview && !hasInitializedApp) {
       renderMockData();
       isAppInitializing = false;
       try {
-        const params = new URLSearchParams(window.location.search);
-        const targetTab = params.get('tab');
         if (targetTab) {
           switchToTab(targetTab);
         }
@@ -653,6 +729,7 @@ function renderConfigForm() {
   setCheckbox('custom-quota-badge', Boolean(custom.show_quota_badge));
   setCheckbox('custom-clean-ui', Boolean(custom.clean_ui || custom.hide_ide_buttons));
   setCheckbox('custom-clean-sidebar', custom.clean_sidebar_and_menu !== false);
+  setCheckbox('custom-hide-feedback', Boolean(custom.hide_feedback_button));
   setCheckbox('custom-start-maximized', Boolean(custom.start_maximized));
   setCheckbox('custom-prune-skills', custom.prune_guide_skills !== false);
 
@@ -846,14 +923,18 @@ function renderCustomPrompts() {
         <div class="custom-prompt-card-header">
           <div class="custom-prompt-card-title" title="${title}">${title}</div>
           <div class="custom-prompt-card-actions">
-            <button type="button" class="btn-icon-tag" onclick="editCustomPrompt('${t.id}')" title="编辑提示词">✏️</button>
-            <button type="button" class="btn-icon-tag" onclick="deleteCustomPrompt('${t.id}')" title="删除提示词">🗑️</button>
+            <button type="button" class="btn-icon-tag" onclick="editCustomPrompt('${t.id}')" title="编辑提示词" aria-label="编辑提示词">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            </button>
+            <button type="button" class="btn-icon-tag btn-icon-tag-danger" onclick="deleteCustomPrompt('${t.id}')" title="删除提示词" aria-label="删除提示词">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            </button>
           </div>
         </div>
         <div class="custom-prompt-card-preview" title="${escapeHtml(content)}">${snippet}</div>
         <div class="custom-prompt-card-footer">
           <span class="custom-prompt-card-time">${time}</span>
-          <button type="button" class="btn btn-accent-light btn-xs" onclick="applyCustomPrompt('${t.id}')" title="一键将此提示词写入反重力 AGENTS.md">⚡ 一键应用</button>
+          <button type="button" class="btn btn-accent-light btn-xs" onclick="applyCustomPrompt('${t.id}')" title="一键将此提示词写入反重力 AGENTS.md">一键应用</button>
         </div>
       </div>
     `;
@@ -1028,6 +1109,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.clean_ui = getCheckbox('custom-clean-ui');
     cfg.customization.hide_ide_buttons = cfg.customization.clean_ui;
     cfg.customization.clean_sidebar_and_menu = getCheckbox('custom-clean-sidebar');
+    cfg.customization.hide_feedback_button = getCheckbox('custom-hide-feedback');
     cfg.customization.start_maximized = getCheckbox('custom-start-maximized');
   }
 
@@ -2139,26 +2221,83 @@ function handleSaveProxy() {
 }
 
 let currentExportFormat = 'cockpit';
+let currentExportFiles = null;
+
+async function handleImportCpaFiles(inputEl) {
+  const files = Array.from((inputEl && inputEl.files) || []).filter(f => f && f.name && f.name.toLowerCase().endsWith('.json'));
+  if (inputEl) inputEl.value = '';
+  if (files.length === 0) {
+    showToast("未在所选路径中找到 .json 账号文件", "warning");
+    return;
+  }
+
+  const collected = [];
+  let skipped = 0;
+  for (const file of files) {
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && (item.refresh_token || item.access_token || (item.token && item.token.refresh_token))) {
+            collected.push(item);
+          }
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.accounts)) {
+          for (const item of parsed.accounts) {
+            if (item && typeof item === 'object') collected.push(item);
+          }
+        } else if (parsed.refresh_token || parsed.access_token || (parsed.token && parsed.token.refresh_token)) {
+          collected.push(parsed);
+        } else {
+          skipped++;
+        }
+      }
+    } catch (e) {
+      skipped++;
+    }
+  }
+
+  if (collected.length === 0) {
+    showToast("所选 JSON 文件中未包含有效的 CPA/凭据数据", "error");
+    return;
+  }
+
+  const textarea = document.getElementById('input-account-token');
+  if (textarea) {
+    textarea.value = JSON.stringify(collected.length === 1 ? collected[0] : collected, null, 2);
+  }
+  showToast(`已读取 ${collected.length} 个 CPA 账号凭据${skipped ? `（跳过 ${skipped} 个无效文件）` : ''}，请点击「验证并导入」`, "success");
+}
+
+function _updateExportDownloadButtonLabel() {
+  const dlBtn = document.getElementById('btn-download-export-json');
+  if (!dlBtn) return;
+  if (currentExportFormat === 'cpa') {
+    const fileKeys = currentExportFiles ? Object.keys(currentExportFiles) : [];
+    dlBtn.textContent = fileKeys.length === 1 ? '下载 CPA 文件 (.json)' : '下载 CPA 文件包 (.zip)';
+  } else {
+    dlBtn.textContent = '下载 JSON 文件';
+  }
+}
 
 async function switchExportFormat(fmt) {
   currentExportFormat = fmt;
   const btnCockpit = document.getElementById('btn-export-fmt-cockpit');
+  const btnCpa = document.getElementById('btn-export-fmt-cpa');
   const btnFull = document.getElementById('btn-export-fmt-full');
-  if (btnCockpit && btnFull) {
-    if (fmt === 'cockpit') {
-      btnCockpit.className = 'btn btn-xs btn-primary';
-      btnFull.className = 'btn btn-xs btn-secondary';
-    } else {
-      btnCockpit.className = 'btn btn-xs btn-secondary';
-      btnFull.className = 'btn btn-xs btn-primary';
-    }
-  }
+  if (btnCockpit) btnCockpit.className = fmt === 'cockpit' ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-secondary';
+  if (btnCpa) btnCpa.className = fmt === 'cpa' ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-secondary';
+  if (btnFull) btnFull.className = fmt === 'full' ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-secondary';
   if (!window.pywebview || !window.pywebview.api) return;
   try {
     const res = await window.pywebview.api.export_accounts_data(fmt);
     if (res && res.success) {
+      currentExportFiles = res.files || null;
       const textarea = document.getElementById('export-accounts-json');
       if (textarea) textarea.value = res.json_str || '';
+      _updateExportDownloadButtonLabel();
       showToast(res.message, "success");
     }
   } catch (e) {
@@ -2174,8 +2313,10 @@ async function handleExportAccounts() {
   try {
     const res = await window.pywebview.api.export_accounts_data(currentExportFormat);
     if (res && res.success) {
+      currentExportFiles = res.files || null;
       const textarea = document.getElementById('export-accounts-json');
       if (textarea) textarea.value = res.json_str || '';
+      _updateExportDownloadButtonLabel();
       const modal = document.getElementById('modal-export-accounts');
       if (modal) modal.classList.add('active');
       showToast(res.message, "success");
@@ -2215,6 +2356,34 @@ function handleDownloadExportJson() {
     return;
   }
   try {
+    if (currentExportFormat === 'cpa') {
+      const fileKeys = currentExportFiles ? Object.keys(currentExportFiles) : [];
+      if (fileKeys.length === 1) {
+        const fname = fileKeys[0];
+        const content = currentExportFiles[fname];
+        const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fname;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast(`已下载 CPA 文件: ${fname}`, "success");
+        return;
+      }
+      // 多账号时通过本地守护服务直接下载标准 CPA 结构压缩包 (每个账号一个 antigravity-<email>.json)
+      const a = document.createElement("a");
+      a.href = `${window.location.origin}/export/cpa.zip`;
+      a.download = `antigravity_cpa_accounts_${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast(`已下载 CPA 文件包 (${fileKeys.length} 个 antigravity-*.json)`, "success");
+      return;
+    }
+
     const blob = new Blob([text], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

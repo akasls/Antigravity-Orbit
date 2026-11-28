@@ -1465,6 +1465,287 @@ console.log('OK');
         self.assertTrue(recovered["customization"]["proxy_enabled"])
         self.assertTrue(recovered["customization"]["show_quota_badge"])
 
+    def test_antigravity_236_compatibility(self):
+        """测试 Antigravity 2.36+ 新版客户端全链路兼容性 (ASAR 补丁、pclntab endSession、StoredToken id_token_email、LS 运行时桥接)"""
+        import tempfile
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+
+        # 1. 验证 ASAR Patcher 完整适配 2.36+ 的 dist/* 代码结构
+        node_script = """
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const vm = require('vm');
+const { AsarPatcher } = require('./localization/core/asar_patcher');
+const { LocalizationEngine } = require('./localization/core/engine');
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-236-unit-'));
+const resDir = path.join(tmpDir, 'resources');
+fs.mkdirSync(resDir, { recursive: true });
+const customConfig = {
+    hide_ide_buttons: true,
+    clean_ui: true,
+    disable_auto_update: true,
+    disable_telemetry: true,
+    proxy_enabled: true,
+    proxy_type: 'socks5',
+    proxy_host: '127.0.0.1',
+    proxy_port: 10808,
+    show_quota_badge: true,
+};
+const patcher = new AsarPatcher(resDir, { customConfig });
+fs.mkdirSync(path.join(patcher.tempDir, 'dist', 'services'), { recursive: true });
+fs.writeFileSync(path.join(patcher.tempDir, 'package.json'), JSON.stringify({ version: '2.36.0' }));
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'preload.js'), "const ideAPI = { isInstalled: () => electron_1.ipcRenderer.invoke('ide:is-installed') };");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'ipcHandlers.js'), "localOnly('ide:is-installed', async () => { return false; });\\nlocalOnly('updater:quit-and-install', () => (0, updater_1.quitAndInstall)());");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'menu.js'), "function setupApplicationMenu() { electron_1.Menu.setApplicationMenu(menu); }\\nasync function addWslConnectMenu(menu) { electron_1.Menu.setApplicationMenu(menu); }");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'tray.js'), "function createTray(actions, onClick) {}\\nfunction insertTrayMenuItem(position, options) {}\\ncountItem.label = (count > 0 ? count : 'No') + ' agent' + (count === 1 ? '' : 's') + ' running';");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'loadingOverlay.js'), "function getLoadingHtml() { return '<svg class=logo></svg>'; }");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'updater.js'), 'const electron_updater_1 = require("electron-updater");\\nfunction initAutoUpdater(isHeadless, settingsService) {}\\nfunction startAutoUpdateChecks() {}\\nfunction checkForUpdates(isManual = false) {}\\nasync function quitAndInstall(isSilent = false) {}\\nfunction applyHostUpdate() {}');
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'services', 'settingsService.js'), 'const DEFAULTS = new Map([[SettingKey.AUTO_CHECK_FOR_UPDATES, true]]);');
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'main.js'), 'const ipcHandlers_1 = require("./ipcHandlers");\\nconst gotTheLock = electron_1.app.requestSingleInstanceLock();\\nelectron_1.app\\n    .whenReady()\\n    .then(async () => {\\n});');
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'lsDefaults.js'), "function baseLsArgs() { return ['--override_user_agent_name', 'antigravity', '--app_data_dir']; }");
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'languageServer.js'), "const MAX_RESTARTS = 3;\\nconst RESTART_COOLDOWN_MS = 2000;\\nasync function startLanguageServer(port, csrf) { const env = { ...process.env, ...loginShellEnv }; const actualPort = parseInt(m[1], 10); }");
+
+const engine = new LocalizationEngine();
+const runtimeJs = engine.generateRuntimeScript(false, customConfig, false);
+patcher._patchPreload(runtimeJs);
+patcher._patchIdeInstalled();
+patcher._patchMenu();
+patcher._patchTray();
+patcher._patchLoadingOverlay();
+patcher._patchUpdater();
+patcher._patchPerformanceAndTelemetry();
+
+const files = [
+    ['dist/preload.js', ['Promise.resolve(true)', "credentials: 'include'", 'antigravity-ide-hider-style']],
+    ['dist/ipcHandlers.js', ['ORBIT_IDE_INSTALLED_PATCHED', 'ORBIT_SAFE_IPC_UPDATER']],
+    ['dist/menu.js', ['NATIVE_MENU_I18N', '连接到 WSL']],
+    ['dist/tray.js', ['TRAY_I18N', 'TRAY_INSERT_I18N']],
+    ['dist/updater.js', ['QUIT_INSTALL_DISABLED', 'ORBIT_SAFE_UPDATER']],
+    ['dist/lsDefaults.js', ["'--disable_telemetry=true'"]],
+    ['dist/languageServer.js', ['ANTIGRAVITY_PROXY_INJECT', 'ORBIT_LS_RUNTIME_EXPORT_START', 'MAX_RESTARTS = 999999']],
+    ['dist/main.js', ['persist:hub-browser-anonymous']],
+];
+for (const [rel, needles] of files) {
+    const c = fs.readFileSync(path.join(patcher.tempDir, rel), 'utf8');
+    new vm.Script(c, { filename: rel });
+    for (const n of needles) {
+        if (!c.includes(n)) throw new Error(`Missing ${n} in ${rel}`);
+    }
+}
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('OK_236');
+"""
+        res = subprocess.run(["node", "-e", node_script], cwd=Path(__file__).parent.parent, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(res.returncode, 0, f"2.36+ ASAR test failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("OK_236", res.stdout)
+
+        # 2. 验证 2.36+ StoredToken 包含 id_token_email 与 expires_in，且离线快速导入可识别 id_token_email
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": None,
+                "accounts": [{
+                    "id": "acc-236",
+                    "email": "user236@gmail.com",
+                    "token": {"access_token": "old", "refresh_token": "1//rf236"}
+                }]
+            }
+            captured = []
+            with patch.object(mgr, "write_system_credential", side_effect=lambda p: (captured.append(p), (True, "OK"))[1]), \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "ya29.236", "expires_in": 3599}, "OK")), \
+                 patch.object(LocalizationManager, "is_running", return_value=False):
+                ok, _ = mgr.switch_account("acc-236", reload_session=False)
+                self.assertTrue(ok)
+                self.assertEqual(captured[0].get("id_token_email"), "user236@gmail.com")
+                self.assertEqual(captured[0].get("token", {}).get("expires_in"), 3599)
+
+            mgr2 = AccountPoolManager(data_dir=Path(td) / "sub")
+            with patch.object(mgr2, "read_system_credential", return_value=(True, {"auth_method": "consumer", "id_token_email": "fast236@gmail.com", "token": {"refresh_token": "1//fast"}}, "OK")), \
+                 patch.object(mgr2, "_background_enrich_account"):
+                ok_imp, info_imp, _ = mgr2.import_current_client_account(fetch_network=False)
+                self.assertTrue(ok_imp)
+                self.assertEqual(info_imp.get("email"), "fast236@gmail.com")
+
+        # 3. 若本机安装了 Antigravity 2.36+，实测 Go pclntab 热重载补丁解析与客户端版本探测
+        found_dir = LocalizationManager._fallback_detect_dir()
+        if found_dir:
+            ls_exe = Path(found_dir) / "resources" / "bin" / "language_server.exe"
+            if ls_exe.exists():
+                spec = LocalizationManager._resolve_ls_hotreload_patches(ls_exe)
+                self.assertIsNotNone(spec, "Failed to resolve hot-reload patches on local language_server.exe")
+                self.assertGreaterEqual(len(spec.get("patches", [])), 4)
+            ver = LocalizationManager.get_installed_antigravity_version(str(found_dir))
+            self.assertIsInstance(ver, str)
+
+    def test_embedded_settings_modal_integration(self):
+        """测试无独立窗口嵌入式模式：本地 HTTP /ui 与 /api 网关、HTTP 桥接垫片、反重力原生设置弹窗注入与后台静默拉起"""
+        import socket
+        import urllib.request
+        import urllib.error
+        from core.utils import SingleInstanceLock
+        from core.api_bridge import OrbitApi
+
+        # 1. 启动临时本地嵌入式 HTTP 服务 (随机空闲端口)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+
+        api = OrbitApi()
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *a: None, api_bridge=api)
+        self.assertTrue(lock.acquire())
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            # /ping
+            with opener.open(f"http://127.0.0.1:{port}/ping", timeout=3.0) as resp:
+                ping_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(ping_data.get("status"), "ok")
+                self.assertTrue(ping_data.get("embedded_api"))
+
+            # /ui (index.html)
+            with opener.open(f"http://127.0.0.1:{port}/ui?embedded=1&tab=accounts", timeout=3.0) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertIn("Antigravity Orbit", html)
+                self.assertIn("tab-accounts", html)
+
+            # /ui/app.js & /ui/app.css
+            with opener.open(f"http://127.0.0.1:{port}/ui/app.js", timeout=3.0) as resp:
+                js_txt = resp.read().decode("utf-8")
+                self.assertIn("setupEmbeddedHttpBridge", js_txt)
+                self.assertIn("orbit-switch-tab", js_txt)
+            with opener.open(f"http://127.0.0.1:{port}/ui/app.css", timeout=3.0) as resp:
+                css_txt = resp.read().decode("utf-8")
+                self.assertIn("body.orbit-embedded", css_txt)
+                self.assertIn("body.orbit-dark", css_txt)
+
+            # POST /api/get_auto_switch_config
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/get_auto_switch_config",
+                data=json.dumps({"args": []}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=3.0) as resp:
+                api_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(api_res.get("ok"))
+                self.assertTrue(api_res["result"].get("success"))
+
+            # 禁止访问私有方法
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/_check_daemon_running",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(bad_req, timeout=3.0)
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            lock.release()
+
+        # 2. 验证 runtime_template.js 编译产物包含设置弹窗注入且语法合法
+        node_check = """
+const vm = require('vm');
+const { LocalizationEngine } = require('./localization/core/engine');
+const engine = new LocalizationEngine();
+const rt = engine.generateRuntimeScript(false, { clean_sidebar_and_menu: true });
+new vm.Script(rt, { filename: 'runtime.js' });
+for (const k of ['mountOrbitInSettingsModal', 'ORBIT_SETTINGS_TABS', 'orbit-settings-nav-section', 'orbit-switch-tab']) {
+    if (!rt.includes(k)) throw new Error('Missing ' + k);
+}
+console.log('OK_EMBED');
+"""
+        res = subprocess.run(["node", "-e", node_check], cwd=Path(__file__).parent.parent, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(res.returncode, 0, f"Embedded runtime check failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("OK_EMBED", res.stdout)
+
+    def test_notifier_api_and_duplicate_deduplication(self):
+        """测试 TG/飞书/企微 test_notifier 接口正常调用且 AntigravityMonitor 45s 去重拦截重复通知"""
+        from unittest.mock import patch, MagicMock
+        from core.api_bridge import OrbitApi
+        from core.monitor import AntigravityMonitor
+        from notifiers.telegram import TelegramNotifier
+        from notifiers.feishu import FeishuNotifier
+        from notifiers.wecom import WeComNotifier
+
+        api = OrbitApi()
+        with patch.object(TelegramNotifier, "test", return_value=(True, "直连发送成功")) as m_tg, \
+             patch.object(FeishuNotifier, "test", return_value=(True, "飞书消息发送成功")) as m_fs, \
+             patch.object(WeComNotifier, "test", return_value=(True, "企业微信消息发送成功")) as m_wc:
+            r_tg = api.test_notifier("telegram", {"bot_token": "123:abc", "chat_id": "999", "proxy": "socks5://127.0.0.1:10808"})
+            r_fs = api.test_notifier("feishu", {"webhook_url": "https://open.feishu.cn/hook/x"})
+            r_wc = api.test_notifier("wecom", {"webhook_url": "https://qyapi.weixin.qq.com/hook/x"})
+            self.assertTrue(r_tg["success"])
+            self.assertTrue(r_fs["success"])
+            self.assertTrue(r_wc["success"])
+            m_tg.assert_called_once()
+            m_fs.assert_called_once()
+            m_wc.assert_called_once()
+
+        # 验证相同通知 45 秒内只发送一次，绝不重复发两次
+        mon = AntigravityMonitor()
+        fake_notifier = MagicMock()
+        fake_notifier.name = "telegram"
+        with patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+            mon.dispatch_notification("MyProj", "正常完成", "任务已完成")
+            mon.dispatch_notification("MyProj", "正常完成", "任务已完成")
+            self.assertEqual(fake_notifier.send.call_count, 1)
+            # 不同内容应正常发送
+            mon.dispatch_notification("MyProj", "正常完成", "第二个任务已完成")
+            self.assertEqual(fake_notifier.send.call_count, 2)
+
+    def test_cpa_import_and_export(self):
+        """测试 CPA 格式 (antigravity-<email>.json) 账号导入、导出与 ZIP 打包"""
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        mgr = AccountPoolManager()
+        mgr._pool_cache = {"active_account_id": None, "accounts": []}
+
+        cpa_sample = {
+            "type": "antigravity",
+            "email": "demo@example.com",
+            "access_token": "ya29.test_access_token",
+            "refresh_token": "1//test_refresh_token",
+            "project_id": "demo@example.com",
+            "expires_at": "2026-11-28T09:57:22Z",
+        }
+        with patch.object(mgr, "save_pool", return_value=None), \
+             patch.object(mgr, "load_pool", return_value=mgr._pool_cache), \
+             patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "ya29.refreshed", "expires_in": 3599}, "OK")), \
+             patch.object(mgr, "fetch_user_info", return_value=(True, {"email": "demo@example.com", "name": "DemoUser"}, "OK")), \
+             patch.object(mgr, "fetch_account_quota_data", return_value={"status": "HEALTHY", "five_hour_percent": 100, "weekly_percent": 100}):
+            ok, acc, msg = mgr.add_account_by_token(json.dumps(cpa_sample))
+            self.assertTrue(ok, msg)
+            self.assertEqual(acc["email"], "demo@example.com")
+
+            exported = mgr.export_accounts("cpa")
+            self.assertEqual(len(exported), 1)
+            item = exported[0]
+            self.assertEqual(item["type"], "antigravity")
+            self.assertEqual(item["email"], "demo@example.com")
+            self.assertEqual(item["project_id"], "demo@example.com")
+            self.assertEqual(item["refresh_token"], "1//test_refresh_token")
+            self.assertTrue(item["access_token"].startswith("ya29."))
+            self.assertTrue(item["expires_at"].endswith("Z"))
+
+            files = mgr.build_cpa_export_files()
+            self.assertIn("antigravity-demo@example.com.json", files)
+            parsed_file = json.loads(files["antigravity-demo@example.com.json"])
+            self.assertEqual(parsed_file["type"], "antigravity")
+
+            zip_bytes = mgr.build_cpa_export_zip()
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                self.assertIn("antigravity-demo@example.com.json", zf.namelist())
+                zdata = json.loads(zf.read("antigravity-demo@example.com.json").decode("utf-8"))
+                self.assertEqual(zdata["email"], "demo@example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

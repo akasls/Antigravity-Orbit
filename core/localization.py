@@ -74,6 +74,7 @@ class LocalizationManager:
             "installed": False,
             "install_dir": "",
             "resources_dir": "",
+            "client_version": "",
             "is_v2": False,
             "is_localized": False,
             "asar_patched": False,
@@ -88,6 +89,7 @@ class LocalizationManager:
         if found_dir and Path(found_dir).exists():
             status["installed"] = True
             status["install_dir"] = str(found_dir)
+            status["client_version"] = cls.get_installed_antigravity_version(str(found_dir))
 
             res_dir = Path(found_dir) / "resources"
             if not res_dir.exists():
@@ -144,6 +146,32 @@ class LocalizationManager:
 
         return status
 
+    @staticmethod
+    def _save_orbit_launch_manifest():
+        """记录无头后台守护启动指令至 %APPDATA%\\Antigravity-Orbit\\.orbit_launch.json，供反重力启动时自动静默拉起嵌入式设置后端"""
+        try:
+            from core.config import get_canonical_config_file, load_config
+            cfg = load_config()
+            port = int(cfg.get("lock_port", 49222))
+            if getattr(sys, "frozen", False):
+                cmd = [str(Path(sys.executable).resolve()), "run"]
+                cwd = str(Path(sys.executable).resolve().parent)
+            else:
+                py_exe = Path(sys.executable).resolve()
+                pyw = py_exe.parent / "pythonw.exe"
+                runner = str(pyw) if (sys.platform == "win32" and pyw.exists()) else str(py_exe)
+                main_py = (Path(__file__).resolve().parent.parent / "main.py").resolve()
+                cmd = [runner, str(main_py), "run"]
+                cwd = str(main_py.parent)
+            manifest_path = get_canonical_config_file().parent / ".orbit_launch.json"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(
+                json.dumps({"cmd": cmd, "cwd": cwd, "port": port}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
     @classmethod
     def install(
         cls,
@@ -151,9 +179,11 @@ class LocalizationManager:
         en: bool = False,
         install_dir: Optional[str] = None,
         no_kill: bool = True,
-        stream_output: bool = True
+        stream_output: bool = True,
+        stage_only: bool = False
     ) -> Tuple[bool, str]:
-        """安装或更新汉化包与优化配置 (强力抑制黑窗口)"""
+        """安装或更新汉化包与优化配置 (强力抑制黑窗口，支持 stage_only 原子暂存打包)"""
+        cls._save_orbit_launch_manifest()
         node_ok, node_msg = cls.check_node_environment()
         if not node_ok:
             return False, f"无法执行部署: {node_msg}。\n请先安装 Node.js (https://nodejs.org) 并配置 PATH。"
@@ -176,6 +206,8 @@ class LocalizationManager:
             cmd.extend(["--install-dir", install_dir])
         if no_kill:
             cmd.append("--no-kill")
+        if stage_only:
+            cmd.append("--stage-only")
 
         try:
             res = cls._run_subp(cmd, cwd=str(RESOURCE_DIR), capture_output=True)
@@ -183,6 +215,41 @@ class LocalizationManager:
             return (res.returncode == 0, output.strip() if output.strip() else ("部署成功" if res.returncode == 0 else "部署失败"))
         except Exception as e:
             return False, f"执行汉化引擎异常: {e}"
+
+    @classmethod
+    def commit_staged_asar(cls, install_dir: Optional[str] = None) -> Tuple[bool, str]:
+        """将已打包暂存的 app.asar.new 原子替换至 app.asar (仅耗时数毫秒，杜绝未注入窗口期)"""
+        import time
+        target_dir = cls._fallback_detect_dir(install_dir)
+        if not target_dir:
+            return False, "未找到 Antigravity 安装目录"
+        res_dir = Path(target_dir) / "resources"
+        if not res_dir.exists():
+            res_dir = Path(target_dir) / "Contents" / "Resources"
+        if not res_dir.exists():
+            res_dir = Path(target_dir)
+        staged = res_dir / "app.asar.new"
+        target = res_dir / "app.asar"
+        if not staged.exists():
+            return False, "未找到暂存补丁包 app.asar.new"
+        last_err = ""
+        for _ in range(15):
+            try:
+                os.replace(str(staged), str(target))
+                return True, "补丁包已原子替换生效"
+            except Exception as e:
+                last_err = str(e)
+                try:
+                    shutil.copy2(str(staged), str(target))
+                    try:
+                        staged.unlink()
+                    except Exception:
+                        pass
+                    return True, "补丁包已写入生效"
+                except Exception as e2:
+                    last_err = str(e2)
+                time.sleep(0.2)
+        return False, f"替换 app.asar 失败: {last_err}"
 
     @classmethod
     def restore(
@@ -228,19 +295,20 @@ class LocalizationManager:
 
     @classmethod
     def kill_running_antigravity(cls) -> bool:
-        """安全彻底终止运行中的 Antigravity 客户端及其所有渲染/GPU子进程"""
+        """安全终止运行中的 Antigravity 客户端 (不带 /T，绝不误杀由反重力拉起的 Orbit 无头守护进程)"""
         try:
             if sys.platform == "win32":
-                cls._run_subp(["taskkill", "/F", "/T", "/IM", "Antigravity.exe"], capture_output=True)
-                # 轮询等待所有进程完全退出，彻底释放文件锁与端口
-                for _ in range(20):
+                # 仅精准终止 Antigravity.exe 主/渲染/GPU 进程，禁止使用 /T 防止误杀子进程树中的 pythonw.exe 守护进程
+                cls._run_subp(["taskkill", "/F", "/IM", "Antigravity.exe"], capture_output=True)
+                # 轮询等待所有 Antigravity.exe 进程完全退出，彻底释放 app.asar 文件锁与端口
+                for _ in range(30):
                     if not cls.is_running():
                         break
                     import time
                     time.sleep(0.15)
             elif sys.platform == "darwin":
-                cls._run_subp(["pkill", "-f", "Antigravity"], capture_output=True)
-                for _ in range(20):
+                cls._run_subp(["pkill", "-x", "Antigravity"], capture_output=True)
+                for _ in range(30):
                     if not cls.is_running():
                         break
                     import time
@@ -302,10 +370,38 @@ class LocalizationManager:
         return cls._in_memory_reload_lock
 
     @classmethod
+    def get_installed_antigravity_version(cls, install_dir: Optional[str] = None) -> str:
+        """读取已安装的 Antigravity 客户端真实版本号 (优先解析 app.asar 内 package.json，如 2.36.0)"""
+        try:
+            import struct
+            base = Path(install_dir) if install_dir else cls._fallback_detect_dir()
+            if not base or not base.exists():
+                return ""
+            for asar in (base / "resources" / "app.asar", base / "Contents" / "Resources" / "app.asar", base / "app.asar"):
+                if asar.exists() and asar.is_file():
+                    with open(asar, "rb") as f:
+                        hdr = f.read(16)
+                        if len(hdr) == 16:
+                            header_size = struct.unpack_from("<I", hdr, 4)[0]
+                            str_len = struct.unpack_from("<I", hdr, 12)[0]
+                            header_json = json.loads(f.read(str_len).decode("utf-8", errors="ignore"))
+                            pkg_node = (header_json.get("files") or {}).get("package.json")
+                            if isinstance(pkg_node, dict) and not pkg_node.get("unpacked"):
+                                data_off = 8 + header_size + int(pkg_node["offset"])
+                                f.seek(data_off)
+                                pkg = json.loads(f.read(int(pkg_node["size"])).decode("utf-8", errors="ignore"))
+                                if pkg.get("version"):
+                                    return str(pkg["version"])
+        except Exception:
+            pass
+        return ""
+
+    @classmethod
     def _resolve_ls_hotreload_patches(cls, exe_path: Path) -> Optional[Dict[str, Any]]:
         """
         动态解析 language_server.exe 的 Go 1.20+ pclntab 符号表，
-        定位 (*AuthClient).Logout 与 (*Server).AuthLogout 的热重载补丁偏移点。
+        定位 (*AuthClient).Logout / (*AuthClient).endSession 与 (*Server).AuthLogout 的热重载补丁偏移点。
+        同时兼容旧版 Antigravity 2.x 与新版 Antigravity 2.36.0+ 架构。
         结果按 (exe_path, mtime_ns, size) 缓存，首次耗时 ~20ms，后续 0ms。
         """
         try:
@@ -347,11 +443,15 @@ class LocalizationManager:
 
             target_suffixes = {
                 "authclient.(*AuthClient).Logout": "logout",
+                "authclient.(*AuthClient).endSession": "endsession",
                 "authclient.(*AuthClient).tryRestoreToken": "restore",
                 "codeassistclient.(*AntigravityHubAuthProvider).SetWIFProvider": "setwif",
                 "authclient.(*AuthClient).clearEnterpriseMetadata": "clearent",
+                "authclient.(*AuthClient).clearInMemoryEnterpriseMetadata": "clearent_mem",
+                "codeassistclient.(*CodeAssistClient).ClearCaches": "clearcaches",
                 "language_server.(*Server).AuthLogout": "authlogout",
                 "language_server.(*Server).stopRemoteControlConnectionAfterLogout": "stopremote",
+                "language_server.(*Server).stopDesktopRemoteControlAsync": "stopdesktopremote",
             }
             found_funcs: Dict[str, Tuple[int, int]] = {}
 
@@ -370,66 +470,119 @@ class LocalizationManager:
                 if len(found_funcs) == len(target_suffixes):
                     break
 
-            if len(found_funcs) < len(target_suffixes):
+            required_base = ("restore", "setwif", "authlogout", "stopremote")
+            if not all(k in found_funcs for k in required_base):
                 return None
 
-            logout_va, logout_sz = found_funcs["logout"]
             restore_va, _ = found_funcs["restore"]
             setwif_va, _ = found_funcs["setwif"]
-            clearent_va, _ = found_funcs["clearent"]
             authlogout_va, authlogout_sz = found_funcs["authlogout"]
             stopremote_va, _ = found_funcs["stopremote"]
+            stopdesktop_va = found_funcs.get("stopdesktopremote", (None, 0))[0]
 
-            logout_foff = text_raw_ptr + (logout_va - text_start)
-            logout_bytes = data[logout_foff:logout_foff + logout_sz]
+            # 优先检测新版 2.36+ 的 (*AuthClient).endSession，若不存在或未匹配则回退旧版 (*AuthClient).Logout
+            session_fn_candidates = []
+            if "endsession" in found_funcs and "clearent_mem" in found_funcs:
+                session_fn_candidates.append(("endsession", found_funcs["endsession"], found_funcs["clearent_mem"][0]))
+            if "logout" in found_funcs and "clearent" in found_funcs:
+                session_fn_candidates.append(("logout", found_funcs["logout"], found_funcs["clearent"][0]))
 
             setwif_patch = None
             clearent_patch = None
             cleartoken_patch = None
 
-            for off in range(len(logout_bytes) - 5):
-                if logout_bytes[off] == 0xE8:
-                    rel = struct.unpack_from("<i", logout_bytes, off + 1)[0]
-                    call_va = logout_va + off
-                    dest_va = call_va + 5 + rel
-                    if dest_va == setwif_va and setwif_patch is None:
-                        setwif_patch = (call_va, logout_bytes[off:off + 5], b"\x90\x90\x90\x90\x90")
-                    elif dest_va == clearent_va and clearent_patch is None:
-                        new_rel = restore_va - (call_va + 5)
-                        clearent_patch = (call_va, logout_bytes[off:off + 5], b"\xe8" + struct.pack("<i", new_rel))
+            for mode, (fn_va, fn_sz), target_clearent_va in session_fn_candidates:
+                fn_foff = text_raw_ptr + (fn_va - text_start)
+                fn_bytes = data[fn_foff:fn_foff + fn_sz]
 
-            idx_clear = logout_bytes.find(b"\x48\x8b\x4a\x28\xff\xd1")
-            if idx_clear != -1:
-                call_rcx_va = logout_va + idx_clear + 4
-                cleartoken_patch = (call_rcx_va, b"\xff\xd1", b"\x31\xc0")
+                cand_setwif = None
+                cand_clearent = None
+                cand_cleartoken = None
+                clearcaches_off = -1
+                clearcaches_va = found_funcs.get("clearcaches", (None, 0))[0]
+
+                for off in range(len(fn_bytes) - 5):
+                    if fn_bytes[off] == 0xE8:
+                        rel = struct.unpack_from("<i", fn_bytes, off + 1)[0]
+                        call_va = fn_va + off
+                        dest_va = call_va + 5 + rel
+                        if dest_va == setwif_va and cand_setwif is None:
+                            cand_setwif = (call_va, fn_bytes[off:off + 5], b"\x90\x90\x90\x90\x90")
+                        elif dest_va == target_clearent_va and cand_clearent is None:
+                            new_rel = restore_va - (call_va + 5)
+                            cand_clearent = (call_va, fn_bytes[off:off + 5], b"\xe8" + struct.pack("<i", new_rel))
+                        elif clearcaches_va is not None and dest_va == clearcaches_va:
+                            clearcaches_off = off
+
+                # 定位 tokenStore.Clear() 间接调用 (兼容旧版 mov rcx,[rdx+0x28]; call rcx 与 2.36+ endSession 中 ClearCaches 后的 call reg; test rax, rax)
+                idx_clear = fn_bytes.find(b"\x48\x8b\x4a\x28\xff\xd1")
+                if idx_clear != -1:
+                    call_va_ind = fn_va + idx_clear + 4
+                    cand_cleartoken = (call_va_ind, b"\xff\xd1", b"\x31\xc0")
+                elif mode == "endsession":
+                    search_start = max(0, clearcaches_off)
+                    for off in range(search_start, len(fn_bytes) - 4):
+                        if fn_bytes[off] == 0xFF and (0xD0 <= fn_bytes[off + 1] <= 0xD7) and fn_bytes[off + 2:off + 4] == b"\x48\x85":
+                            cand_cleartoken = (fn_va + off, fn_bytes[off:off + 2], b"\x31\xc0")
+                            break
+
+                if cand_setwif and cand_clearent and cand_cleartoken:
+                    setwif_patch = cand_setwif
+                    clearent_patch = cand_clearent
+                    cleartoken_patch = cand_cleartoken
+                    break
 
             authlogout_foff = text_raw_ptr + (authlogout_va - text_start)
             authlogout_bytes = data[authlogout_foff:authlogout_foff + authlogout_sz]
             stopremote_patch = None
+            stopdesktop_patch = None
             for off in range(len(authlogout_bytes) - 5):
                 if authlogout_bytes[off] == 0xE8:
                     rel = struct.unpack_from("<i", authlogout_bytes, off + 1)[0]
                     call_va = authlogout_va + off
                     dest_va = call_va + 5 + rel
-                    if dest_va == stopremote_va:
+                    if dest_va == stopremote_va and stopremote_patch is None:
                         stopremote_patch = (call_va, authlogout_bytes[off:off + 5], b"\x90\x90\x90\x90\x90")
-                        break
+                    elif stopdesktop_va is not None and dest_va == stopdesktop_va and stopdesktop_patch is None:
+                        stopdesktop_patch = (call_va, authlogout_bytes[off:off + 5], b"\x90\x90\x90\x90\x90")
 
             if not (setwif_patch and clearent_patch and cleartoken_patch and stopremote_patch):
                 return None
 
+            patches = [setwif_patch, clearent_patch, cleartoken_patch, stopremote_patch]
+            if stopdesktop_patch:
+                patches.append(stopdesktop_patch)
+
             result = {
                 "text_rva": text_rva,
-                "patches": [setwif_patch, clearent_patch, cleartoken_patch, stopremote_patch],
+                "patches": patches,
             }
             cls._ls_patch_cache[cache_key] = result
             return result
         except Exception:
             return None
 
+    @staticmethod
+    def _read_orbit_ls_runtime_state() -> Optional[Dict[str, Any]]:
+        """读取由 Orbit 补丁写入的 2.36+ language_server 运行时状态文件 (.ls_runtime.json)"""
+        try:
+            candidates = []
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                candidates.append(Path(appdata) / "Antigravity-Orbit" / ".ls_runtime.json")
+            candidates.append(Path.home() / ".antigravity-orbit" / ".ls_runtime.json")
+            for p in candidates:
+                if p.exists() and p.is_file():
+                    data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict) and data.get("csrf"):
+                        return data
+        except Exception:
+            pass
+        return None
+
     @classmethod
     def get_live_language_server_info(cls) -> Optional[Dict[str, Any]]:
-        """获取正在运行的 language_server.exe 的 PID、路径、HTTPS 端口与 CSRF Token"""
+        """获取正在运行的 language_server.exe 的 PID、路径、HTTPS 端口与 CSRF Token (兼容 2.x 与 2.36+)"""
         if sys.platform != "win32":
             return None
         try:
@@ -437,33 +590,73 @@ class LocalizationManager:
             import urllib.request
             import psutil
 
-            ls_pid = None
-            ls_exe = None
-            ls_csrf = None
-
+            ls_candidates = []
             for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
                 name = (p.info.get("name") or "").lower()
                 if "language_server" in name:
-                    ls_pid = p.info["pid"]
-                    ls_exe = p.info.get("exe")
+                    pid = p.info["pid"]
+                    exe = p.info.get("exe")
                     cmd = p.info.get("cmdline") or []
+                    csrf = None
+                    # 1. 旧版 2.x：从命令行参数 --csrf_token 提取
                     for i, arg in enumerate(cmd):
                         if arg == "--csrf_token" and i + 1 < len(cmd):
-                            ls_csrf = cmd[i + 1]
+                            csrf = cmd[i + 1]
                             break
-                    break
+                        elif arg.startswith("--csrf_token="):
+                            csrf = arg.split("=", 1)[1]
+                            break
+                    # 2. 尝试从进程环境变量读取 ANTIGRAVITY_SERVER_CSRF_TOKEN
+                    if not csrf:
+                        try:
+                            env = p.environ()
+                            csrf = env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") or None
+                        except Exception:
+                            pass
+                    ls_candidates.append({"pid": pid, "exe": exe, "csrf": csrf, "preferred_port": None})
 
-            if not ls_pid or not ls_csrf:
+            if not ls_candidates:
                 return None
+
+            # 3. 新版 2.36+：结合 Orbit 运行时桥接状态 (.ls_runtime.json) 精准匹配对应 language_server.exe
+            rt = cls._read_orbit_ls_runtime_state()
+            if rt and rt.get("csrf"):
+                rt_pid = rt.get("pid")
+                rt_port = int(rt["port"]) if rt.get("port") else None
+                # 优先将 PID 匹配的进程排到最前
+                if rt_pid:
+                    ls_candidates.sort(key=lambda c: 0 if int(c["pid"]) == int(rt_pid) else 1)
+                for c in ls_candidates:
+                    if not c["csrf"]:
+                        c["csrf"] = rt.get("csrf")
+                    if rt_port and (not rt_pid or int(c["pid"]) == int(rt_pid)):
+                        c["preferred_port"] = rt_port
 
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
 
+            all_conns = []
+            try:
+                all_conns = [cn for cn in psutil.net_connections(kind="inet") if cn.status == "LISTEN"]
+            except Exception:
+                pass
+
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-            for conn in psutil.net_connections(kind="inet"):
-                if conn.pid == ls_pid and conn.status == "LISTEN":
-                    port = conn.laddr.port
+            for cand in ls_candidates:
+                ls_pid = cand["pid"]
+                ls_exe = cand["exe"]
+                ls_csrf = cand["csrf"]
+                if not ls_csrf:
+                    continue
+                candidate_ports = []
+                if cand["preferred_port"]:
+                    candidate_ports.append(cand["preferred_port"])
+                for conn in all_conns:
+                    if conn.pid == ls_pid and conn.laddr.port not in candidate_ports:
+                        candidate_ports.append(conn.laddr.port)
+
+                for port in candidate_ports:
                     req = urllib.request.Request(
                         f"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
                         data=b"{}",
@@ -1178,18 +1371,33 @@ class LocalizationManager:
                         except Exception:
                             pass
 
-                    # 优先尝试使用 Windows 原生 Shell 启动 (等同于双击，自动触发 Electron second-instance showOrCreateWindow 唤醒)
+                    # 优先使用 Windows 原生 ShellExecuteW 启动 (等同于资源管理器双击，从 pythonw.exe 无头后台拉起 100% 稳定且支持 --start-maximized)
                     try:
-                        if not start_maximized:
-                            os.startfile(str(exe_path))
+                        import ctypes
+                        args_str = "--start-maximized" if start_maximized else None
+                        show_cmd = 3 if start_maximized else 1  # SW_SHOWMAXIMIZED=3, SW_SHOWNORMAL=1
+                        rc = ctypes.windll.shell32.ShellExecuteW(
+                            None, "open", str(exe_path), args_str, str(target_dir), show_cmd
+                        )
+                        if rc and int(rc) > 32:
                             return True, "已启动 Antigravity 客户端"
                     except Exception:
                         pass
 
-                    # 备选使用 subprocess.Popen (不使用 DETACHED_PROCESS 避免前台窗口句柄丢失)
+                    try:
+                        os.startfile(str(exe_path))
+                        return True, "已启动 Antigravity 客户端"
+                    except Exception:
+                        pass
+
+                    # 备选使用 subprocess.Popen (完全脱离 pythonw 继承句柄，防止静默拉起失败)
                     subprocess.Popen(
                         cmd,
-                        cwd=str(target_dir)
+                        cwd=str(target_dir),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
                     )
                     return True, "已启动 Antigravity 客户端"
             elif sys.platform == "darwin":

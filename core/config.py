@@ -87,12 +87,12 @@ def deep_merge(target: dict, source: dict) -> dict:
     return target
 
 
-# 本地数据存储路径
+# 本地数据存储路径 (统一锚定规范目录，杜绝源码/打包模式分裂导致 watch_state.json 不同步与重复推送)
 BASE_DIR = get_app_dir()
 RESOURCE_DIR = get_resource_dir()
 CONFIG_FILE = get_canonical_config_file()
-STATE_FILE = BASE_DIR / "watch_state.json"
-LOG_FILE = BASE_DIR / "watch_log.txt"
+STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
+LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
 APP_VERSION = "3.3.21"
@@ -119,6 +119,7 @@ DEFAULT_CONFIG = {
         "hide_ide_buttons": False,       # 彻底隐藏右上角多余推广按钮
         "clean_ui": False,              # 净化界面多余横幅
         "clean_sidebar_and_menu": True, # 极简顶栏与侧栏 (隐藏菜单与多余图标，专注项目与对话列表，设置移至左上角)
+        "hide_feedback_button": False,  # 隐藏设置弹窗与侧边栏底部的 Give Feedback / 提供反馈 按钮
         "opt_gpu": False,
         "opt_max_heap": False,
         "opt_nosleep": False,

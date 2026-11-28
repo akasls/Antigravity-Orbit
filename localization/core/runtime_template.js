@@ -1374,12 +1374,53 @@
                 // 1. 判断是否是模型额度用尽 (Rate Limit / Quota Exceeded / 429)
                 const isQuota = /(?:quota|resource|rate\s*limit).*(?:exhausted|exceed|reach|limit)|(?:exceeded|reached)\s*(?:your\s*)?(?:quota|limit)|\b429\b.*(?:too\s*many|rate|request)|额度.*(?:耗尽|用完|不足)|配额.*(?:超限|耗尽)/i.test(errLower);
                 if (isQuota) {
+                    const autoSwitchOn = cfg.auto_switch_on_low_quota !== false;
+                    if (autoSwitchOn && !healingState.isRetrying) {
+                        const nowMs = Date.now();
+                        const swCooldown = Math.max(15000, ((typeof cfg.auto_switch_cooldown_sec === 'number') ? cfg.auto_switch_cooldown_sec : 60) * 1000);
+                        if (nowMs - healingState.lastAutoSwitchTs >= swCooldown) {
+                            healingState.lastAutoSwitchTs = nowMs;
+                            healingState.isRetrying = true;
+                            const orbitPort = cfg.lock_port || 49222;
+                            console.warn('[AutoHealing] 捕获到 429/额度耗尽，正在请求 Orbit 内存级免中断自动切号并续跑任务...');
+                            fetch(`http://127.0.0.1:${orbitPort}/api/trigger_auto_switch`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ args: [true] })
+                            }).then(r => r.json()).then(resp => {
+                                const res = resp && resp.result;
+                                if (res && res.success && res.switched) {
+                                    console.log('[AutoHealing] 已无感切换至健康备用账号，1.5 秒后自动续跑当前任务:', res.message);
+                                    healingState.hasNotifiedQuota = false;
+                                    setTimeout(() => {
+                                        try {
+                                            if (retryBtn && !retryBtn.disabled) retryBtn.click();
+                                        } catch (e) {}
+                                        setTimeout(() => { healingState.isRetrying = false; }, 3500);
+                                    }, 1500);
+                                } else {
+                                    healingState.isRetrying = false;
+                                    if (!healingState.hasNotifiedQuota) {
+                                        healingState.hasNotifiedQuota = true;
+                                        sendOrbitNotification('任务中断：额度已耗尽', (res && res.message) || detectedErrorText || '检测到模型额度已耗尽且暂无可用健康备用账号，任务已暂停保护。');
+                                    }
+                                }
+                            }).catch(() => {
+                                healingState.isRetrying = false;
+                                if (!healingState.hasNotifiedQuota) {
+                                    healingState.hasNotifiedQuota = true;
+                                    sendOrbitNotification('任务中断：额度已耗尽', detectedErrorText || '检测到模型额度已耗尽或触发 429 请求频控，任务已自动暂停保护。');
+                                }
+                            });
+                            return;
+                        }
+                    }
                     if (!healingState.hasNotifiedQuota) {
                         healingState.hasNotifiedQuota = true;
                         console.warn('[AutoHealing] 捕获到模型额度用尽阻断:', detectedErrorText);
                         sendOrbitNotification('任务中断：额度已耗尽', detectedErrorText || '检测到模型额度已耗尽或触发 429 请求频控，任务已自动暂停保护。');
                     }
-                    return; // 额度耗尽绝不盲目重试
+                    return; // 无可用备用账号时绝不盲目重试
                 }
 
                 // 2. 普通可恢复异常：自动重试
@@ -1448,6 +1489,7 @@
             const res = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
                 method: 'POST',
                 headers: headers,
+                credentials: 'include',
                 body: '{}'
             });
 
@@ -1458,6 +1500,43 @@
                 renderQuotaUi();
                 checkQuotaLimits(data);
                 return data;
+            }
+
+            // 2.36+ 兜底：若 RetrieveUserQuotaSummary 未返回有效数据，回退查询 GetUserStatus
+            const fallbackRes = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                method: 'POST',
+                headers: headers,
+                credentials: 'include',
+                body: '{}'
+            });
+            if (fallbackRes.ok) {
+                const statusData = await fallbackRes.json();
+                const configs = (statusData && statusData.userStatus && statusData.userStatus.cascadeModelConfigData && statusData.userStatus.cascadeModelConfigData.clientModelConfigs) || [];
+                if (configs.length > 0) {
+                    let gMin = 1.0, gReset = null, cMin = 1.0, cReset = null;
+                    for (const c of configs) {
+                        const label = ((c.label || '') + ' ' + ((c.modelOrAlias && c.modelOrAlias.model) || '')).toLowerCase();
+                        const q = c.quotaInfo;
+                        if (!q) continue;
+                        const frac = typeof q.remainingFraction === 'number' ? q.remainingFraction : (q.resetTime ? 0 : 1);
+                        if (label.includes('gemini')) {
+                            if (frac < gMin) { gMin = frac; gReset = q.resetTime || gReset; }
+                        } else {
+                            if (frac < cMin) { cMin = frac; cReset = q.resetTime || cReset; }
+                        }
+                    }
+                    const synth = {
+                        groups: [
+                            { displayName: 'Gemini', buckets: [{ window: '5h', remainingFraction: gMin, resetTime: gReset }] },
+                            { displayName: 'Claude', buckets: [{ window: '5h', remainingFraction: cMin, resetTime: cReset }] }
+                        ]
+                    };
+                    latestQuotaData = synth;
+                    lastFetchTime = new Date();
+                    renderQuotaUi();
+                    checkQuotaLimits(synth);
+                    return synth;
+                }
             }
         } catch (err) {
             // 静默处理启动阶段网络尚未就绪
@@ -1497,58 +1576,346 @@
     }
 
     function mountQuotaBadge() {
-        const cfg = (typeof CUSTOM_CONFIG !== 'undefined' ? CUSTOM_CONFIG : {}) || {};
-        if (!cfg.show_quota_badge) {
+        // 已按要求移除反重力右上角悬浮额度显示组件，但保留后台低额度静默轮询以保障自动无感切号
+        try {
             const existing = document.getElementById('antigravity-quota-root');
             if (existing) existing.remove();
-            return;
-        }
-
+        } catch (e) {}
         ensureQuotaPolling();
+    }
 
-        const titleBar = document.querySelector('[data-testid="title-menu-bar"]');
-        if (!titleBar) return;
+    /**
+     * =========================================================================
+     * 原生设置弹窗深度集成引擎 (Antigravity Native Settings Modal Integration)
+     * 直接在反重力自带的设置弹窗左侧导航栏中注入 Antigravity Orbit 全部功能页签，无需独立窗口！
+     * =========================================================================
+     */
+    const ORBIT_SETTINGS_TABS = [
+        { id: 'accounts', label: IS_TRADITIONAL ? '帳號池' : '账号池', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>' },
+        { id: 'perf_localization', label: IS_TRADITIONAL ? '效能/精簡/漢化' : '性能/精简/汉化', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>' },
+        { id: 'rules_prompts', label: IS_TRADITIONAL ? '規則與提示詞' : '规则与提示词', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>' },
+        { id: 'proxy', label: IS_TRADITIONAL ? '代理服務' : '代理服务', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/></svg>' },
+        { id: 'healing_notify', label: IS_TRADITIONAL ? '任務重試/通知' : '任务重试/通知', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>' },
+        { id: 'settings', label: IS_TRADITIONAL ? 'Orbit 設定' : 'Orbit 设置', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>' },
+    ];
 
-        let root = document.getElementById('antigravity-quota-root');
-        if (!root) {
-            injectQuotaBadgeStyle(document);
+    function detectHostTheme(dialogEl) {
+        try {
+            if (document.documentElement.classList.contains('dark') || document.body.classList.contains('dark')) {
+                return 'dark';
+            }
+            const bg = window.getComputedStyle(dialogEl || document.body).backgroundColor || '';
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+            if (m) {
+                const lum = (0.299 * parseInt(m[1], 10) + 0.587 * parseInt(m[2], 10) + 0.114 * parseInt(m[3], 10));
+                if (lum < 128) return 'dark';
+            }
+        } catch (e) {}
+        return 'light';
+    }
 
-            root = document.createElement('div');
-            root.id = 'antigravity-quota-root';
-            root.innerHTML = `
-                <div class="ag-quota-pill" title="点击查看模型额度详情">
-                    <span class="ag-quota-dot ag-dot-green"></span>
-                    <span>额度载入中...</span>
-                </div>
-                <div class="ag-quota-popover"></div>
+    function injectOrbitSettingsModalStyle(doc = document) {
+        if (!doc || !doc.head || doc.getElementById('antigravity-orbit-settings-style')) return;
+        try {
+            const style = doc.createElement('style');
+            style.id = 'antigravity-orbit-settings-style';
+            style.textContent = `
+                .orbit-settings-nav-section {
+                    margin-top: 12px;
+                    padding-top: 10px;
+                    border-top: 1px solid rgba(128, 128, 128, 0.2);
+                    display: flex;
+                    flex-direction: column;
+                    gap: 2px;
+                }
+                .orbit-settings-nav-title {
+                    font-size: 12px;
+                    font-weight: 500;
+                    opacity: 0.6;
+                    padding: 4px 12px 6px;
+                    user-select: none;
+                }
+                .orbit-settings-nav-btn {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    width: 100%;
+                    padding: 7px 10px;
+                    border: none;
+                    border-radius: 7px;
+                    background: transparent;
+                    color: inherit;
+                    font-size: 13px;
+                    font-weight: 500;
+                    text-align: left;
+                    cursor: pointer;
+                    opacity: 0.82;
+                    transition: background-color 0.14s ease, opacity 0.14s ease;
+                }
+                .orbit-settings-nav-btn:hover {
+                    background: rgba(128, 128, 128, 0.09);
+                    opacity: 1;
+                }
+                .orbit-settings-nav-btn[data-orbit-active="true"] {
+                    background: rgba(128, 128, 128, 0.14);
+                    color: inherit;
+                    opacity: 1;
+                    font-weight: 600;
+                }
+                #antigravity-orbit-settings-panel {
+                    position: absolute !important;
+                    inset: 0 !important;
+                    z-index: 50 !important;
+                    width: 100% !important;
+                    height: 100% !important;
+                    display: none;
+                    flex-direction: column;
+                    background: var(--orbit-host-bg, #ffffff);
+                    overflow: hidden;
+                }
+                #antigravity-orbit-settings-panel.orbit-panel-visible {
+                    display: flex !important;
+                }
+                #antigravity-orbit-settings-iframe {
+                    width: 100%;
+                    height: 100%;
+                    flex: 1 1 auto;
+                    border: none;
+                    background: transparent;
+                    display: block;
+                }
+                .orbit-settings-offline {
+                    display: none;
+                    flex-direction: column;
+                    align-items: center;
+                    justify-content: center;
+                    gap: 12px;
+                    height: 100%;
+                    padding: 32px;
+                    text-align: center;
+                    opacity: 0.9;
+                }
+                .orbit-settings-offline-btn {
+                    padding: 6px 14px;
+                    border-radius: 6px;
+                    border: 1px solid rgba(59, 130, 246, 0.4);
+                    background: rgba(59, 130, 246, 0.15);
+                    color: #3b82f6;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    cursor: pointer;
+                }
+                .orbit-settings-offline-btn:hover {
+                    background: rgba(59, 130, 246, 0.25);
+                }
             `;
+            doc.head.appendChild(style);
+        } catch (e) {}
+    }
 
-            const pill = root.querySelector('.ag-quota-pill');
-            const popover = root.querySelector('.ag-quota-popover');
+    function mountOrbitInSettingsModal(doc = document) {
+        if (!doc) return;
+        try {
+            // 优先精准定位 Antigravity 2.36+ 设置侧栏 [data-testid="settings-sidebar"]
+            const sidebars = Array.from(doc.querySelectorAll('[data-testid="settings-sidebar"]'));
+            if (sidebars.length === 0) return;
 
-            pill.addEventListener('click', (e) => {
-                e.stopPropagation();
-                popover.classList.toggle('open');
-                if (popover.classList.contains('open')) {
-                    fetchQuotaSummary();
+            for (const sidebar of sidebars) {
+                if (sidebar.querySelector('.orbit-settings-nav-section')) continue;
+
+                // 向上定位设置弹窗根节点 (包含左右 SplitPane)
+                const modalRoot = sidebar.closest('[role="dialog"]') ||
+                                  sidebar.closest('[data-base-ui-portal]') ||
+                                  sidebar.closest('div.h-full.w-full.bg-background') ||
+                                  doc.body;
+                if (!modalRoot) continue;
+
+                // 精准定位 Antigravity 2.36+ 设置弹窗右侧内容面板 (不触碰左侧栏内部的 Projects 等区块!)
+                let rightPane = modalRoot.querySelector('div.relative.w-full.h-full.min-h-0.flex-grow.flex.flex-col');
+                if (!rightPane || sidebar.contains(rightPane) || rightPane.contains(sidebar)) {
+                    // 兜底：从 sidebar 所在 SplitPane 单元格找右侧兄弟面板
+                    let cur = sidebar;
+                    while (cur && cur !== modalRoot) {
+                        const parent = cur.parentElement;
+                        if (parent && parent.children.length >= 2) {
+                            const sibs = Array.from(parent.children).filter((ch) => ch !== cur && !ch.contains(sidebar));
+                            const best = sibs.find((ch) => {
+                                const r = ch.getBoundingClientRect ? ch.getBoundingClientRect() : { width: 0 };
+                                return r.width >= 260;
+                            });
+                            if (best) {
+                                rightPane = best;
+                                break;
+                            }
+                        }
+                        cur = parent;
+                    }
                 }
-            });
+                if (!rightPane) continue;
 
-            document.addEventListener('click', (e) => {
-                if (!root.contains(e.target)) {
-                    popover.classList.remove('open');
+                injectOrbitSettingsModalStyle(doc);
+
+                // 确保 rightPane 可作为 absolute 定位基准
+                const rpPos = window.getComputedStyle(rightPane).position;
+                if (!rpPos || rpPos === 'static') {
+                    rightPane.style.position = 'relative';
                 }
-            });
 
-            document.addEventListener('keydown', (e) => {
-                if (e.key === 'Escape') {
-                    popover.classList.remove('open');
+                const cfg = (typeof CUSTOM_CONFIG !== 'undefined' ? CUSTOM_CONFIG : {}) || {};
+                const orbitPort = cfg.lock_port || 49222;
+                const orbitBaseUrl = `http://127.0.0.1:${orbitPort}`;
+
+                // 1. 在右侧主面板叠加绝对定位的 Orbit 嵌入式容器 (零侵入 React 原生 DOM，绝不破坏原生项目设置显示)
+                let panel = rightPane.querySelector('#antigravity-orbit-settings-panel');
+                if (!panel) {
+                    panel = doc.createElement('div');
+                    panel.id = 'antigravity-orbit-settings-panel';
+                    panel.innerHTML = `
+                        <iframe id="antigravity-orbit-settings-iframe" title="Antigravity Orbit"></iframe>
+                        <div class="orbit-settings-offline">
+                            <div style="font-size: 15px; font-weight: 600;">Antigravity Orbit 后台服务未连接</div>
+                            <div style="font-size: 12.5px; opacity: 0.72; max-width: 360px;">
+                                请确认 Orbit 后台守护服务已启动（可运行 <code>python main.py start</code>，或重启反重力客户端自动拉起）。
+                            </div>
+                            <button type="button" class="orbit-settings-offline-btn">重新连接</button>
+                        </div>
+                    `;
+                    rightPane.appendChild(panel);
                 }
-            });
 
-            titleBar.appendChild(root);
-            renderQuotaUi();
-        }
+                const iframe = panel.querySelector('#antigravity-orbit-settings-iframe');
+                const offlineBox = panel.querySelector('.orbit-settings-offline');
+                const retryBtn = panel.querySelector('.orbit-settings-offline-btn');
+                let iframeLoaded = false;
+                let currentOrbitTab = 'accounts';
+
+                const syncHostSurfaceBg = () => {
+                    try {
+                        const theme = detectHostTheme(modalRoot);
+                        const bg = window.getComputedStyle(rightPane).backgroundColor;
+                        const modalBg = window.getComputedStyle(modalRoot).backgroundColor;
+                        const effectiveBg = (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent')
+                            ? bg
+                            : ((modalBg && modalBg !== 'rgba(0, 0, 0, 0)' && modalBg !== 'transparent')
+                                ? modalBg
+                                : (theme === 'dark' ? '#18181b' : '#ffffff'));
+                        panel.style.setProperty('--orbit-host-bg', effectiveBg);
+                        return theme;
+                    } catch (e) {
+                        return 'light';
+                    }
+                };
+
+                const showNativePane = () => {
+                    panel.classList.remove('orbit-panel-visible');
+                    section.querySelectorAll('.orbit-settings-nav-btn').forEach((b) => b.removeAttribute('data-orbit-active'));
+                };
+
+                const openOrbitTab = async (tabId) => {
+                    currentOrbitTab = tabId;
+                    const theme = syncHostSurfaceBg();
+                    panel.classList.add('orbit-panel-visible');
+
+                    section.querySelectorAll('.orbit-settings-nav-btn').forEach((b) => {
+                        if (b.getAttribute('data-orbit-tab') === tabId) {
+                            b.setAttribute('data-orbit-active', 'true');
+                        } else {
+                            b.removeAttribute('data-orbit-active');
+                        }
+                    });
+
+                    try {
+                        const pingRes = await fetch(`${orbitBaseUrl}/ping`, { method: 'GET' });
+                        if (!pingRes.ok) throw new Error('offline');
+                        offlineBox.style.display = 'none';
+                        iframe.style.display = 'block';
+                        if (!iframeLoaded) {
+                            iframeLoaded = true;
+                            iframe.src = `${orbitBaseUrl}/ui/?embedded=1&tab=${encodeURIComponent(tabId)}&theme=${encodeURIComponent(theme)}`;
+                        } else if (iframe.contentWindow) {
+                            iframe.contentWindow.postMessage({ type: 'orbit-theme', theme }, '*');
+                            iframe.contentWindow.postMessage({ type: 'orbit-switch-tab', tab: tabId }, '*');
+                        }
+                    } catch (e) {
+                        iframeLoaded = false;
+                        iframe.style.display = 'none';
+                        offlineBox.style.display = 'flex';
+                    }
+                };
+
+                if (retryBtn) {
+                    retryBtn.addEventListener('click', () => openOrbitTab(currentOrbitTab));
+                }
+
+                // 2. 在左侧设置栏滚动区中注入 Antigravity Orbit 分组 (放在底部 flex-1 占位之前，不遮挡 Projects 项目列表)
+                const scrollArea = sidebar.firstElementChild || sidebar;
+                const section = doc.createElement('div');
+                section.className = 'orbit-settings-nav-section';
+                section.innerHTML = `<div class="orbit-settings-nav-title">Antigravity Orbit</div>`;
+
+                for (const item of ORBIT_SETTINGS_TABS) {
+                    const btn = doc.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'orbit-settings-nav-btn';
+                    btn.setAttribute('data-orbit-tab', item.id);
+                    btn.innerHTML = `${item.icon}<span>${item.label}</span>`;
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        openOrbitTab(item.id);
+                    });
+                    section.appendChild(btn);
+                }
+
+                const flexSpacer = Array.from(scrollArea.children).find((ch) =>
+                    ch.tagName === 'DIV' && ch.className === 'flex-1' && ch.children.length === 0
+                );
+                if (flexSpacer) {
+                    scrollArea.insertBefore(section, flexSpacer);
+                } else {
+                    scrollArea.appendChild(section);
+                }
+
+                // 3. 点击左侧栏任意原生设置项 (包括通用、模型、项目列表 Projects、工作区、账号等) 立即隐藏 Orbit 覆层恢复原生设置页
+                sidebar.addEventListener('click', (e) => {
+                    if (e.target && e.target.closest && e.target.closest('.orbit-settings-nav-section')) {
+                        return;
+                    }
+                    showNativePane();
+                }, true);
+            }
+        } catch (e) {}
+    }
+
+    /**
+     * 隐藏底部 "Give Feedback / Provide Feedback / 提供反馈" 按钮
+     */
+    function injectHideFeedbackStyle(doc = document) {
+        if (!doc || !doc.head || doc.getElementById('antigravity-hide-feedback-style')) return;
+        try {
+            const style = doc.createElement('style');
+            style.id = 'antigravity-hide-feedback-style';
+            style.textContent = `
+                [data-testid="settings-nav-item-Provide Feedback"],
+                [data-orbit-feedback-hidden="true"] {
+                    display: none !important;
+                }
+            `;
+            doc.head.appendChild(style);
+        } catch (e) {}
+    }
+
+    function hideFeedbackButtons(scope = document) {
+        if (!scope || !scope.querySelectorAll) return;
+        try {
+            const btns = scope.querySelectorAll('[data-testid="settings-sidebar"] button, .bg-sidebar button, [data-testid="settings-nav-item-Provide Feedback"]');
+            for (const b of btns) {
+                const txt = (b.textContent || '').trim();
+                if (/^(Give Feedback|Provide Feedback|Feedback|提供反馈|提供回饋)$/i.test(txt)) {
+                    b.setAttribute('data-orbit-feedback-hidden', 'true');
+                    b.style.setProperty('display', 'none', 'important');
+                }
+            }
+        } catch (e) {}
     }
 
     /**
@@ -1571,7 +1938,7 @@
             injectIdeHidingStyle(document);
             removeIdeHeaderButtons(root);
         } else {
-            const oldIdeStyle = document.getElementById('antigravity-ide-hide-style');
+            const oldIdeStyle = document.getElementById('antigravity-ide-hider-style');
             if (oldIdeStyle) oldIdeStyle.remove();
         }
 
@@ -1592,15 +1959,28 @@
             if (oldSettingsBtn) oldSettingsBtn.remove();
         }
 
-        if (cfg.show_quota_badge === true) {
-            mountQuotaBadge();
-        } else {
-            const oldQuota = document.getElementById('antigravity-quota-root');
-            if (oldQuota) oldQuota.remove();
-            if (cfg.auto_switch_on_low_quota !== false || cfg.notify_on_quota_exhausted === true) {
-                ensureQuotaPolling();
-            }
+        // 移除顶栏右上角悬浮额度胶囊，同时保留后台低额度自动切换监控轮询
+        const oldQuota = document.getElementById('antigravity-quota-root');
+        if (oldQuota) oldQuota.remove();
+        if (cfg.auto_switch_on_low_quota !== false || cfg.notify_on_quota_exhausted === true) {
+            ensureQuotaPolling();
         }
+
+        if (cfg.hide_feedback_button === true) {
+            injectHideFeedbackStyle(document);
+            hideFeedbackButtons(root);
+        } else {
+            const oldFbStyle = document.getElementById('antigravity-hide-feedback-style');
+            if (oldFbStyle) oldFbStyle.remove();
+            try {
+                document.querySelectorAll('[data-orbit-feedback-hidden="true"]').forEach((el) => {
+                    el.removeAttribute('data-orbit-feedback-hidden');
+                    el.style.removeProperty('display');
+                });
+            } catch (e) {}
+        }
+
+        mountOrbitInSettingsModal(document);
 
         try {
             translateNode(root);
@@ -1611,6 +1991,12 @@
         activeObserver = new MutationObserver((mutations) => {
             if (cfg.hide_ide_buttons === true || cfg.clean_ui === true) {
                 removeIdeHeaderButtons(root);
+            }
+            if (cfg.hide_feedback_button === true) {
+                if (!document.getElementById('antigravity-hide-feedback-style')) {
+                    injectHideFeedbackStyle(document);
+                }
+                hideFeedbackButtons(root);
             }
             if (cfg.compact_ui_mode === true && !document.getElementById('antigravity-compact-ui-style')) {
                 injectCompactUiStyle(document);
@@ -1623,9 +2009,9 @@
                     mountTopSettingsButton(document);
                 }
             }
-            if (cfg.show_quota_badge === true && !document.getElementById('antigravity-quota-root')) {
-                mountQuotaBadge();
-            }
+            const staleQuota = document.getElementById('antigravity-quota-root');
+            if (staleQuota) staleQuota.remove();
+            mountOrbitInSettingsModal(document);
             for (const m of mutations) {
                 if (m.type === 'childList') {
                     for (const n of m.addedNodes) {

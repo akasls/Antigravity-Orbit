@@ -34,6 +34,9 @@ _temp_asar/
 *.bak
 .localization_info.json
 .daemon.pid
+.ls_runtime.json
+.orbit_launch.json
+app.asar.new
 
 # PyInstaller 打包构建产物
 build/

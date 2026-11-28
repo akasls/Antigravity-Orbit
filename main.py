@@ -425,14 +425,20 @@ def cmd_localize(args):
         tw = getattr(args, "tw", False)
         en = getattr(args, "en", False)
         ok, msg = LocalizationManager.install(tw=tw, en=en, install_dir=install_dir, no_kill=no_kill)
-        if not ok:
+        if ok:
+            print(msg or "✅ 补丁注入成功！")
+        else:
             print(f"❌ {msg}")
+            sys.exit(1)
         return
 
     if action == "restore":
         ok, msg = LocalizationManager.restore(install_dir=install_dir, no_kill=no_kill)
-        if not ok:
+        if ok:
+            print(msg or "✅ 已成功还原官方原版英文！")
+        else:
             print(f"❌ {msg}")
+            sys.exit(1)
         return
 
     # 无参数交互式菜单

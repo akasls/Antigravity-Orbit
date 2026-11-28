@@ -183,6 +183,7 @@ class LocalizationEngine {
             hide_ide_buttons: false,
             clean_ui: false,
             clean_sidebar_and_menu: true,
+            hide_feedback_button: false,
             compact_ui_mode: false,
             opt_gpu: false,
             opt_max_heap: false,
@@ -319,9 +320,9 @@ class LocalizationEngine {
         console.log('[进程] 正在关闭 Antigravity 客户端以解除文件锁...');
         try {
             if (process.platform === 'win32') {
-                child_process.execSync('taskkill /f /im Antigravity.exe /t >nul 2>nul', { windowsHide: true });
+                child_process.execSync('taskkill /f /im Antigravity.exe >nul 2>nul', { windowsHide: true });
             } else {
-                child_process.execSync('pkill -f Antigravity >/dev/null 2>&1');
+                child_process.execSync('pkill -x Antigravity >/dev/null 2>&1');
             }
         } catch (e) {}
         const start = Date.now();

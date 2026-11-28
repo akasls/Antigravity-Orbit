@@ -54,8 +54,8 @@ class StorageManager:
         """分析并返回 Antigravity 各项存储占用与可清理容量"""
         user_data_dirs = cls.get_electron_user_data_dirs()
 
-        # 1. Chromium 渲染死缓存目录
-        cache_names = ["Cache", "Code Cache", "DawnWebGPUCache", "DawnGraphiteCache", "blob_storage", "GPUCache"]
+        # 1. Chromium 渲染死缓存目录 (兼容 Antigravity 2.36+ GPU/Shader 缓存目录)
+        cache_names = ["Cache", "Code Cache", "DawnWebGPUCache", "DawnGraphiteCache", "blob_storage", "GPUCache", "GPUPersistentCache", "GrShaderCache", "ShaderCache"]
         chromium_cache_bytes = 0
         for udir in user_data_dirs:
             for d_name in cache_names:
@@ -139,7 +139,7 @@ class StorageManager:
 
         # 1. 清理 Chromium 缓存
         if clean_cache:
-            cache_names = ["Cache", "Code Cache", "DawnWebGPUCache", "DawnGraphiteCache", "blob_storage", "GPUCache"]
+            cache_names = ["Cache", "Code Cache", "DawnWebGPUCache", "DawnGraphiteCache", "blob_storage", "GPUCache", "GPUPersistentCache", "GrShaderCache", "ShaderCache"]
             cache_freed = 0
             for udir in cls.get_electron_user_data_dirs():
                 for d_name in cache_names:

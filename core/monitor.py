@@ -19,9 +19,12 @@ QUOTA_ERROR_REGEX = re.compile(
 
 class AntigravityMonitor:
     def __init__(self):
+        import threading
         self.config = load_config()
         self.state = load_state()
         self.last_quota_alerts: dict[str, float] = {}
+        self._recent_notifications: dict[tuple[str, str, str], float] = {}
+        self._notify_lock = threading.Lock()
         self._running = True
         self._lock = None
 
@@ -87,6 +90,23 @@ class AntigravityMonitor:
     def dispatch_notification(self, proj_display: str, status: str, summary: str):
         self.config = load_config()
 
+        # 45 秒内容指纹去重保护：彻底杜绝 transcript 轮询与 /notify 并发或连续步进触发重复发送两次通知
+        now_dedup = time.time()
+        dedup_key = (str(proj_display or "").strip(), str(status or "").strip(), str(summary or "").strip()[:160])
+        lock = getattr(self, "_notify_lock", None)
+        recent = getattr(self, "_recent_notifications", None)
+        if lock is not None and recent is not None:
+            with lock:
+                # 清理过期记录
+                expired = [k for k, ts in recent.items() if now_dedup - ts > 60.0]
+                for k in expired:
+                    recent.pop(k, None)
+                last_ts = recent.get(dedup_key)
+                if last_ts is not None and (now_dedup - last_ts) < 45.0:
+                    Logger.log(f"跳过 45s 内重复通知: 工程={proj_display}, 状态={status}", echo=False)
+                    return
+                recent[dedup_key] = now_dedup
+
         # 检查是否为额度耗尽或低额度预警通知，如果是且开启了自动热切号，优先触发无感自动热切号接力
         if "额度" in status or "耗尽" in status:
             custom = self.config.get("customization", {})
@@ -130,7 +150,13 @@ class AntigravityMonitor:
 
     def run_loop(self):
         lock_port = self.config.get("lock_port", 49222)
-        self._lock = SingleInstanceLock(lock_port, notify_callback=self.dispatch_notification)
+        api_bridge = None
+        try:
+            from .api_bridge import OrbitApi
+            api_bridge = OrbitApi()
+        except Exception as e:
+            Logger.log(f"初始化嵌入式 OrbitApi 异常: {e}", echo=False)
+        self._lock = SingleInstanceLock(lock_port, notify_callback=self.dispatch_notification, api_bridge=api_bridge)
         if not self._lock.acquire():
             Logger.log(f"服务已在运行中 (端口 {lock_port} 被占用)，当前进程退出。")
             return
@@ -286,7 +312,7 @@ class AntigravityMonitor:
                             calls = entry.get("tool_calls", [])
                             cnt = entry.get("content", "").strip()
 
-                            if src == "MODEL" and mtype == "PLANNER_RESPONSE" and len(calls) == 0 and cnt:
+                            if src == "MODEL" and mtype == "PLANNER_RESPONSE" and len(calls) == 0 and len(cnt) >= 2:
                                 target_response = cnt
                                 break
 

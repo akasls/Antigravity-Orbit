@@ -30,40 +30,81 @@ class TelegramNotifier(BaseNotifier):
                 proxies.append(val)
         return proxies
 
-    def _send_payload(self, text: str) -> tuple[bool, str]:
-        if not self.bot_token or not self.chat_id:
-            return False, "Telegram 配置不完整：缺少 bot_token 或 chat_id"
+    def _post_once(self, url: str, payload: dict, proxy_url: str = "") -> tuple[bool, str]:
+        """执行单次 Telegram sendMessage 请求 (优先使用 requests 以原生支持 SOCKS5/HTTP 代理)"""
+        try:
+            import requests
+            proxies = None
+            if proxy_url:
+                p = proxy_url.strip()
+                if p.isdigit():
+                    p = f"http://127.0.0.1:{p}"
+                elif "://" not in p:
+                    p = f"http://{p}"
+                if p.startswith("socks5://"):
+                    p = "socks5h://" + p[len("socks5://"):]
+                proxies = {"http": p, "https": p}
+            resp = requests.post(url, json=payload, proxies=proxies, timeout=10)
+            if resp.status_code == 200:
+                return True, f"通过代理 ({proxy_url}) 发送成功" if proxy_url else "直连发送成功"
+            return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except ImportError:
+            pass
+        except Exception as e:
+            return False, str(e)
 
-        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        body = json.dumps({
-            "chat_id": self.chat_id,
-            "text": text,
-            "disable_web_page_preview": True
-        }).encode("utf-8")
-
+        body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
         req = urllib.request.Request(url, data=body, headers=headers)
-
-        last_error = ""
-
-        # 1. 尝试直连
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                if resp.status == 200:
-                    return True, "直连发送成功"
-        except Exception as e:
-            last_error = f"直连失败: {e}"
-
-        # 2. 尝试代理
-        for proxy_url in self._get_proxies():
-            try:
+            if proxy_url:
                 handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
                 opener = urllib.request.build_opener(handler)
                 with opener.open(req, timeout=10) as resp:
                     if resp.status == 200:
                         return True, f"通过代理 ({proxy_url}) 发送成功"
-            except Exception as e:
-                last_error = f"代理 ({proxy_url}) 发送失败: {e}"
+                    return False, f"HTTP {resp.status}"
+            else:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        return True, "直连发送成功"
+                    return False, f"HTTP {resp.status}"
+        except Exception as e:
+            return False, str(e)
+
+    def _send_payload(self, text: str) -> tuple[bool, str]:
+        if not self.bot_token or not self.chat_id:
+            return False, "Telegram 配置不完整：缺少 bot_token 或 chat_id"
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": True
+        }
+
+        last_error = ""
+        # 若用户显式配置了代理，优先走用户代理 (避免直连超时后二次重试导致重复发送)
+        if self.proxy:
+            ok, msg = self._post_once(url, payload, self.proxy)
+            if ok:
+                return True, msg
+            last_error = f"代理 ({self.proxy}) 失败: {msg}"
+
+        # 尝试直连
+        ok, msg = self._post_once(url, payload, "")
+        if ok:
+            return True, msg
+        last_error = f"直连失败: {msg}"
+
+        # 尝试环境变量代理 (跳过已尝试过的 self.proxy)
+        for proxy_url in self._get_proxies():
+            if proxy_url == self.proxy:
+                continue
+            ok, msg = self._post_once(url, payload, proxy_url)
+            if ok:
+                return True, msg
+            last_error = f"代理 ({proxy_url}) 失败: {msg}"
 
         return False, last_error or "未知网络连接错误"
 

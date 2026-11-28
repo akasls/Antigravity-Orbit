@@ -7,7 +7,7 @@ from core.config import GEMINI_DIR
 class SkillsOptimizer:
     """Antigravity 内置技能与前置 Token 预算优化器"""
 
-    GUIDE_SKILL_NAMES = ["antigravity_guide", "migrate-workflows", "agy-customizations"]
+    GUIDE_SKILL_NAMES = ["antigravity_guide", "migrate-workflows", "agy-customizations", "migrate-agent-settings"]
 
     @classmethod
     def get_skills_dir(cls) -> Path:
