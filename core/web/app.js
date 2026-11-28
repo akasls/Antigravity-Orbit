@@ -1814,16 +1814,24 @@ async function handleAutoSwitchNow() {
 async function handleDeleteAccount(accountId, email) {
   if (!confirm(`确定要从账号池中移除账号 ${email} 吗？`)) return;
   if (!window.pywebview || !window.pywebview.api) return;
-  const res = await window.pywebview.api.delete_account(accountId);
-  showToast(res.message, res.success ? "success" : "error");
-  if (res.success) {
-    const data = await window.pywebview.api.get_account_pool();
-    if (data && data.success) {
-      appState.account_pool = data.data;
-    } else if (data && data.accounts) {
-      appState.account_pool = data;
+  try {
+    const res = await window.pywebview.api.delete_account(accountId);
+    showToast((res && res.message) || "操作完成", (res && res.success) ? "success" : "error");
+    if (res && res.success) {
+      if (res.data && Array.isArray(res.data.accounts)) {
+        appState.account_pool = res.data;
+      } else {
+        const data = await window.pywebview.api.get_account_pool();
+        if (data && data.success && data.data && Array.isArray(data.data.accounts)) {
+          appState.account_pool = data.data;
+        } else if (data && Array.isArray(data.accounts)) {
+          appState.account_pool = data;
+        }
+      }
+      renderAccountPool();
     }
-    renderAccountPool();
+  } catch (e) {
+    showToast("删除账号异常: " + e, "error");
   }
 }
 

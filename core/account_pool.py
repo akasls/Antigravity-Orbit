@@ -87,9 +87,12 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_SCOPES = [
+    "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/cloud-platform"
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    "https://www.googleapis.com/auth/aicode",
 ]
 
 # Cloud Code Quota API 端点 (Antigravity 官方客户端统一使用 daily-cloudcode-pa.googleapis.com 获取实时真实扣减额度)
@@ -467,26 +470,34 @@ class AccountPoolManager:
 
 
     # ------------------------------------------------------------------
-    # 存储与持久化
+    # 存储与持久化 (线程安全锁 + 原子落盘，彻底杜绝并发读写截断导致账号池暂时为空)
     # ------------------------------------------------------------------
+    _pool_io_lock = threading.RLock()
+
     def load_pool(self) -> Dict[str, Any]:
-        if self.db_path.exists():
-            try:
-                with open(self.db_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict) and "accounts" in data:
-                        self._pool_cache = data
-            except Exception as e:
-                print(f"[AccountPool] 读取账号数据库失败: {e}", file=sys.stderr)
-        return self._pool_cache
+        with self._pool_io_lock:
+            if self.db_path.exists():
+                try:
+                    with open(self.db_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict) and "accounts" in data:
+                            self._pool_cache = data
+                except Exception as e:
+                    print(f"[AccountPool] 读取账号数据库失败: {e}", file=sys.stderr)
+            return self._pool_cache
 
     def save_pool(self):
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.db_path, "w", encoding="utf-8") as f:
-                json.dump(self._pool_cache, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"[AccountPool] 保存账号数据库失败: {e}", file=sys.stderr)
+        with self._pool_io_lock:
+            try:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.db_path.with_suffix(".json.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._pool_cache, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(str(tmp_path), str(self.db_path))
+            except Exception as e:
+                print(f"[AccountPool] 保存账号数据库失败: {e}", file=sys.stderr)
 
     # ------------------------------------------------------------------
     # Windows 凭据管理器原生操作
@@ -1676,10 +1687,24 @@ class AccountPoolManager:
             tok_payload["id_token"] = token_data["id_token"]
 
         # 构建 Windows Credential Manager 目标载荷 (严格匹配 Antigravity 2.36+ StoredToken 结构)
+        # 保留或填充 writer_id 与 aicode_scope_sign_out_attempted_at，防止 2.36+ 重启时触发强制登出重授权
+        existing_writer_id = ""
+        existing_signout_ts = 0
+        try:
+            has_old, old_cred, _ = self.read_system_credential()
+            if has_old and isinstance(old_cred, dict):
+                existing_writer_id = old_cred.get("writer_id") or ""
+                existing_signout_ts = int(old_cred.get("aicode_scope_sign_out_attempted_at") or 0)
+        except Exception:
+            pass
+
         payload: Dict[str, Any] = {
             "token": tok_payload,
             "auth_method": auth_method,
+            "aicode_scope_sign_out_attempted_at": existing_signout_ts or int(time.time()),
         }
+        if existing_writer_id:
+            payload["writer_id"] = existing_writer_id
         target_email = (target_acc.get("email") or "").strip()
         if "@" in target_email:
             payload["id_token_email"] = target_email
