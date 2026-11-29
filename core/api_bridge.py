@@ -521,6 +521,158 @@ class OrbitApi:
         ok, msg, content = PromptManager.apply_custom_template(prompt_id)
         return {"success": ok, "message": msg, "content": content}
 
+    def get_prompt_projects(self) -> dict:
+        """获取最近使用的本地项目列表，用于按项目绑定 AGENTS.md"""
+        try:
+            projects = PromptManager.list_known_projects()
+            return {"success": True, "projects": projects}
+        except Exception as e:
+            return {"success": False, "projects": [], "message": str(e)}
+
+    def get_project_prompt(self, project_path: str) -> dict:
+        """读取指定项目根目录的 AGENTS.md"""
+        try:
+            content = PromptManager.read_project_prompt(project_path)
+            return {"success": True, "content": content}
+        except Exception as e:
+            return {"success": False, "content": "", "message": str(e)}
+
+    def save_project_prompt(self, project_path: str, content: str) -> dict:
+        """保存指定项目根目录的 AGENTS.md"""
+        ok, msg = PromptManager.save_project_prompt(project_path, content)
+        return {"success": ok, "message": msg}
+
+    def restore_project_prompt(self, project_path: str) -> dict:
+        """从备份恢复指定项目根目录的 AGENTS.md"""
+        ok, msg = PromptManager.restore_project_backup(project_path)
+        content = PromptManager.read_project_prompt(project_path) if ok else ""
+        return {"success": ok, "message": msg, "content": content}
+
+    def apply_template_to_project(self, prompt_id: str, project_path: str) -> dict:
+        """一键将自定义提示词应用到指定项目的 AGENTS.md"""
+        ok, msg, content = PromptManager.apply_custom_template_to_project(prompt_id, project_path)
+        return {"success": ok, "message": msg, "content": content}
+
+    def export_orbit_backup(self, include_secrets: bool = False) -> dict:
+        """导出 Orbit 完整配置、自定义提示词库与全局 AGENTS.md 为可迁移 JSON"""
+        try:
+            import copy
+            from datetime import datetime
+            from core.config import APP_VERSION
+
+            cfg = copy.deepcopy(load_config())
+            if not include_secrets:
+                ch = cfg.get("channels", {})
+                tg = ch.get("telegram", {})
+                if isinstance(tg, dict) and tg.get("bot_token"):
+                    tg["bot_token"] = "__REDACTED__"
+                for key in ("feishu", "wecom"):
+                    item = ch.get(key, {})
+                    if isinstance(item, dict):
+                        if item.get("webhook_url"):
+                            item["webhook_url"] = "__REDACTED__"
+                        if item.get("webhook"):
+                            item["webhook"] = "__REDACTED__"
+
+            payload = {
+                "schema": "orbit_backup_v1",
+                "app_version": APP_VERSION,
+                "exported_at": datetime.now().isoformat(timespec="seconds"),
+                "redacted": not bool(include_secrets),
+                "config": cfg,
+                "custom_templates": PromptManager.get_custom_templates(),
+                "global_agents_md": PromptManager.read_system_prompt(),
+            }
+            content_str = json.dumps(payload, ensure_ascii=False, indent=2)
+            tag = "full" if include_secrets else "redacted"
+            filename = f"orbit-backup-{tag}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+            return {
+                "success": True,
+                "filename": filename,
+                "content": content_str,
+                "redacted": not bool(include_secrets),
+            }
+        except Exception as e:
+            return {"success": False, "message": f"导出配置备份失败: {e}"}
+
+    def import_orbit_backup(self, backup_json_str: str) -> dict:
+        """导入 Orbit 配置备份（深度合并配置、跳过脱敏占位符、合并提示词模板并恢复全局 AGENTS.md）"""
+        try:
+            from core.config import deep_merge
+
+            if isinstance(backup_json_str, dict):
+                data = backup_json_str
+            else:
+                data = json.loads(str(backup_json_str or "").strip())
+
+            if not isinstance(data, dict) or data.get("schema") != "orbit_backup_v1":
+                return {"success": False, "message": "无效的备份文件格式（需要 orbit_backup_v1）"}
+
+            restored_parts = []
+
+            # 1. 合并 config.json（跳过 __REDACTED__ 占位符以防覆盖本机已有凭据）
+            in_cfg = data.get("config")
+            if isinstance(in_cfg, dict) and in_cfg:
+                import copy
+                clean_in = copy.deepcopy(in_cfg)
+                in_ch = clean_in.get("channels", {})
+                if isinstance(in_ch, dict):
+                    tg = in_ch.get("telegram", {})
+                    if isinstance(tg, dict) and tg.get("bot_token") == "__REDACTED__":
+                        tg.pop("bot_token", None)
+                    for key in ("feishu", "wecom"):
+                        item = in_ch.get(key, {})
+                        if isinstance(item, dict):
+                            if item.get("webhook_url") == "__REDACTED__":
+                                item.pop("webhook_url", None)
+                            if item.get("webhook") == "__REDACTED__":
+                                item.pop("webhook", None)
+
+                current_cfg = load_config()
+                deep_merge(current_cfg, clean_in)
+                save_config(current_cfg)
+                restored_parts.append("核心配置")
+
+            # 2. 合并自定义提示词模板（按 id 去重更新，不丢失已有模板）
+            in_tpls = data.get("custom_templates")
+            if isinstance(in_tpls, list) and in_tpls:
+                existing_tpls = PromptManager.get_custom_templates()
+                existing_by_id = {t.get("id"): idx for idx, t in enumerate(existing_tpls) if isinstance(t, dict) and t.get("id")}
+                added_or_updated = 0
+                for tpl in in_tpls:
+                    if not isinstance(tpl, dict) or not tpl.get("title"):
+                        continue
+                    tid = tpl.get("id")
+                    if tid and tid in existing_by_id:
+                        existing_tpls[existing_by_id[tid]] = tpl
+                    else:
+                        existing_tpls.append(tpl)
+                    added_or_updated += 1
+                PromptManager.PROMPT_DIR.mkdir(parents=True, exist_ok=True)
+                PromptManager.TEMPLATES_FILE.write_text(
+                    json.dumps(existing_tpls, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                restored_parts.append(f"{added_or_updated} 条提示词模板")
+
+            # 3. 恢复全局 AGENTS.md（仅当备份中包含该字段时）
+            if "global_agents_md" in data and isinstance(data["global_agents_md"], str):
+                PromptManager.save_system_prompt(data["global_agents_md"])
+                restored_parts.append("全局 AGENTS.md")
+
+            summary_str = "、".join(restored_parts) if restored_parts else "无变更项"
+            return {
+                "success": True,
+                "message": f"配置备份导入成功！已恢复：{summary_str}",
+                "config": load_config(),
+                "templates": PromptManager.get_custom_templates(),
+                "global_agents_md": PromptManager.read_system_prompt(),
+            }
+        except json.JSONDecodeError:
+            return {"success": False, "message": "备份文件 JSON 解析失败，请检查文件是否完整"}
+        except Exception as e:
+            return {"success": False, "message": f"导入配置备份失败: {e}"}
+
     def test_notifier(self, channel: str, params: dict) -> dict:
         """测试通知渠道 (调用各 Notifier 标准 test() 方法并返回真实回执)"""
         try:

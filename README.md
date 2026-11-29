@@ -58,18 +58,19 @@ pip install -r requirements.txt
 - **性能加速与磁盘瘦身**：支持 GPU 硬件加速、V8 4GB 堆内存扩容、解除后台降频、关闭自动更新与全栈去遥测（`--disable_telemetry=true`），以及一键清理 Chromium 渲染缓存（含 `GPUPersistentCache`、`GrShaderCache`、`ShaderCache`）与临时日志。
 
 ### 3. 规则与提示词
-- **全局系统提示词直读直写**：可视化编辑 `~/.gemini/config/AGENTS.md`，修改即刻生效，支持一键还原备份。
-- **自定义提示词库**：自由新建、编辑、删除常用专家角色与提示词模板，支持一键应用到反重力。
+- **全局与按项目独立提示词管理**：可视化编辑全局 `~/.gemini/config/AGENTS.md` 或自动发现的任意本地项目 `<project>/AGENTS.md`，修改即刻生效，支持一键还原备份。
+- **自定义提示词库**：自由新建、编辑、删除常用专家角色与提示词模板，支持一键应用到当前选中的全局或项目规则。
 - **说明型 Skills 裁剪**：安全裁剪内置重复引导文档（`antigravity_guide`、`migrate-workflows`、`agy-customizations`、`migrate-agent-settings`），每轮对话节约 10,000+ 前置 Token。
 
 ### 4. 代理服务 (取代 Proxifier)
 - 原生支持 HTTP / SOCKS5 代理，在 Electron 主进程、Session（含匿名浏览器分片 `persist:hub-browser-anonymous`）与 Go 后端 `language_server.exe`（`loginShellEnv`）全链路动态接管流量。
 - 支持本地代理端口智能探测（优先系统代理及 `10808` / `7890` / `7897` 等常见端口）、SOCKS5 协议握手校验与跨境延迟测速，修改后通过 CDP 秒级热生效。
 
-### 5. 任务重试 / 通知
+### 5. 任务重试 / 通知与远程控制
 - **任务异常自动重试自愈**：遇到网络抖动或偶发异常自动点击重试（可配置最大次数），恢复运行后自动重置计数。
-- **多渠道任务完成与异常推送**：支持 Telegram Bot（原生支持 HTTP / SOCKS5 代理且优先走用户代理）、飞书 Webhook、企业微信 Webhook。
-- **45 秒内容指纹去重**：严格拦截并发或重复步进触发的重复推送，确保每次任务完成仅发送 1 条精准通知。
+- **精准主任务通知与本轮统计**：严格过滤子代理内部完成事件，精准区分「等待您提交信息」与「主任务完成」；完成通知自动附带本轮耗时与 Token 消耗/缓存命中率统计，并支持「反重力在前台时免打扰」开关。
+- **Telegram 双向远程控制**：可选开启安全远程指令监听（严格校验 `chat_id`），在手机端随时发送 `/status`、`/accounts`、`/switch`、`/help` 查看状态与一键热切号。
+- **配置一键备份与迁移**：在 Orbit 设置中支持导出脱敏/完整配置备份（含所有开关、提示词模板与全局 `AGENTS.md`）并一键导入恢复。
 
 ---
 

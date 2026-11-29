@@ -5,6 +5,7 @@ import glob
 import sqlite3
 import re
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 from .config import BRAIN_DIR, DB_PATH, load_config, load_state, save_state
@@ -27,6 +28,7 @@ class AntigravityMonitor:
         self._notify_lock = threading.Lock()
         self._running = True
         self._lock = None
+        self._tg_poller = None
 
 
     def get_conversation_info(self, conv_id: str) -> dict | None:
@@ -179,6 +181,128 @@ class AntigravityMonitor:
 
         return False, ""
 
+    @staticmethod
+    def _format_duration_compact(seconds: float) -> str:
+        sec = max(0, int(round(seconds)))
+        if sec < 60:
+            return f"{sec}s"
+        mins, rem_s = divmod(sec, 60)
+        if mins < 60:
+            return f"{mins}m {rem_s}s"
+        hours, rem_m = divmod(mins, 60)
+        return f"{hours}h {rem_m:02d}m"
+
+    @staticmethod
+    def _format_tokens_compact(count: int) -> str:
+        n = max(0, int(count))
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.2f}M"
+        if n >= 1_000:
+            return f"{n / 1_000:.1f}k"
+        return str(n)
+
+    @staticmethod
+    def _parse_iso_ts(val: str) -> float | None:
+        if not val or not isinstance(val, str):
+            return None
+        try:
+            s = val.strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            return datetime.fromisoformat(s).timestamp()
+        except Exception:
+            return None
+
+    @classmethod
+    def _compute_turn_stats(cls, lines: list[str], max_step: int) -> str:
+        """
+        从 transcript.jsonl 计算本轮任务统计信息（从最近一次 USER_INPUT 到 max_step）：
+        - 耗时（created_at 差值）
+        - Token 消耗汇总（input_tokens / cache_read_tokens 命中率 / output_tokens）
+        """
+        if not lines:
+            return ""
+        parsed = []
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                s_idx = obj.get("step_index")
+                if s_idx is not None and s_idx <= max_step:
+                    parsed.append(obj)
+            except Exception:
+                continue
+        if not parsed:
+            return ""
+
+        start_idx = 0
+        for i in range(len(parsed) - 1, -1, -1):
+            if parsed[i].get("type") == "USER_INPUT" or parsed[i].get("source") == "USER":
+                start_idx = i
+                break
+
+        turn_entries = parsed[start_idx:]
+        timestamps = [cls._parse_iso_ts(e.get("created_at")) for e in turn_entries]
+        valid_ts = [t for t in timestamps if t is not None]
+        duration_sec = (max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else None
+
+        total_in = 0
+        total_cache = 0
+        total_out = 0
+        for e in turn_entries:
+            try:
+                total_in += int(e.get("input_tokens") or 0)
+                total_cache += int(e.get("cache_read_tokens") or 0)
+                total_out += int(e.get("output_tokens") or 0)
+            except Exception:
+                pass
+
+        parts = []
+        if duration_sec is not None and duration_sec >= 0:
+            parts.append(f"耗时 {cls._format_duration_compact(duration_sec)}")
+        if total_in > 0 or total_out > 0 or total_cache > 0:
+            in_total = total_in + total_cache
+            if in_total > 0 and total_cache > 0:
+                hit_pct = int(round(total_cache * 100.0 / in_total))
+                parts.append(f"输入 {cls._format_tokens_compact(in_total)} (缓存命中 {hit_pct}%)")
+            elif in_total > 0:
+                parts.append(f"输入 {cls._format_tokens_compact(in_total)}")
+            if total_out > 0:
+                parts.append(f"输出 {cls._format_tokens_compact(total_out)}")
+
+        if not parts:
+            return ""
+        return "[本轮统计] " + " | ".join(parts)
+
+    def _sync_telegram_poller(self):
+        """根据配置热启停 Telegram 双向远程指令轮询器"""
+        try:
+            custom = self.config.get("customization", {})
+            tg_cfg = self.config.get("channels", {}).get("telegram", {})
+            want_poller = bool(
+                custom.get("tg_bot_commands_enabled", False)
+                and tg_cfg.get("enabled", False)
+                and str(tg_cfg.get("bot_token", "")).strip()
+                and str(tg_cfg.get("chat_id", "")).strip()
+            )
+            if want_poller:
+                token = str(tg_cfg.get("bot_token", "")).strip()
+                chat_id = str(tg_cfg.get("chat_id", "")).strip()
+                proxy = str(tg_cfg.get("proxy", "")).strip()
+                if self._tg_poller is None or not self._tg_poller.matches_config(token, chat_id, proxy):
+                    if self._tg_poller is not None:
+                        self._tg_poller.stop()
+                    from notifiers.telegram import TelegramCommandPoller
+                    self._tg_poller = TelegramCommandPoller(token, chat_id, proxy)
+                    self._tg_poller.start()
+            elif self._tg_poller is not None:
+                self._tg_poller.stop()
+                self._tg_poller = None
+        except Exception as e:
+            Logger.log(f"同步 Telegram 指令轮询器异常: {e}", echo=False)
+
     def initialize_state_if_needed(self, pattern: str):
         """首次运行时记录现存所有会话的最大 step，避免历史消息刷屏"""
         if len(self.state.get("last_seen_steps", {})) == 0:
@@ -267,6 +391,12 @@ class AntigravityMonitor:
     def stop(self):
         """优雅停止监控引擎"""
         self._running = False
+        if self._tg_poller is not None:
+            try:
+                self._tg_poller.stop()
+            except Exception:
+                pass
+            self._tg_poller = None
         if self._lock:
             try:
                 self._lock.release()
@@ -301,6 +431,7 @@ class AntigravityMonitor:
             while self._running:
                 # 重新载入最新配置（支持热更新）
                 self.config = load_config()
+                self._sync_telegram_poller()
                 if not self.config.get("enabled", True):
                     time.sleep(self.config.get("scan_interval", 3.0))
                     continue
@@ -477,7 +608,9 @@ class AntigravityMonitor:
                                 self.dispatch_notification(proj_display, "等待您提交信息", target_response)
                             else:
                                 Logger.log(f"检测到主任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                                self.dispatch_notification(proj_display, "正常完成", target_response)
+                                stats_line = self._compute_turn_stats(lines, max_step)
+                                final_summary = f"{target_response}\n\n{stats_line}" if stats_line else target_response
+                                self.dispatch_notification(proj_display, "正常完成", final_summary)
 
                             # 更新状态
                             self.state["last_seen_steps"][conv_id] = max_step
@@ -529,6 +662,12 @@ class AntigravityMonitor:
 
                 time.sleep(self.config.get("scan_interval", 3.0))
         finally:
+            if self._tg_poller is not None:
+                try:
+                    self._tg_poller.stop()
+                except Exception:
+                    pass
+                self._tg_poller = None
             try:
                 if pid_file.exists():
                     pid_file.unlink()

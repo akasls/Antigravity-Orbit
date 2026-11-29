@@ -491,17 +491,22 @@
           </div>
         </div>
 
-        <!-- 3. 全局系统提示词定制 -->
+        <!-- 3. 系统与项目提示词定制 -->
         <div class="card card-editor">
-          <div class="card-header" style="border-bottom: 1px solid var(--border-card); margin-bottom: 0;">
-            <div class="card-title">当前全局系统提示词 (~/.gemini/config/AGENTS.md)</div>
-            <span class="badge-realtime">实时生效</span>
+          <div class="card-header" style="border-bottom: 1px solid var(--border-card); margin-bottom: 0; gap: 12px; flex-wrap: wrap;">
+            <div class="card-title" id="prompt-editor-title">当前全局系统提示词 (~/.gemini/config/AGENTS.md)</div>
+            <div style="display: flex; align-items: center; gap: 8px; margin-left: auto;">
+              <select class="select-clean" id="prompt-scope-select" style="max-width: 240px; font-size: 12px;" title="选择编辑与一键应用的目标范围">
+                <option value="">全局 (~/.gemini/config/AGENTS.md)</option>
+              </select>
+              <span class="badge-realtime">实时生效</span>
+            </div>
           </div>
           <div class="card-body" style="padding-top: 16px;">
             <div class="editor-toolbar">
               <div class="editor-file-badge">
                 <svg style="width: 14px; height: 14px; color: var(--accent);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                <span>AGENTS.md</span>
+                <span id="prompt-file-badge-name">AGENTS.md</span>
               </div>
               <div class="editor-stats">
                 <span id="prompt-char-count">0 字符</span> · 
@@ -720,7 +725,7 @@
         <div class="card">
           <div class="card-header">
             <div class="card-title">消息推送通道</div>
-            <span class="badge-realtime">⚡ 实时生效</span>
+            <span class="badge-realtime">实时生效</span>
           </div>
           <div class="card-body">
             <!-- Telegram -->
@@ -744,6 +749,18 @@
                   <input type="text" class="input-clean" id="tg-chat-id" placeholder="Chat ID (例如: 123456789)">
                 </div>
                 <input type="text" class="input-clean" id="tg-proxy" placeholder="本地代理 (可选，例如: http://127.0.0.1:7890)">
+                <div class="setting-row" style="padding: 8px 0 0 0; border-top: none;">
+                  <div class="row-info">
+                    <div class="row-title" style="font-size: 12.5px;">启用 Telegram 双向远程指令</div>
+                    <div class="row-desc">仅响应上方 Chat ID 发送的 /status、/accounts、/switch、/help 指令</div>
+                  </div>
+                  <div class="row-ctrl">
+                    <label class="switch">
+                      <input type="checkbox" id="tg-commands-enabled">
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -803,7 +820,7 @@
           <div class="pane-header-left">
             <div style="display: flex; align-items: center; gap: 8px;">
               <h1 class="pane-title">系统设置</h1>
-              <span class="badge-realtime">⚡ 实时生效</span>
+              <span class="badge-realtime">实时生效</span>
             </div>
             <div class="pane-desc">系统托盘常驻、开机自启动与运行环境管理</div>
           </div>
@@ -813,7 +830,7 @@
         <div class="card">
           <div class="card-header">
             <div class="card-title orbit-embedded-title-swap" data-embedded-title="运行与同步设置">托盘与开机自启</div>
-            <span class="badge-realtime">⚡ 实时生效</span>
+            <span class="badge-realtime">实时生效</span>
           </div>
           <div class="card-body">
             <div class="setting-row orbit-standalone-only">
@@ -889,6 +906,27 @@
           </div>
         </div>
 
+        <!-- 配置备份与迁移 -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">配置备份与迁移</div>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">导出 / 导入 Orbit 完整配置</div>
+                <div class="row-desc">一键备份 Orbit 各项开关、代理设置、自定义提示词库与全局 AGENTS.md；脱敏导出会自动隐藏 Bot Token 与 Webhook 密钥</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-export-backup-redacted">导出配置 (脱敏)</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-export-backup-full">导出完整配置</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-import-backup">导入配置备份</button>
+                <input type="file" id="input-import-orbit-backup" accept=".json,application/json" style="display: none;">
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 关于项目 -->
         <div class="card">
           <div class="card-header">
@@ -899,7 +937,7 @@
               <div class="row-info">
                 <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
                   <span>Antigravity Orbit</span>
-                  <span class="badge-version">v3.3.21</span>
+                  <span class="badge-version">v3.4.0</span>
                 </div>
                 <div class="row-desc" style="margin-top: 6px;">
                   全自动化 Antigravity 账号池管理、深度性能补丁、多语言界面本地化与任务自愈平台。

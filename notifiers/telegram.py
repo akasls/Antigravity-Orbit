@@ -1,9 +1,26 @@
 import os
 import json
+import sqlite3
+import threading
+import time
 import urllib.request
 import urllib.error
 from .base import BaseNotifier
 from core.utils import Logger, format_notification
+
+
+def _normalize_proxy_dict(proxy_url: str) -> dict | None:
+    if not proxy_url or not str(proxy_url).strip():
+        return None
+    p = str(proxy_url).strip()
+    if p.isdigit():
+        p = f"http://127.0.0.1:{p}"
+    elif "://" not in p:
+        p = f"http://{p}"
+    if p.startswith("socks5://"):
+        p = "socks5h://" + p[len("socks5://"):]
+    return {"http": p, "https": p}
+
 
 class TelegramNotifier(BaseNotifier):
     def __init__(self, config=None, chat_id: str = "", proxy: str = ""):
@@ -124,3 +141,277 @@ class TelegramNotifier(BaseNotifier):
             "当你使用反重力执行完任何任务或长跑测试时，任务完成通知将自动在此处提醒你。"
         )
         return self._send_payload(test_text)
+
+
+class TelegramCommandPoller:
+    """
+    轻量级安全 Telegram 双向指令轮询器：
+    - 仅响应与已配置 chat_id 完全一致的私聊/群组指令，拒绝任何第三方消息；
+    - 首次启动自动跳过历史积压消息，防止重启重复执行旧指令；
+    - 支持 /status、/accounts、/switch、/help。
+    """
+
+    def __init__(self, bot_token: str, chat_id: str, proxy: str = ""):
+        self.bot_token = str(bot_token or "").strip()
+        self.chat_id = str(chat_id or "").strip()
+        self.proxy = str(proxy or "").strip()
+        self._offset = 0
+        self._initialized_offset = False
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def is_authorized(self, incoming_chat_id) -> bool:
+        if not self.chat_id or incoming_chat_id is None:
+            return False
+        return str(incoming_chat_id).strip() == self.chat_id
+
+    def matches_config(self, bot_token: str, chat_id: str, proxy: str = "") -> bool:
+        return (
+            self.bot_token == str(bot_token or "").strip()
+            and self.chat_id == str(chat_id or "").strip()
+            and self.proxy == str(proxy or "").strip()
+        )
+
+    def _get_running_tasks_count(self) -> int:
+        try:
+            from core.config import DB_PATH
+            if not DB_PATH.exists():
+                return 0
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            try:
+                cur.execute(
+                    "SELECT COUNT(*) FROM conversation_summaries "
+                    "WHERE (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1) "
+                    "AND (parent_conversation_id IS NULL OR parent_conversation_id = '') "
+                    "AND (nesting_depth IS NULL OR nesting_depth = 0);"
+                )
+            except sqlite3.OperationalError:
+                cur.execute(
+                    "SELECT COUNT(*) FROM conversation_summaries "
+                    "WHERE status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1;"
+                )
+            row = cur.fetchone()
+            con.close()
+            return int(row[0] or 0) if row else 0
+        except Exception:
+            return 0
+
+    def _format_status(self) -> str:
+        from core.localization import LocalizationManager
+        from core.account_pool import AccountPoolManager
+
+        ag_running = False
+        try:
+            ag_running = LocalizationManager.is_running()
+        except Exception:
+            pass
+
+        running_tasks = self._get_running_tasks_count()
+
+        mgr = AccountPoolManager()
+        summary = mgr.get_accounts_summary()
+        accounts = summary.get("accounts", [])
+        active = next((a for a in accounts if a.get("is_active")), None)
+
+        def _acc_status(a: dict) -> str:
+            q = a.get("quota") or {}
+            return str(a.get("status") or q.get("status") or "HEALTHY").upper()
+
+        healthy_backups = sum(
+            1 for a in accounts
+            if not a.get("is_active") and _acc_status(a) in ("HEALTHY", "LOW_QUOTA", "WARNING")
+        )
+
+        lines = [
+            "【Antigravity Orbit 运行状态】",
+            f"• 客户端状态：{'运行中' if ag_running else '未运行'}",
+            f"• 进行中主任务：{running_tasks} 个",
+            f"• 账号池总数：{len(accounts)} 个（健康备用 {healthy_backups} 个）",
+        ]
+        if active:
+            q = active.get("quota") or {}
+            claude_pct = q.get("claude_5h_percent", q.get("claude_5h_pct", q.get("five_hour_percent", q.get("five_hour_pct", -1))))
+            gemini_pct = q.get("gemini_5h_percent", q.get("gemini_5h_pct", -1))
+            status_map = {
+                "HEALTHY": "正常",
+                "LOW_QUOTA": "紧张",
+                "WARNING": "紧张",
+                "EXHAUSTED": "耗尽",
+                "FORBIDDEN": "受限 (403)",
+                "RESTRICTED": "受限 (403)",
+                "EXPIRED": "已失效",
+            }
+            st_label = status_map.get(_acc_status(active), _acc_status(active))
+            c_str = f"{int(claude_pct)}%" if isinstance(claude_pct, (int, float)) and claude_pct >= 0 else "--"
+            g_str = f"{int(gemini_pct)}%" if isinstance(gemini_pct, (int, float)) and gemini_pct >= 0 else "--"
+            lines.append(f"• 当前账号：{active.get('email', '未知')} [{st_label}]")
+            lines.append(f"• 5h 配额：Claude {c_str} / Gemini {g_str}")
+        else:
+            lines.append("• 当前账号：无活跃账号")
+
+        return "\n".join(lines)
+
+    def _format_accounts(self) -> str:
+        from core.account_pool import AccountPoolManager
+
+        mgr = AccountPoolManager()
+        summary = mgr.get_accounts_summary()
+        accounts = summary.get("accounts", [])
+        if not accounts:
+            return "【账号池列表】\n当前账号池为空。"
+
+        status_map = {
+            "HEALTHY": "正常",
+            "LOW_QUOTA": "紧张",
+            "WARNING": "紧张",
+            "EXHAUSTED": "耗尽",
+            "FORBIDDEN": "受限",
+            "RESTRICTED": "受限",
+            "EXPIRED": "失效",
+        }
+        lines = [f"【账号池列表（共 {len(accounts)} 个）】"]
+        for idx, acc in enumerate(accounts[:25], 1):
+            email = acc.get("email") or acc.get("name") or "未知"
+            marker = "★ " if acc.get("is_active") else ""
+            q = acc.get("quota") or {}
+            raw_st = str(acc.get("status") or q.get("status") or "HEALTHY").upper()
+            st_label = status_map.get(raw_st, raw_st)
+            tier = acc.get("tier") or q.get("tier") or "Free"
+            c_pct = q.get("claude_5h_percent", q.get("claude_5h_pct", q.get("five_hour_percent", q.get("five_hour_pct", -1))))
+            g_pct = q.get("gemini_5h_percent", q.get("gemini_5h_pct", -1))
+            c_str = f"C:{int(c_pct)}%" if isinstance(c_pct, (int, float)) and c_pct >= 0 else "C:--"
+            g_str = f"G:{int(g_pct)}%" if isinstance(g_pct, (int, float)) and g_pct >= 0 else "G:--"
+            lines.append(f"{idx}. {marker}{email} [{st_label} | {tier}] {c_str} {g_str}")
+        if len(accounts) > 25:
+            lines.append(f"... 其余 {len(accounts) - 25} 个账号未展开")
+        return "\n".join(lines)
+
+    def _handle_switch(self) -> str:
+        from core.account_pool import AccountPoolManager
+
+        mgr = AccountPoolManager()
+        ok, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+        if ok and new_acc:
+            return f"【切号成功】已切换至：{new_acc.get('email', '未知')}\n{desc}"
+        return f"【切号未执行】{desc}"
+
+    def _format_help(self) -> str:
+        return (
+            "【Antigravity Orbit 远程指令】\n"
+            "/status - 查看客户端、任务与当前账号配额\n"
+            "/accounts - 查看账号池列表与各账号状态\n"
+            "/switch - 立即无感热切换至健康备用账号\n"
+            "/help - 显示本帮助信息"
+        )
+
+    def handle_command(self, text: str) -> str | None:
+        raw = str(text or "").strip()
+        if not raw or not raw.startswith("/"):
+            return None
+        cmd = raw.split()[0].split("@")[0].lower()
+        try:
+            if cmd == "/status":
+                return self._format_status()
+            if cmd == "/accounts":
+                return self._format_accounts()
+            if cmd == "/switch":
+                return self._handle_switch()
+            if cmd in ("/help", "/start"):
+                return self._format_help()
+            return "未知指令，请发送 /help 查看可用指令。"
+        except Exception as e:
+            return f"指令执行异常：{e}"
+
+    def _fetch_updates(self, timeout_sec: int = 15) -> list[dict]:
+        import requests
+        url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
+        params = {
+            "timeout": timeout_sec,
+            "allowed_updates": json.dumps(["message"]),
+        }
+        if self._offset > 0:
+            params["offset"] = self._offset
+
+        proxy_candidates = []
+        if self.proxy:
+            proxy_candidates.append(self.proxy)
+        proxy_candidates.append("")
+        for env_key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+            val = os.environ.get(env_key)
+            if val and val not in proxy_candidates:
+                proxy_candidates.append(val)
+
+        for p_url in proxy_candidates:
+            try:
+                resp = requests.get(
+                    url,
+                    params=params,
+                    proxies=_normalize_proxy_dict(p_url),
+                    timeout=timeout_sec + 8,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("ok") and isinstance(data.get("result"), list):
+                        return data["result"]
+                return []
+            except Exception:
+                continue
+        return []
+
+    def poll_once(self, timeout_sec: int = 15) -> int:
+        if not self.bot_token or not self.chat_id:
+            return 0
+        # 首次轮询用短超时快速跳过历史消息，防止重启重放旧指令
+        eff_timeout = 0 if not self._initialized_offset else timeout_sec
+        updates = self._fetch_updates(timeout_sec=eff_timeout)
+        if not self._initialized_offset:
+            self._initialized_offset = True
+            if updates:
+                max_id = max(int(u.get("update_id", 0)) for u in updates)
+                self._offset = max_id + 1
+            return 0
+
+        handled = 0
+        notifier = TelegramNotifier(self.bot_token, self.chat_id, self.proxy)
+        for upd in updates:
+            uid = int(upd.get("update_id", 0))
+            if uid >= self._offset:
+                self._offset = uid + 1
+            msg = upd.get("message") or {}
+            chat = msg.get("chat") or {}
+            if not self.is_authorized(chat.get("id")):
+                continue
+            text = msg.get("text") or ""
+            reply = self.handle_command(text)
+            if reply:
+                handled += 1
+                Logger.log(f"[Telegram指令] 收到 {text.strip()[:32]}，已回复结果")
+                notifier._send_payload(reply)
+        return handled
+
+    def _run_loop(self):
+        Logger.log("[Telegram指令] 双向远程指令监听已启动 (/status /accounts /switch)")
+        while self._running:
+            try:
+                self.poll_once(timeout_sec=15)
+            except Exception as e:
+                Logger.log(f"[Telegram指令] 轮询异常: {e}", echo=False)
+                time.sleep(5.0)
+            if not self._running:
+                break
+            time.sleep(0.5)
+        Logger.log("[Telegram指令] 双向远程指令监听已停止", echo=False)
+
+    def start(self):
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._thread = threading.Thread(target=self._run_loop, name="OrbitTelegramPoller", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._running = False

@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.3.21")
+        self.assertEqual(APP_VERSION, "3.4.0")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("auto_switch_on_low_quota"))
@@ -1954,6 +1954,173 @@ console.log('OK_EMBED');
             self.assertEqual(q3["status"], "FORBIDDEN")
             self.assertEqual(q3["five_hour_percent"], 0)
             self.assertIn("Permission denied", q3["error"])
+
+    def test_telegram_bidirectional_commands(self):
+        """测试 Telegram 双向远程指令鉴权与 /status /accounts /switch /help 响应"""
+        from unittest.mock import patch
+        from notifiers.telegram import TelegramCommandPoller
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+
+        poller = TelegramCommandPoller("123:FAKE_TOKEN", "99887766", "")
+        self.assertTrue(poller.is_authorized(99887766))
+        self.assertTrue(poller.is_authorized("99887766"))
+        self.assertFalse(poller.is_authorized("11111111"))
+        self.assertFalse(poller.is_authorized(None))
+
+        # 非指令文本忽略
+        self.assertIsNone(poller.handle_command("hello world"))
+        help_msg = poller.handle_command("/help")
+        self.assertIn("/status", help_msg)
+        self.assertIn("/accounts", help_msg)
+        self.assertIn("/switch", help_msg)
+
+        fake_summary = {
+            "accounts": [
+                {
+                    "id": "a1",
+                    "email": "active@example.com",
+                    "is_active": True,
+                    "status": "HEALTHY",
+                    "tier": "Pro",
+                    "quota": {"claude_5h_pct": 85, "gemini_5h_pct": 92},
+                },
+                {
+                    "id": "a2",
+                    "email": "backup@example.com",
+                    "is_active": False,
+                    "status": "HEALTHY",
+                    "tier": "Free",
+                    "quota": {"claude_5h_pct": 100, "gemini_5h_pct": 100},
+                },
+            ]
+        }
+        with patch.object(AccountPoolManager, "get_accounts_summary", return_value=fake_summary), \
+             patch.object(LocalizationManager, "is_running", return_value=True), \
+             patch.object(poller, "_get_running_tasks_count", return_value=1):
+            st_msg = poller.handle_command("/status@MyOrbitBot")
+            self.assertIn("运行中", st_msg)
+            self.assertIn("active@example.com", st_msg)
+            self.assertIn("Claude 85%", st_msg)
+            self.assertIn("健康备用 1 个", st_msg)
+
+            acc_msg = poller.handle_command("/accounts")
+            self.assertIn("active@example.com", acc_msg)
+            self.assertIn("backup@example.com", acc_msg)
+
+        with patch.object(
+            AccountPoolManager,
+            "auto_switch_on_low_quota",
+            return_value=(True, {"email": "backup@example.com"}, "已免重启热切换"),
+        ):
+            sw_msg = poller.handle_command("/switch")
+            self.assertIn("切号成功", sw_msg)
+            self.assertIn("backup@example.com", sw_msg)
+
+    def test_turn_duration_and_token_stats(self):
+        """测试主任务完成通知中的本轮耗时与 Token 消耗/缓存命中率统计"""
+        from core.monitor import AntigravityMonitor
+
+        lines = [
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER", "created_at": "2026-11-29T10:00:00Z"}),
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-11-29T10:00:30Z", "input_tokens": 2000, "cache_read_tokens": 8000, "output_tokens": 500}),
+            json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-11-29T10:01:25Z", "input_tokens": 1000, "cache_read_tokens": 9000, "output_tokens": 1300}),
+        ]
+        stats = AntigravityMonitor._compute_turn_stats(lines, max_step=3)
+        self.assertIn("[本轮统计]", stats)
+        self.assertIn("耗时 1m 25s", stats)
+        self.assertIn("输入 20.0k (缓存命中 85%)", stats)
+        self.assertIn("输出 1.8k", stats)
+
+        # 无时间戳与 token 字段时不输出噪音
+        empty_lines = [json.dumps({"step_index": 1, "type": "USER_INPUT"})]
+        self.assertEqual(AntigravityMonitor._compute_turn_stats(empty_lines, max_step=1), "")
+
+    def test_per_project_prompt_management(self):
+        """测试按项目独立管理 <project_root>/AGENTS.md 的读写、备份恢复与模板一键应用"""
+        import tempfile
+        from unittest.mock import patch
+        from core.prompt_manager import PromptManager
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "demo_project"
+            proj.mkdir()
+            tpl_dir = Path(td) / "tpl_cfg"
+
+            self.assertEqual(PromptManager.read_project_prompt(str(proj)), "")
+            ok, _ = PromptManager.save_project_prompt(str(proj), "v1 project rule")
+            self.assertTrue(ok)
+            self.assertEqual(PromptManager.read_project_prompt(str(proj)).strip(), "v1 project rule")
+
+            ok2, _ = PromptManager.save_project_prompt(str(proj), "v2 project rule")
+            self.assertTrue(ok2)
+            self.assertTrue((proj / "AGENTS.md.bak").exists())
+            self.assertEqual(PromptManager.read_project_prompt(str(proj)).strip(), "v2 project rule")
+
+            ok_r, _ = PromptManager.restore_project_backup(str(proj))
+            self.assertTrue(ok_r)
+            self.assertEqual(PromptManager.read_project_prompt(str(proj)).strip(), "v1 project rule")
+
+            # 一键应用模板到项目（使用隔离模板目录避免受宿主机用户自定义模板列表影响）
+            with patch.object(PromptManager, "PROMPT_DIR", tpl_dir), \
+                 patch.object(PromptManager, "TEMPLATES_FILE", tpl_dir / "prompt_templates.json"):
+                ok_a, _, applied_content = PromptManager.apply_custom_template_to_project("minimalist", str(proj))
+                self.assertTrue(ok_a)
+                self.assertIn("Minimalist", applied_content)
+                self.assertIn("Minimalist", PromptManager.read_project_prompt(str(proj)))
+
+    def test_orbit_config_backup_export_and_import(self):
+        """测试 Orbit 配置脱敏/完整导出与安全导入（导入脱敏包不覆盖本机已有密钥）"""
+        import tempfile
+        from unittest.mock import patch
+        from core.config import load_config, save_config
+        from core.prompt_manager import PromptManager
+
+        api = OrbitApi()
+        cfg = load_config()
+        cfg["customization"]["skip_notify_when_foreground"] = True
+        cfg["channels"]["telegram"]["bot_token"] = "999999:SUPER_SECRET_TOKEN"
+        cfg["channels"]["telegram"]["chat_id"] = "123456"
+        cfg["channels"]["feishu"]["webhook_url"] = "https://open.feishu.cn/hook/SECRET_HOOK"
+        save_config(cfg)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            with patch.object(PromptManager, "PROMPT_DIR", pdir), \
+                 patch.object(PromptManager, "PROMPT_FILE", pdir / "AGENTS.md"), \
+                 patch.object(PromptManager, "BACKUP_FILE", pdir / "AGENTS.md.bak"), \
+                 patch.object(PromptManager, "TEMPLATES_FILE", pdir / "prompt_templates.json"):
+                PromptManager.save_system_prompt("Global test rule v1")
+                PromptManager.save_custom_template("My Backup Tpl", "tpl body")
+
+                # 1. 脱敏导出必须隐藏密钥
+                exp_redacted = api.export_orbit_backup(include_secrets=False)
+                self.assertTrue(exp_redacted["success"])
+                self.assertTrue(exp_redacted["redacted"])
+                self.assertNotIn("SUPER_SECRET_TOKEN", exp_redacted["content"])
+                self.assertNotIn("SECRET_HOOK", exp_redacted["content"])
+                self.assertIn("__REDACTED__", exp_redacted["content"])
+
+                # 2. 完整导出保留密钥
+                exp_full = api.export_orbit_backup(include_secrets=True)
+                self.assertTrue(exp_full["success"])
+                self.assertIn("SUPER_SECRET_TOKEN", exp_full["content"])
+
+                # 3. 修改本地某项开关后导入脱敏备份：开关恢复，且本机真实密钥不被 __REDACTED__ 覆盖
+                cfg2 = load_config()
+                cfg2["customization"]["skip_notify_when_foreground"] = False
+                save_config(cfg2)
+
+                imp_res = api.import_orbit_backup(exp_redacted["content"])
+                self.assertTrue(imp_res["success"])
+                reloaded = load_config()
+                self.assertTrue(reloaded["customization"]["skip_notify_when_foreground"])
+                self.assertEqual(reloaded["channels"]["telegram"]["bot_token"], "999999:SUPER_SECRET_TOKEN")
+                self.assertEqual(reloaded["channels"]["feishu"]["webhook_url"], "https://open.feishu.cn/hook/SECRET_HOOK")
+
+                # 4. 非法 schema 拒绝导入
+                bad_res = api.import_orbit_backup('{"schema": "unknown"}')
+                self.assertFalse(bad_res["success"])
 
 
 if __name__ == "__main__":

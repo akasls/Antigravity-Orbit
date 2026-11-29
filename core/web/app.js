@@ -757,6 +757,7 @@ function renderConfigForm() {
   setInput('tg-bot-token', tg.bot_token || '');
   setInput('tg-chat-id', tg.chat_id || '');
   setInput('tg-proxy', tg.proxy || '');
+  setCheckbox('tg-commands-enabled', Boolean(custom.tg_bot_commands_enabled));
 
   const fs = ch.feishu || {};
   setCheckbox('feishu-enabled', Boolean(fs.enabled));
@@ -832,16 +833,82 @@ async function loadStorageAnalysis() {
   }
 }
 
+let activePromptScopePath = '';
+
+function updatePromptScopeHeader() {
+  const titleEl = document.getElementById('prompt-editor-title');
+  const badgeEl = document.getElementById('prompt-file-badge-name');
+  if (activePromptScopePath) {
+    const parts = activePromptScopePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    const projName = parts.length ? parts[parts.length - 1] : activePromptScopePath;
+    if (titleEl) titleEl.textContent = `项目专属提示词 (${projName}/AGENTS.md)`;
+    if (badgeEl) badgeEl.textContent = `${projName}/AGENTS.md`;
+  } else {
+    if (titleEl) titleEl.textContent = '当前全局系统提示词 (~/.gemini/config/AGENTS.md)';
+    if (badgeEl) badgeEl.textContent = 'AGENTS.md';
+  }
+}
+
+async function loadPromptProjects() {
+  const sel = document.getElementById('prompt-scope-select');
+  if (!sel || !window.pywebview || !window.pywebview.api || !window.pywebview.api.get_prompt_projects) return;
+  try {
+    const res = await window.pywebview.api.get_prompt_projects();
+    if (res && res.success && Array.isArray(res.projects)) {
+      const currentVal = activePromptScopePath || '';
+      const opts = ['<option value="">全局 (~/.gemini/config/AGENTS.md)</option>'];
+      res.projects.forEach(p => {
+        const tag = p.has_agents_md ? ' [已配置]' : '';
+        opts.push(`<option value="${escapeHtml(p.path)}">项目: ${escapeHtml(p.name)}${tag}</option>`);
+      });
+      sel.innerHTML = opts.join('');
+      sel.value = currentVal;
+    }
+  } catch (e) {
+    console.warn('加载项目列表失败:', e);
+  }
+}
+
+async function handlePromptScopeChange() {
+  const sel = document.getElementById('prompt-scope-select');
+  const textarea = document.getElementById('prompt-editor-content');
+  if (!sel || !textarea) return;
+  activePromptScopePath = sel.value || '';
+  updatePromptScopeHeader();
+
+  if (!activePromptScopePath) {
+    const p = appState.prompt || {};
+    textarea.value = typeof p.content === 'string' ? p.content : '';
+    updatePromptStats();
+    return;
+  }
+
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_project_prompt) return;
+  try {
+    const res = await window.pywebview.api.get_project_prompt(activePromptScopePath);
+    if (res && res.success) {
+      textarea.value = res.content || '';
+      updatePromptStats();
+    } else {
+      showToast(res ? res.message : '读取项目提示词失败', 'error');
+    }
+  } catch (e) {
+    showToast('读取项目提示词异常: ' + e, 'error');
+  }
+}
+
 /**
  * 渲染系统提示词
  */
 function renderPromptEditor() {
   const p = appState.prompt || {};
   const textarea = document.getElementById('prompt-editor-content');
-  if (textarea && typeof p.content === 'string') {
+  if (textarea && !activePromptScopePath && typeof p.content === 'string') {
     textarea.value = p.content;
     updatePromptStats();
   }
+  updatePromptScopeHeader();
+  loadPromptProjects();
 }
 
 function updatePromptStats() {
@@ -864,10 +931,16 @@ async function handleSavePrompt() {
     return;
   }
   try {
-    const res = await window.pywebview.api.save_system_prompt(content);
+    let res;
+    if (activePromptScopePath) {
+      res = await window.pywebview.api.save_project_prompt(activePromptScopePath, content);
+    } else {
+      res = await window.pywebview.api.save_system_prompt(content);
+    }
     if (res && res.success) {
-      if (appState.prompt) appState.prompt.content = content;
-      showToast("全局系统提示词已保存生效！", "success");
+      if (!activePromptScopePath && appState.prompt) appState.prompt.content = content;
+      showToast(res.message || "系统提示词已保存生效！", "success");
+      if (activePromptScopePath) loadPromptProjects();
     } else {
       showToast(res ? res.message : "保存提示词失败", "error");
     }
@@ -879,14 +952,19 @@ async function handleSavePrompt() {
 async function handleRestorePrompt() {
   if (!window.pywebview || !window.pywebview.api) return;
   try {
-    const res = await window.pywebview.api.restore_prompt_backup();
+    let res;
+    if (activePromptScopePath) {
+      res = await window.pywebview.api.restore_project_prompt(activePromptScopePath);
+    } else {
+      res = await window.pywebview.api.restore_prompt_backup();
+    }
     if (res && res.success) {
       const textarea = document.getElementById('prompt-editor-content');
       if (textarea) {
         textarea.value = res.content || '';
         updatePromptStats();
       }
-      if (appState.prompt) appState.prompt.content = res.content || '';
+      if (!activePromptScopePath && appState.prompt) appState.prompt.content = res.content || '';
       showToast(res.message || "已从备份成功还原系统提示词！", "success");
     } else {
       showToast(res ? res.message : "还原提示词失败", "error");
@@ -1053,15 +1131,21 @@ async function applyCustomPrompt(templateId) {
   if (!window.pywebview || !window.pywebview.api) return;
 
   try {
-    const res = await window.pywebview.api.apply_custom_prompt(templateId);
+    let res;
+    if (activePromptScopePath) {
+      res = await window.pywebview.api.apply_template_to_project(templateId, activePromptScopePath);
+    } else {
+      res = await window.pywebview.api.apply_custom_prompt(templateId);
+    }
     if (res && res.success) {
       const textarea = document.getElementById('prompt-editor-content');
       if (textarea) {
         textarea.value = res.content || '';
         updatePromptStats();
       }
-      if (appState.prompt) appState.prompt.content = res.content || '';
-      showToast(res.message || "已成功应用提示词到全局系统规则！", "success");
+      if (!activePromptScopePath && appState.prompt) appState.prompt.content = res.content || '';
+      showToast(res.message || "已成功应用提示词！", "success");
+      if (activePromptScopePath) loadPromptProjects();
     } else {
       showToast(res ? res.message : "应用提示词失败", "error");
     }
@@ -1158,6 +1242,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
         chat_id: getInput('tg-chat-id'),
         proxy: getInput('tg-proxy')
       };
+      cfg.customization.tg_bot_commands_enabled = getCheckbox('tg-commands-enabled');
     }
 
     const feishuEl = document.getElementById('feishu-enabled');
@@ -1242,7 +1327,7 @@ function setupEvents() {
     'custom-proxy-enabled', 'custom-proxy-type',
     'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
-    'tg-enabled', 'feishu-enabled', 'wecom-enabled',
+    'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled',
     'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle'
   ];
   autoSaveChecks.forEach(id => {
@@ -1455,6 +1540,83 @@ function setupEvents() {
         window.open('https://github.com/akasls/Antigravity-Orbit', '_blank');
       }
     });
+  }
+
+  // 项目范围提示词切换
+  const promptScopeSelect = document.getElementById('prompt-scope-select');
+  if (promptScopeSelect) {
+    promptScopeSelect.addEventListener('change', handlePromptScopeChange);
+  }
+
+  // Orbit 配置备份导出与导入
+  const btnExportRedacted = document.getElementById('btn-export-backup-redacted');
+  const btnExportFull = document.getElementById('btn-export-backup-full');
+  const btnImportBackup = document.getElementById('btn-import-backup');
+  const inputImportBackup = document.getElementById('input-import-orbit-backup');
+
+  if (btnExportRedacted) {
+    btnExportRedacted.addEventListener('click', () => handleExportOrbitBackup(false));
+  }
+  if (btnExportFull) {
+    btnExportFull.addEventListener('click', () => handleExportOrbitBackup(true));
+  }
+  if (btnImportBackup && inputImportBackup) {
+    btnImportBackup.addEventListener('click', () => {
+      inputImportBackup.value = '';
+      inputImportBackup.click();
+    });
+    inputImportBackup.addEventListener('change', handleImportOrbitBackupFile);
+  }
+}
+
+async function handleExportOrbitBackup(includeSecrets) {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.export_orbit_backup) {
+    showToast("当前环境不支持配置导出", "warning");
+    return;
+  }
+  try {
+    const res = await window.pywebview.api.export_orbit_backup(Boolean(includeSecrets));
+    if (res && res.success && res.content) {
+      const blob = new Blob([res.content], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename || 'orbit-backup.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(includeSecrets ? "完整配置备份已导出" : "脱敏配置备份已导出（已隐藏敏感密钥）", "success");
+    } else {
+      showToast(res ? res.message : "导出配置备份失败", "error");
+    }
+  } catch (e) {
+    showToast("导出配置备份异常: " + e, "error");
+  }
+}
+
+async function handleImportOrbitBackupFile(ev) {
+  const file = ev && ev.target && ev.target.files ? ev.target.files[0] : null;
+  if (!file) return;
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.import_orbit_backup) {
+    showToast("当前环境不支持配置导入", "warning");
+    return;
+  }
+  try {
+    const text = await file.text();
+    const res = await window.pywebview.api.import_orbit_backup(text);
+    if (res && res.success) {
+      if (res.config) appState.config = res.config;
+      if (!appState.prompt) appState.prompt = {};
+      if (Array.isArray(res.templates)) appState.prompt.templates = res.templates;
+      if (typeof res.global_agents_md === 'string') appState.prompt.content = res.global_agents_md;
+      renderAll();
+      showToast(res.message || "配置备份已导入并生效！", "success");
+    } else {
+      showToast(res ? res.message : "导入配置备份失败", "error");
+    }
+  } catch (e) {
+    showToast("导入配置备份异常: " + e, "error");
   }
 }
 
