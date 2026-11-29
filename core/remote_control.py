@@ -469,6 +469,12 @@ class RemoteController:
                 # 与 Antigravity 主界面一致：只展示用户消息、模型正文回复与明确错误，不刷屏显示中间工具调用
                 role = ""
                 if src == "USER" or mtype == "USER_INPUT":
+                    # 提取纯净用户正文（剥离 <USER_REQUEST> 外壳与 <ADDITIONAL_METADATA>/<SYSTEM_MESSAGE> 系统注入）
+                    m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
+                    if m_req:
+                        content = m_req.group(1).strip()
+                    else:
+                        content = re.sub(r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>", "", content).strip()
                     if not content:
                         continue
                     role = "user"
