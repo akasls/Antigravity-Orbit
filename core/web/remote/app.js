@@ -1,9 +1,11 @@
 (() => {
   const state = {
     conversations: [],
+    collapsedProjects: new Set(),
     activeConvId: '',
     activeConvTitle: '',
     maxStep: -1,
+    isRunning: false,
     pollTimer: null,
   };
 
@@ -17,6 +19,48 @@
       .replace(/"/g, '&quot;');
   }
 
+  // 安全轻量 Markdown 渲染（仅针对 AI 回复，先全量转义防 XSS）
+  function renderMarkdown(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const codeBlocks = [];
+    let safe = esc(text);
+    safe = safe.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
+      return `@@CODEBLOCK_${idx}@@`;
+    });
+    safe = safe.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+
+    const lines = safe.split('\n');
+    const out = [];
+    let inUl = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        const idx = parseInt(trimmed.match(/^@@CODEBLOCK_(\d+)@@$/)[1], 10);
+        out.push(codeBlocks[idx] || '');
+        continue;
+      }
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        out.push(`<h3>${trimmed.replace(/^#{1,3}\s+/, '')}</h3>`);
+        continue;
+      }
+      if (/^[-*•]\s+/.test(trimmed)) {
+        if (!inUl) { out.push('<ul>'); inUl = true; }
+        out.push(`<li>${trimmed.replace(/^[-*•]\s+/, '')}</li>`);
+        continue;
+      }
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (trimmed) out.push(`<p>${line}</p>`);
+    }
+    if (inUl) out.push('</ul>');
+    return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, i) => codeBlocks[parseInt(i, 10)] || '');
+  }
+
   function toast(msg, type = 'ok') {
     const box = $('toast-box');
     if (!box) return;
@@ -24,7 +68,7 @@
     el.className = `toast-item ${type}`;
     el.textContent = msg;
     box.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => el.remove(), 3000);
   }
 
   async function api(url, opts = {}) {
@@ -69,17 +113,11 @@
   async function checkAuth() {
     try {
       const st = await fetch('/api/remote/auth_status', { credentials: 'same-origin' }).then(r => r.json());
-      if (!st.enabled) {
-        showLogin('本机尚未在 Orbit 设置中开启「远程网页控制」开关');
-        return;
-      }
-      if (!st.configured) {
-        showLogin('请先在本机 Orbit 设置中配置远程访问密码');
-        return;
-      }
+      if (!st.enabled) { showLogin('本机尚未在 Orbit 设置中开启「远程网页控制」开关'); return; }
+      if (!st.configured) { showLogin('请先在本机 Orbit 设置中配置远程访问密码'); return; }
       if (st.authenticated) showApp();
       else showLogin();
-    } catch (e) {
+    } catch (_) {
       showLogin('无法连接 Orbit 服务');
     }
   }
@@ -126,18 +164,51 @@
   function renderConvList() {
     const box = $('conv-list');
     if (!state.conversations.length) {
-      box.innerHTML = '<div class="empty-hint">暂无会话记录</div>';
+      box.innerHTML = '<div class="empty-hint">暂无项目与对话</div>';
       return;
     }
-    box.innerHTML = state.conversations.map(c => `
-      <button type="button" class="conv-item ${c.id === state.activeConvId ? 'active' : ''}" data-id="${esc(c.id)}">
-        <div class="conv-item-top">
-          <span class="conv-dot ${c.is_running ? 'running' : ''}"></span>
-          <span class="conv-title">${esc(c.title)}</span>
+
+    // 按项目分组，保持最近活跃项目在前
+    const groupMap = new Map();
+    for (const c of state.conversations) {
+      const proj = (c.project_name || '默认工程').trim();
+      if (!groupMap.has(proj)) groupMap.set(proj, []);
+      groupMap.get(proj).push(c);
+    }
+
+    const htmlParts = [];
+    for (const [projName, items] of groupMap.entries()) {
+      const collapsed = state.collapsedProjects.has(projName);
+      htmlParts.push(`
+        <div class="project-group ${collapsed ? 'collapsed' : ''}" data-proj="${esc(projName)}">
+          <button type="button" class="project-group-header" data-toggle-proj="${esc(projName)}">
+            <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+            <svg class="project-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span class="project-name" title="${esc(projName)}">${esc(projName)}</span>
+            <span class="project-count">${items.length}</span>
+          </button>
+          <div class="project-group-items">
+            ${items.map(c => `
+              <button type="button" class="conv-item ${c.id === state.activeConvId ? 'active' : ''}" data-id="${esc(c.id)}">
+                <span class="conv-dot ${c.is_running ? 'running' : ''}"></span>
+                <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+              </button>
+            `).join('')}
+          </div>
         </div>
-        <div class="conv-proj">${esc(c.project_name)} · ${c.is_running ? '运行中' : '空闲'}</div>
-      </button>
-    `).join('');
+      `);
+    }
+    box.innerHTML = htmlParts.join('');
+
+    box.querySelectorAll('[data-toggle-proj]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = btn.getAttribute('data-toggle-proj');
+        if (state.collapsedProjects.has(p)) state.collapsedProjects.delete(p);
+        else state.collapsedProjects.add(p);
+        renderConvList();
+      });
+    });
+
     box.querySelectorAll('.conv-item').forEach(btn => {
       btn.addEventListener('click', () => {
         const found = state.conversations.find(x => x.id === btn.dataset.id);
@@ -147,13 +218,33 @@
     });
   }
 
+  function updateRunningIndicator(isRunning) {
+    const inner = $('messages-inner');
+    if (!inner) return;
+    const old = document.getElementById('live-running-indicator');
+    if (isRunning) {
+      if (!old) {
+        const el = document.createElement('div');
+        el.id = 'live-running-indicator';
+        el.className = 'running-indicator';
+        el.innerHTML = '<span class="running-dot"></span><span>Antigravity 正在思考与执行...</span>';
+        inner.appendChild(el);
+      } else {
+        inner.appendChild(old);
+      }
+    } else if (old) {
+      old.remove();
+    }
+  }
+
   function selectConversation(conv) {
     state.activeConvId = conv.id;
     state.activeConvTitle = conv.title;
     state.maxStep = -1;
+    state.isRunning = Boolean(conv.is_running);
     $('active-conv-title').textContent = conv.title;
     $('active-conv-sub').textContent = `${conv.project_name} · ${conv.is_running ? '运行中' : '空闲'}`;
-    $('messages-pane').innerHTML = '<div class="empty-hint">加载对话记录中...</div>';
+    $('messages-inner').innerHTML = '<div class="empty-hint">加载对话中...</div>';
     renderConvList();
     fetchMessages(conv.id, true);
   }
@@ -164,28 +255,41 @@
       const res = await api(`/api/remote/messages?conv_id=${encodeURIComponent(convId)}&after_step=${after}`);
       if (!res || !res.success || convId !== state.activeConvId) return;
       const pane = $('messages-pane');
-      const msgs = res.messages || [];
-      if (reset) pane.innerHTML = '';
-      if (reset && !msgs.length) {
-        pane.innerHTML = '<div class="empty-hint">该会话暂无可显示的消息</div>';
-      } else if (msgs.length) {
-        const atBottom = (pane.scrollHeight - pane.scrollTop - pane.clientHeight) < 80;
-        msgs.forEach(m => {
-          const card = document.createElement('div');
-          card.className = `msg-card ${m.role}`;
-          const roleLabel = m.role === 'user' ? '你' : (m.role === 'assistant' ? 'Antigravity' : (m.role === 'error' ? '错误' : '工具执行'));
-          let html = `<div class="msg-meta"><span>${roleLabel}</span><span>#${m.step}</span></div>`;
-          if (m.tools && m.tools.length) {
-            html += '<div>' + m.tools.map(t => `<span class="tool-chip">${esc(t.name)}${t.hint ? ': ' + esc(t.hint) : ''}</span>`).join('') + '</div>';
-          }
-          if (m.text) {
-            html += `<div>${esc(m.text)}</div>`;
-          }
-          card.innerHTML = html;
-          pane.appendChild(card);
-        });
-        if (reset || atBottom) pane.scrollTop = pane.scrollHeight;
+      const inner = $('messages-inner');
+      const msgs = (res.messages || []).filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'error');
+      const atBottom = (pane.scrollHeight - pane.scrollTop - pane.clientHeight) < 90;
+
+      if (reset) {
+        inner.innerHTML = '';
+        if (!msgs.length && !res.is_running) {
+          inner.innerHTML = '<div class="empty-hint">暂无对话内容</div>';
+        }
       }
+
+      if (msgs.length) {
+        const emptyEl = inner.querySelector('.empty-hint');
+        if (emptyEl) emptyEl.remove();
+        msgs.forEach(m => {
+          const row = document.createElement('div');
+          row.className = `msg-row ${m.role}`;
+          const bubble = document.createElement('div');
+          bubble.className = 'msg-bubble';
+          if (m.role === 'assistant') {
+            bubble.innerHTML = renderMarkdown(m.text);
+          } else {
+            bubble.textContent = m.text || '';
+          }
+          row.appendChild(bubble);
+          inner.appendChild(row);
+        });
+      }
+
+      state.isRunning = Boolean(res.is_running);
+      updateRunningIndicator(state.isRunning);
+      if (reset || (msgs.length && atBottom)) {
+        pane.scrollTop = pane.scrollHeight;
+      }
+
       if (typeof res.max_step === 'number' && res.max_step > state.maxStep) {
         state.maxStep = res.max_step;
       }
@@ -235,7 +339,7 @@
         if (state.activeConvId) fetchMessages(state.activeConvId, false);
         refreshOverview();
       }, 900);
-    } catch (e) {
+    } catch (_) {
       toast('操作异常', 'err');
     }
   }
@@ -254,7 +358,7 @@
       } else {
         $('shot-status').textContent = (res && res.message) || '抓取失败';
       }
-    } catch (e) {
+    } catch (_) {
       $('shot-status').textContent = '抓取异常';
     }
   }

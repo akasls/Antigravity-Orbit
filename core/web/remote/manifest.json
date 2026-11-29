@@ -1,9 +1,9 @@
 {
   "name": "Antigravity Orbit Remote",
-  "short_name": "Orbit Remote",
+  "short_name": "Antigravity",
   "start_url": "/remote/",
   "display": "standalone",
-  "background_color": "#0e1117",
-  "theme_color": "#0e1117",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "description": "Antigravity Orbit 远程网页控制台"
 }

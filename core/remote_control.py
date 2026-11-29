@@ -466,39 +466,27 @@ class RemoteController:
                 tool_calls = obj.get("tool_calls") or []
                 status = obj.get("status") or ""
 
-                role = "system"
+                # 与 Antigravity 主界面一致：只展示用户消息、模型正文回复与明确错误，不刷屏显示中间工具调用
+                role = ""
                 if src == "USER" or mtype == "USER_INPUT":
+                    if not content:
+                        continue
                     role = "user"
                 elif status == "ERROR" or mtype == "ERROR_MESSAGE":
+                    if not content:
+                        continue
                     role = "error"
                 elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
-                    role = "assistant" if (content and not tool_calls) else "tool"
-                elif tool_calls:
-                    role = "tool"
+                    if not content:
+                        continue
+                    role = "assistant"
                 else:
                     continue
-
-                if role == "tool" and not tool_calls and not content:
-                    continue
-
-                tc_summary = []
-                for tc in tool_calls:
-                    if isinstance(tc, dict):
-                        tc_name = tc.get("name") or "tool"
-                        tc_args = tc.get("args") or {}
-                        hint = ""
-                        if isinstance(tc_args, dict):
-                            for k in ("CommandLine", "Path", "query", "toolSummary", "focus"):
-                                if tc_args.get(k):
-                                    hint = str(tc_args[k])[:120]
-                                    break
-                        tc_summary.append({"name": tc_name, "hint": hint})
 
                 messages.append({
                     "step": s_idx,
                     "role": role,
-                    "text": content[:4000],
-                    "tools": tc_summary,
+                    "text": content[:8000],
                     "created_at": obj.get("created_at") or "",
                     "input_tokens": int(obj.get("input_tokens") or 0),
                     "cache_read_tokens": int(obj.get("cache_read_tokens") or 0),
