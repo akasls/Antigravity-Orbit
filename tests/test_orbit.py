@@ -1955,6 +1955,22 @@ console.log('OK_EMBED');
             self.assertEqual(q3["five_hour_percent"], 0)
             self.assertIn("Permission denied", q3["error"])
 
+        # 场景 4: 前三个只读查询全返回 200，但 generateContent 推理探活返回 403 ToS 封禁（真实封号特征）
+        tos_err = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."
+        calls_tos = [
+            (200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}, "cloudaicompanionProject": "proj-123"}, ""),
+            (200, {"groups": []}, ""),
+            (200, {"models": {}}, ""),
+            (403, {"error": {"code": 403, "message": tos_err, "status": "PERMISSION_DENIED"}}, "PERMISSION_DENIED"),
+        ]
+        with patch.object(AccountPoolManager, "_make_request", side_effect=calls_tos):
+            q4 = AccountPoolManager.fetch_account_quota_data("fake_at", check_inference=True)
+            self.assertEqual(q4["status"], "FORBIDDEN")
+            self.assertEqual(q4["five_hour_percent"], 0)
+            self.assertEqual(q4["claude_5h_percent"], 0)
+            self.assertEqual(q4["gemini_5h_percent"], 0)
+            self.assertIn("Terms of Service", q4["error"])
+
     def test_telegram_bidirectional_commands(self):
         """测试 Telegram 双向远程指令鉴权与 /status /accounts /switch /help 响应"""
         from unittest.mock import patch

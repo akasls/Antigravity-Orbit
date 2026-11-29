@@ -1888,6 +1888,45 @@ input:checked + .slider:before {
   border-color: #fecaca;
 }
 
+.account-anomaly-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.08);
+  color: #dc2626;
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.account-anomaly-banner:hover {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.55);
+}
+.account-anomaly-tag {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.account-anomaly-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.9;
+}
+.account-anomaly-more {
+  flex-shrink: 0;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
 .status-tag-error {
   background: #fffbeb;
   color: #d97706;

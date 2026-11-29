@@ -585,12 +585,27 @@ function renderAccountPool() {
     } else if (q.status === 'EXPIRED') {
       statusBadge = `<button class="status-tag status-tag-btn status-tag-expired" onclick="showAccountStatusModal('${acc.id}')" title="点击查看失效原因与诊断详情">已失效</button>`;
     } else if (q.status === 'ERROR') {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-error" onclick="showAccountStatusModal('${acc.id}')" title="点击查看异常原因与诊断详情">未同步</button>`;
+      statusBadge = `<button class="status-tag status-tag-btn status-tag-error" onclick="showAccountStatusModal('${acc.id}')" title="点击查看异常原因与诊断详情">异常</button>`;
     } else if (minPct <= 0 || q.status === 'EXHAUSTED' || minPct < 15) {
       statusBadge = `<button class="status-tag status-tag-btn status-tag-exhausted" onclick="showAccountStatusModal('${acc.id}')" title="点击查看耗尽状态与诊断详情">耗尽</button>`;
     } else if (minPct < 40 || q.status === 'LOW') {
       statusBadge = `<button class="status-tag status-tag-btn status-tag-low" onclick="showAccountStatusModal('${acc.id}')" title="点击查看配额状态与诊断详情">紧张</button>`;
     }
+
+    const isAbnormal = (q.status === 'FORBIDDEN' || q.status === 'EXPIRED' || q.status === 'ERROR');
+    const anomalyPrefix = q.status === 'FORBIDDEN' ? '账号受限 (403)' : (q.status === 'EXPIRED' ? '授权已失效 (401)' : '状态异常');
+    const anomalyBrief = escapeHtml(
+      (q.error && String(q.error).trim())
+        ? String(q.error).trim()
+        : (q.status === 'FORBIDDEN' ? 'Google 拒绝访问，账号已被限制使用 Antigravity' : '点击查看详细报错原因')
+    );
+    const anomalyBannerHtml = isAbnormal ? `
+        <button type="button" class="account-anomaly-banner" onclick="showAccountStatusModal('${acc.id}')" title="点击查看完整异常原因与诊断详情">
+          <span class="account-anomaly-tag">${anomalyPrefix}</span>
+          <span class="account-anomaly-text">${anomalyBrief}</span>
+          <span class="account-anomaly-more">详情 &rsaquo;</span>
+        </button>
+    ` : '';
 
 
     const avatarHtml = acc.avatar 
@@ -682,6 +697,8 @@ function renderAccountPool() {
             </div>
           </div>
         </div>
+
+        ${anomalyBannerHtml}
 
         <div class="account-card-footer">
           <span style="font-size: 11px; color: var(--text-dim);">${acc.last_refreshed_text || '刚刚'}</span>

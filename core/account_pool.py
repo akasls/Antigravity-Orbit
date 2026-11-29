@@ -793,11 +793,17 @@ class AccountPoolManager:
         return False, None, f"获取用户信息失败 (HTTP {code}): {text}"
 
     @classmethod
-    def fetch_account_quota_data(cls, access_token: str, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """深度查询账号额度（订阅计划、5h额度、周度额度、各模型额度），杜绝假 100%"""
+    def fetch_account_quota_data(
+        cls,
+        access_token: str,
+        project_id: Optional[str] = None,
+        check_inference: bool = True,
+    ) -> Dict[str, Any]:
+        """深度查询账号额度（订阅计划、5h额度、周度额度、各模型额度及推理权限探活），杜绝 403 受限账号假正常"""
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
         }
 
         quota_result = {
@@ -1109,6 +1115,40 @@ class AccountPoolManager:
             for m_id in quota_result.get("models", {}):
                 quota_result["models"][m_id]["percent"] = 0
                 quota_result["models"][m_id]["remainingFraction"] = 0.0
+
+        # 4. 轻量推理权限探活 (v1internal:generateContent, maxOutputTokens=1)
+        # Google 对 ToS 封禁/受限账号在 loadCodeAssist / retrieveUserQuotaSummary / fetchAvailableModels 均可能返回 200，
+        # 只有在真正调用 generateContent 时才返回 403 PERMISSION_DENIED，因此必须执行一次极轻量推理探活以彻底杜绝假正常。
+        if check_inference and quota_result["status"] not in ["EXPIRED", "ERROR", "FORBIDDEN"]:
+            probe_proj = quota_result.get("project_id") or ""
+            probe_payload: Dict[str, Any] = {
+                "model": "gemini-2.5-flash",
+                "request": {
+                    "contents": [{"role": "user", "parts": [{"text": "1"}]}],
+                    "generationConfig": {"maxOutputTokens": 1},
+                },
+            }
+            if probe_proj and probe_proj != "aicode-consumers":
+                probe_payload["project"] = probe_proj
+            g_code, g_data, g_err = cls._make_request(
+                "POST",
+                f"{CLOUD_CODE_PROD_URL}/v1internal:generateContent",
+                headers=headers,
+                json_data=probe_payload,
+                timeout=10,
+            )
+            g_err_l = (g_err or "").lower()
+            if g_code == 401:
+                return _finalize_status("EXPIRED", "登录授权已失效 (401)，请重新登录或更新 Token")
+            elif g_code == 403 or "permission_denied" in g_err_l or "violation of terms of service" in g_err_l or "disabled in this account" in g_err_l:
+                detail_msg = _extract_api_error(
+                    g_data,
+                    g_err,
+                    "Google API 拒绝访问 (403 Forbidden)：该账号已被限制使用 Antigravity",
+                )
+                return _finalize_status("FORBIDDEN", detail_msg)
+            elif g_code == 200:
+                quota_result["inference_verified_at"] = int(time.time())
 
         # 综合评定健康度 (低于15%极低/耗尽，低于40%紧张，>=40%健康充足)
         if quota_result["status"] not in ["EXPIRED", "ERROR", "FORBIDDEN"]:
@@ -1969,7 +2009,11 @@ class AccountPoolManager:
 
             return False, curr_acc, f"自动热切换失败（已顺延尝试 {len(ranked_candidates)} 个备用账号）: {last_fail_msg}"
 
-    def refresh_single_account_quota(self, account_id: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    def refresh_single_account_quota(
+        self,
+        account_id: str,
+        force_inference_check: bool = True,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """刷新单个账号的最新额度 (并发安全：仅回写该账号，绝不覆盖并发增删)"""
         self.load_pool()
         target_acc = None
@@ -2020,10 +2064,29 @@ class AccountPoolManager:
         if not access_token:
             return False, None, "缺少有效 Token"
 
-        # 重新获取配额
-        quota = self.fetch_account_quota_data(access_token)
+        # 决定是否执行轻量推理探活：手动刷新 / 之前状态异常 / 超过 15 分钟未探活时必定执行
+        prev_q = target_acc.get("quota") or {}
+        prev_status = str(prev_q.get("status") or "").upper()
+        prev_verified_at = int(prev_q.get("inference_verified_at") or 0)
+        need_inference = bool(
+            force_inference_check
+            or prev_status in ("FORBIDDEN", "EXPIRED", "ERROR")
+            or (int(time.time()) - prev_verified_at) >= 900
+        )
+
+        # 重新获取配额（默认 check_inference=True，保持单参调用兼容）
+        if need_inference:
+            quota = self.fetch_account_quota_data(access_token)
+        else:
+            quota = self.fetch_account_quota_data(access_token, check_inference=False)
+        if not need_inference and prev_verified_at and "inference_verified_at" not in quota:
+            quota["inference_verified_at"] = prev_verified_at
         self._update_account_fields_locked(account_id, token_updates=tok, quota=quota)
 
+        if quota.get("status") == "FORBIDDEN":
+            return True, quota, f"账号 {target_acc.get('email')} 受限 (403)：{quota.get('error', '')}"
+        if quota.get("status") == "EXPIRED":
+            return True, quota, f"账号 {target_acc.get('email')} 已失效 (401)：{quota.get('error', '')}"
         return True, quota, f"账号 {target_acc.get('email')} 额度已更新"
 
     def refresh_all_quotas(self, interval_sec: float = 1.0) -> Tuple[bool, int, str]:
