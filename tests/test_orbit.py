@@ -1826,6 +1826,83 @@ console.log('OK_EMBED');
             self.assertEqual(len(reload_calls), 1)
             self.assertFalse(AccountPoolManager.has_pending_reload())
 
+    def test_monitor_subagent_filtering_and_user_input_notifications(self):
+        """测试监控引擎严格过滤子代理完成事件、阻断子代理运行期间的提前完成误报，并区分「等待您提交信息」与「主任务已完成」"""
+        import sqlite3
+        import tempfile
+        from unittest.mock import patch
+        from core.monitor import AntigravityMonitor
+        from core.utils import format_notification
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "conversation_summaries.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, "
+                "workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, agent_name TEXT)"
+            )
+            con.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)")
+            # 主会话暂时 IDLE，但其子代理仍在 RUNNING
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("main-1", "Main Task", "CASCADE_RUN_STATUS_IDLE", 0, '["file:///D:/DemoProj"]', "", 0, ""),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("sub-1", "", "CASCADE_RUN_STATUS_RUNNING", 1, '["file:///D:/DemoProj"]', "main-1", 1, "browser"),
+            )
+            con.execute("INSERT INTO conversation_parents VALUES ('sub-1', 'main-1')")
+            con.commit()
+
+            mon = AntigravityMonitor()
+            with patch("core.monitor.DB_PATH", db_path):
+                sub_info = mon.get_conversation_info("sub-1")
+                self.assertTrue(sub_info["is_subagent"])
+
+                # 子代理运行中，主会话必须判定为 is_idle=False (绝不提前发任务完成)
+                main_info = mon.get_conversation_info("main-1")
+                self.assertFalse(main_info["is_subagent"])
+                self.assertTrue(main_info["has_running_children"])
+                self.assertFalse(main_info["is_idle"])
+
+                # 子代理结束后，主会话恢复 is_idle=True
+                con.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='sub-1'")
+                con.commit()
+                main_info_done = mon.get_conversation_info("main-1")
+                self.assertFalse(main_info_done["has_running_children"])
+                self.assertTrue(main_info_done["is_idle"])
+            con.close()
+
+        # 验证 ask_question 阻塞提问在 is_idle=False 时也能立即识别为“等待您提交信息”
+        ask_entries = [{
+            "step_index": 26,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {"questions": json.dumps([{"question": "是否已在浏览器完成登录？"}])},
+            }],
+        }]
+        needs_in, summary = AntigravityMonitor._extract_user_input_request(ask_entries, is_idle=False)
+        self.assertTrue(needs_in)
+        self.assertIn("是否已在浏览器完成登录", summary)
+
+        # 验证 RequestFeedback=true 待审批方案在 is_idle=True 时识别为“等待您提交信息”
+        fb_entries = [
+            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [], "content": "方案已生成，请确认是否继续执行。"},
+            {"step_index": 39, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"ArtifactMetadata": {"RequestFeedback": True}}}]},
+        ]
+        needs_fb, fb_summary = AntigravityMonitor._extract_user_input_request(fb_entries, is_idle=True)
+        self.assertTrue(needs_fb)
+        self.assertIn("方案已生成", fb_summary)
+
+        # 验证格式化通知标题区分“等待您提交信息”与“正常完成”
+        txt_wait = format_notification("DemoProj", "等待您提交信息", summary)
+        txt_done = format_notification("DemoProj", "正常完成", "全部功能已交付")
+        self.assertIn("【反重力等待您提交信息】", txt_wait)
+        self.assertIn("【反重力任务已完成】", txt_done)
+
 
 if __name__ == "__main__":
     unittest.main()

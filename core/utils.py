@@ -239,6 +239,9 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
     elif "重试" in status:
         icon = "🔄"
         title = "【反重力任务自动重试中】"
+    elif "提交信息" in status or "用户输入" in status or "等待" in status:
+        icon = "✋"
+        title = "【反重力等待您提交信息】"
     else:
         icon = "🔔"
         title = "【反重力任务已完成】"

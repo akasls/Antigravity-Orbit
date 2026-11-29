@@ -36,34 +36,148 @@ class AntigravityMonitor:
             # 使用只读模式连接 SQLite，避免与正在写入的反重力产生文件锁冲突
             con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
             cur = con.cursor()
-            cur.execute(
-                "SELECT title, status, not_fully_idle, workspace_uris FROM conversation_summaries WHERE conversation_id = ?;",
-                (conv_id,)
-            )
-            row = cur.fetchone()
-            con.close()
-            if row:
+            # 兼容不同版本表结构：优先读取子代理层级字段 (parent_conversation_id / nesting_depth / agent_name)
+            try:
+                cur.execute(
+                    "SELECT title, status, not_fully_idle, workspace_uris, parent_conversation_id, nesting_depth, agent_name "
+                    "FROM conversation_summaries WHERE conversation_id = ?;",
+                    (conv_id,)
+                )
+                row = cur.fetchone()
+                has_hierarchy = True
+            except sqlite3.OperationalError:
+                cur.execute(
+                    "SELECT title, status, not_fully_idle, workspace_uris "
+                    "FROM conversation_summaries WHERE conversation_id = ?;",
+                    (conv_id,)
+                )
+                row = cur.fetchone()
+                has_hierarchy = False
+
+            if not row:
+                con.close()
+                return None
+
+            if has_hierarchy:
+                title, status, not_fully_idle, workspace_uris, parent_conv_id, nesting_depth, agent_name = row
+            else:
                 title, status, not_fully_idle, workspace_uris = row
-                proj_name = ""
-                if workspace_uris:
-                    try:
-                        uris = json.loads(workspace_uris)
-                        if uris and isinstance(uris, list):
-                            raw_uri = uris[0]
-                            decoded = urllib.parse.unquote(raw_uri)
-                            clean = decoded.replace("file:///", "").replace("/", os.sep)
-                            proj_name = os.path.basename(os.path.normpath(clean))
-                    except Exception:
-                        pass
-                return {
-                    "title": title or "",
-                    "status": status or "",
-                    "is_idle": (status == "CASCADE_RUN_STATUS_IDLE" and not bool(not_fully_idle)),
-                    "project_name": proj_name
-                }
+                parent_conv_id, nesting_depth, agent_name = "", 0, ""
+
+            is_subagent = bool(
+                (parent_conv_id and str(parent_conv_id).strip())
+                or int(nesting_depth or 0) > 0
+                or (agent_name and str(agent_name).strip())
+            )
+            if not is_subagent:
+                try:
+                    cur.execute("SELECT 1 FROM conversation_parents WHERE conversation_id = ? LIMIT 1;", (conv_id,))
+                    if cur.fetchone():
+                        is_subagent = True
+                except sqlite3.OperationalError:
+                    pass
+
+            # 检查该主会话是否存在仍在运行的子代理，避免主代理等待子代理期间误发“任务完成”
+            has_running_children = False
+            if not is_subagent and has_hierarchy:
+                try:
+                    cur.execute(
+                        "SELECT 1 FROM conversation_summaries "
+                        "WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1) LIMIT 1;",
+                        (conv_id,)
+                    )
+                    if cur.fetchone():
+                        has_running_children = True
+                except sqlite3.OperationalError:
+                    pass
+
+            con.close()
+            proj_name = ""
+            if workspace_uris:
+                try:
+                    uris = json.loads(workspace_uris)
+                    if uris and isinstance(uris, list):
+                        raw_uri = uris[0]
+                        decoded = urllib.parse.unquote(raw_uri)
+                        clean = decoded.replace("file:///", "").replace("/", os.sep)
+                        proj_name = os.path.basename(os.path.normpath(clean))
+                except Exception:
+                    pass
+            return {
+                "title": title or "",
+                "status": status or "",
+                "is_idle": (status == "CASCADE_RUN_STATUS_IDLE" and not bool(not_fully_idle) and not has_running_children),
+                "has_running_children": has_running_children,
+                "is_subagent": is_subagent,
+                "agent_name": agent_name or "",
+                "project_name": proj_name,
+            }
         except Exception as e:
             Logger.log(f"读取数据库异常 ({conv_id[:8]}): {e}", echo=False)
         return None
+
+    @staticmethod
+    def _format_proj_display(info: dict | None) -> str:
+        if info:
+            p_name = info.get("project_name")
+            p_title = info.get("title")
+            if p_name and p_title and p_name != p_title:
+                return f"{p_name} ({p_title})"
+            return p_name or p_title or "默认工程"
+        return "默认工程"
+
+    @staticmethod
+    def _extract_user_input_request(new_entries: list[dict], is_idle: bool) -> tuple[bool, str]:
+        """
+        识别主任务当前是否处于「等待用户提交信息 / 确认」状态：
+        1. 最新的未完成交互工具调用为 ask_question（即使会话处于 RUNNING 阻塞态也立即提醒）；
+        2. 存在 RequestFeedback=True 的交付件（如执行计划等待用户确认 Proceed）；
+        3. 会话进入 IDLE 且最终回复明确要求用户提供信息/登录/选择确认。
+        """
+        if not new_entries:
+            return False, ""
+
+        # new_entries 按 step_index 降序排列 (new_entries[0] 是最新一步)
+        latest = new_entries[0]
+        latest_calls = latest.get("tool_calls") or []
+        for tc in latest_calls:
+            if not isinstance(tc, dict):
+                continue
+            name = tc.get("name") or ""
+            args = tc.get("args") or {}
+            if name == "ask_question":
+                # 提取问题文本作为清晰摘要
+                q_summary = []
+                raw_q = args.get("questions") if isinstance(args, dict) else None
+                try:
+                    q_list = json.loads(raw_q) if isinstance(raw_q, str) else raw_q
+                    if isinstance(q_list, list):
+                        for item in q_list:
+                            if isinstance(item, dict) and item.get("question"):
+                                q_summary.append(str(item["question"]).strip())
+                except Exception:
+                    pass
+                text = "\n".join(f"• {q}" for q in q_summary) if q_summary else "智能体发起了交互式提问，请返回反重力客户端选择或提交信息。"
+                return True, text
+
+        if is_idle:
+            # 检查本轮是否创建/更新了需要用户审批反馈的交付件 (RequestFeedback=true)
+            for entry in new_entries:
+                for tc in (entry.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    if tc.get("name") in ("write_file", "edit_file"):
+                        args_str = json.dumps(tc.get("args") or {}, ensure_ascii=False)
+                        if '"RequestFeedback": true' in args_str or '"RequestFeedback":true' in args_str or "'RequestFeedback': True" in args_str:
+                            # 优先附带模型最终说明
+                            final_txt = ""
+                            for e2 in new_entries:
+                                if e2.get("source") == "MODEL" and e2.get("type") == "PLANNER_RESPONSE" and len(e2.get("tool_calls") or []) == 0 and (e2.get("content") or "").strip():
+                                    final_txt = e2["content"].strip()
+                                    break
+                            return True, final_txt or "已生成待确认方案/交付件，请返回反重力客户端审阅并确认继续。"
+
+        return False, ""
 
     def initialize_state_if_needed(self, pattern: str):
         """首次运行时记录现存所有会话的最大 step，避免历史消息刷屏"""
@@ -302,7 +416,27 @@ class AntigravityMonitor:
 
                         max_step = new_entries[0].get("step_index", last_seen)
 
-                        # 寻找模型最终的文本回复
+                        # 优先查询会话元数据，严格过滤子代理会话 (nesting_depth > 0 / parent_conversation_id / agent_name)
+                        info = self.get_conversation_info(conv_id)
+                        if info and info.get("is_subagent"):
+                            # 子代理内部完成绝不推送“任务完成”通知，仅静默推进步数
+                            self.state["last_seen_steps"][conv_id] = max_step
+                            save_state(self.state)
+                            continue
+
+                        is_idle = bool(info["is_idle"]) if info else True
+                        proj_display = self._format_proj_display(info)
+
+                        # 1. 优先识别“等待用户提交信息 / 确认”事件 (ask_question 阻塞提问或 RequestFeedback 待审批方案)
+                        needs_input, input_summary = self._extract_user_input_request(new_entries, is_idle=is_idle)
+                        if needs_input:
+                            Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+                            self.dispatch_notification(proj_display, "等待您提交信息", input_summary)
+                            self.state["last_seen_steps"][conv_id] = max_step
+                            save_state(self.state)
+                            continue
+
+                        # 2. 寻找主任务模型最终的文本回复
                         target_response = None
                         for entry in new_entries:
                             src = entry.get("source")
@@ -315,34 +449,30 @@ class AntigravityMonitor:
                                 break
 
                         if target_response:
-                            # 核心防误发机制：检查会话是否彻底进入 IDLE 状态
-                            info = self.get_conversation_info(conv_id)
+                            # 核心防误发机制：检查主会话及其所有子代理是否彻底进入 IDLE 状态
                             if info and not info["is_idle"]:
-                                # 仍有后台任务在跑，等待完全结束
+                                # 主任务或子代理仍在运行中，等待全部结束
                                 continue
 
-                            # 格式化工程名
-                            if info:
-                                p_name = info.get("project_name")
-                                p_title = info.get("title")
-                                if p_name and p_title and p_name != p_title:
-                                    proj_display = f"{p_name} ({p_title})"
-                                else:
-                                    proj_display = p_name or p_title or "默认工程"
+                            # 若主回复内容明确提示需要用户登录/确认/提交信息（且以问号或确认请求结尾），归类为“等待您提交信息”
+                            tail_txt = target_response[-180:]
+                            asks_user_action = bool(re.search(
+                                r'(?:请(?:您)?(?:提供|提交|输入|确认|选择|登录|完成(?:登录|验证|支付)|回复|告知)|需要(?:您|你)(?:提供|提交|确认|登录|完成))',
+                                tail_txt
+                            )) and (tail_txt.rstrip().endswith(("？", "?", "：")) or "登录" in tail_txt or "验证码" in tail_txt or "确认" in tail_txt)
+
+                            if asks_user_action:
+                                Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+                                self.dispatch_notification(proj_display, "等待您提交信息", target_response)
                             else:
-                                proj_display = "默认工程"
-
-                            Logger.log(f"检测到任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-
-                            self.dispatch_notification(proj_display, "正常完成", target_response)
+                                Logger.log(f"检测到主任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+                                self.dispatch_notification(proj_display, "正常完成", target_response)
 
                             # 更新状态
                             self.state["last_seen_steps"][conv_id] = max_step
                             save_state(self.state)
                         else:
-                            # 核心机制：检查会话当前状态
-                            info = self.get_conversation_info(conv_id)
-                            # 如果会话仍处于活跃执行中（正在调用工具、生成代码等），切勿打扰，等待完全结束或中断
+                            # 如果主会话或子代理仍处于活跃执行中，切勿打扰，等待完全结束或中断
                             if info and not info["is_idle"]:
                                 continue
 
