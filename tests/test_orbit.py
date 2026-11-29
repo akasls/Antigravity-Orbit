@@ -2205,7 +2205,7 @@ console.log('OK_EMBED');
 
             # 3b. 外部请求可正常加载 /remote/ 静态页面
             html = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/remote/", headers=ext_headers), timeout=3).read().decode("utf-8")
-            self.assertIn("Antigravity Orbit Remote", html)
+            self.assertIn("<title>Antigravity</title>", html)
 
             # 3c. 未登录访问 /api/remote/overview 必须返回 401
             with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:

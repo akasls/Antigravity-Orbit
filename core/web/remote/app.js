@@ -4,6 +4,7 @@
     collapsedProjects: new Set(),
     activeConvId: '',
     activeConvTitle: '',
+    activeConvProj: '',
     maxStep: -1,
     isRunning: false,
     pollTimer: null,
@@ -19,7 +20,6 @@
       .replace(/"/g, '&quot;');
   }
 
-  // 安全轻量 Markdown 渲染（仅针对 AI 回复，先全量转义防 XSS）
   function renderMarkdown(raw) {
     const text = String(raw || '').trim();
     if (!text) return '';
@@ -68,7 +68,7 @@
     el.className = `toast-item ${type}`;
     el.textContent = msg;
     box.appendChild(el);
-    setTimeout(() => el.remove(), 3000);
+    setTimeout(() => el.remove(), 2800);
   }
 
   async function api(url, opts = {}) {
@@ -102,7 +102,7 @@
       refreshOverview();
       refreshConversations(false);
       if (state.activeConvId) fetchMessages(state.activeConvId, false);
-    }, 2800);
+    }, 3000);
   }
 
   function closeDrawer() {
@@ -110,15 +110,22 @@
     $('drawer-backdrop').classList.remove('open');
   }
 
+  function syncComposerButtons(isRunning) {
+    const btnSend = $('btn-send');
+    const btnStop = $('btn-stop');
+    if (btnStop) btnStop.style.display = isRunning ? 'inline-flex' : 'none';
+    if (btnSend) btnSend.style.display = isRunning ? 'none' : 'inline-flex';
+  }
+
   async function checkAuth() {
     try {
       const st = await fetch('/api/remote/auth_status', { credentials: 'same-origin' }).then(r => r.json());
-      if (!st.enabled) { showLogin('本机尚未在 Orbit 设置中开启「远程网页控制」开关'); return; }
-      if (!st.configured) { showLogin('请先在本机 Orbit 设置中配置远程访问密码'); return; }
+      if (!st.enabled) { showLogin('请先在本机 Orbit 设置中开启「远程网页控制」'); return; }
+      if (!st.configured) { showLogin('请先在本机 Orbit 设置中设置远程访问密码'); return; }
       if (st.authenticated) showApp();
       else showLogin();
     } catch (_) {
-      showLogin('无法连接 Orbit 服务');
+      showLogin('无法连接本机 Orbit 服务');
     }
   }
 
@@ -128,23 +135,11 @@
       if (!ov || !ov.success) return;
       const acc = ov.active_account;
       if (acc) {
-        $('acc-email').textContent = acc.email || '未知账号';
-        $('acc-tier').textContent = acc.tier || 'Free';
-        $('acc-quota-text').textContent = `C:${acc.claude_5h_percent}% / G:${acc.gemini_5h_percent}% · 备用 ${ov.healthy_backups}`;
+        $('acc-email').textContent = acc.email || '未登录';
+        $('acc-quota-text').textContent = `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% / G ${acc.gemini_5h_percent}%`;
       } else {
         $('acc-email').textContent = '无活跃账号';
         $('acc-quota-text').textContent = `账号池 ${ov.total_accounts}`;
-      }
-      const pill = $('ag-status-pill');
-      if (ov.antigravity_running && ov.cdp_ready) {
-        pill.textContent = `反重力已连接 · ${ov.running_tasks} 运行中`;
-        pill.className = 'status-pill ok';
-      } else if (ov.antigravity_running) {
-        pill.textContent = '反重力运行中 (只读)';
-        pill.className = 'status-pill warn';
-      } else {
-        pill.textContent = '反重力未启动';
-        pill.className = 'status-pill';
       }
     } catch (_) {}
   }
@@ -164,11 +159,10 @@
   function renderConvList() {
     const box = $('conv-list');
     if (!state.conversations.length) {
-      box.innerHTML = '<div class="empty-hint">暂无项目与对话</div>';
+      box.innerHTML = '<div class="empty-hint">暂无进行中的对话</div>';
       return;
     }
 
-    // 按项目分组，保持最近活跃项目在前
     const groupMap = new Map();
     for (const c of state.conversations) {
       const proj = (c.project_name || '默认工程').trim();
@@ -176,16 +170,15 @@
       groupMap.get(proj).push(c);
     }
 
-    const htmlParts = [];
+    const parts = [];
     for (const [projName, items] of groupMap.entries()) {
       const collapsed = state.collapsedProjects.has(projName);
-      htmlParts.push(`
-        <div class="project-group ${collapsed ? 'collapsed' : ''}" data-proj="${esc(projName)}">
+      parts.push(`
+        <div class="project-group ${collapsed ? 'collapsed' : ''}">
           <button type="button" class="project-group-header" data-toggle-proj="${esc(projName)}">
             <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
             <svg class="project-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span class="project-name" title="${esc(projName)}">${esc(projName)}</span>
-            <span class="project-count">${items.length}</span>
           </button>
           <div class="project-group-items">
             ${items.map(c => `
@@ -198,7 +191,7 @@
         </div>
       `);
     }
-    box.innerHTML = htmlParts.join('');
+    box.innerHTML = parts.join('');
 
     box.querySelectorAll('[data-toggle-proj]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -227,7 +220,7 @@
         const el = document.createElement('div');
         el.id = 'live-running-indicator';
         el.className = 'running-indicator';
-        el.innerHTML = '<span class="running-dot"></span><span>Antigravity 正在思考与执行...</span>';
+        el.innerHTML = '<span class="running-dot"></span><span>思考中...</span>';
         inner.appendChild(el);
       } else {
         inner.appendChild(old);
@@ -235,16 +228,26 @@
     } else if (old) {
       old.remove();
     }
+    syncComposerButtons(isRunning);
   }
 
   function selectConversation(conv) {
     state.activeConvId = conv.id;
     state.activeConvTitle = conv.title;
+    state.activeConvProj = conv.project_name || '';
     state.maxStep = -1;
     state.isRunning = Boolean(conv.is_running);
+
     $('active-conv-title').textContent = conv.title;
-    $('active-conv-sub').textContent = `${conv.project_name} · ${conv.is_running ? '运行中' : '空闲'}`;
-    $('messages-inner').innerHTML = '<div class="empty-hint">加载对话中...</div>';
+    const projEl = $('active-conv-proj');
+    if (projEl) {
+      projEl.textContent = state.activeConvProj;
+      projEl.style.display = state.activeConvProj ? 'inline-block' : 'none';
+    }
+    const cBadge = $('composer-proj-badge');
+    if (cBadge) cBadge.textContent = state.activeConvProj || 'Antigravity';
+
+    $('messages-inner').innerHTML = '<div class="empty-hint">加载中...</div>';
     renderConvList();
     fetchMessages(conv.id, true);
   }
@@ -262,7 +265,7 @@
       if (reset) {
         inner.innerHTML = '';
         if (!msgs.length && !res.is_running) {
-          inner.innerHTML = '<div class="empty-hint">暂无对话内容</div>';
+          inner.innerHTML = '<div class="empty-hint">暂无消息</div>';
         }
       }
 
@@ -293,9 +296,6 @@
       if (typeof res.max_step === 'number' && res.max_step > state.maxStep) {
         state.maxStep = res.max_step;
       }
-      const found = state.conversations.find(x => x.id === convId);
-      const proj = found ? found.project_name : '';
-      $('active-conv-sub').textContent = `${proj} · ${res.is_running ? '运行中...' : '空闲'}`;
     } catch (_) {}
   }
 
@@ -313,10 +313,9 @@
       });
       if (res && res.success) {
         input.value = '';
-        toast(res.message || '已发送');
+        toast('已发送');
         setTimeout(() => {
           if (state.activeConvId) fetchMessages(state.activeConvId, false);
-          refreshOverview();
         }, 1200);
       } else {
         toast((res && res.message) || '发送失败', 'err');
@@ -334,32 +333,12 @@
         method: 'POST',
         body: JSON.stringify({ action }),
       });
-      toast((res && res.message) || (res.success ? '操作已执行' : '未找到对应按钮'), res && res.success ? 'ok' : 'err');
+      toast((res && res.message) || (res.success ? '已执行' : '操作失败'), res && res.success ? 'ok' : 'err');
       setTimeout(() => {
         if (state.activeConvId) fetchMessages(state.activeConvId, false);
-        refreshOverview();
       }, 900);
     } catch (_) {
       toast('操作异常', 'err');
-    }
-  }
-
-  async function loadScreenshot() {
-    $('modal-screenshot').classList.add('active');
-    $('shot-img').style.display = 'none';
-    $('shot-status').style.display = 'block';
-    $('shot-status').textContent = '正在抓取 Antigravity 画面...';
-    try {
-      const res = await api('/api/remote/screenshot');
-      if (res && res.success && res.data_url) {
-        $('shot-img').src = res.data_url;
-        $('shot-img').style.display = 'block';
-        $('shot-status').style.display = 'none';
-      } else {
-        $('shot-status').textContent = (res && res.message) || '抓取失败';
-      }
-    } catch (_) {
-      $('shot-status').textContent = '抓取异常';
     }
   }
 
@@ -380,7 +359,7 @@
         $('login-password').value = '';
         showApp();
       } else {
-        $('login-error').textContent = (res && res.message) || '登录失败';
+        $('login-error').textContent = (res && res.message) || '密码错误';
       }
     } catch (_) {
       $('login-error').textContent = '网络请求失败';
@@ -394,11 +373,8 @@
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendPrompt(e);
   });
 
-  document.querySelectorAll('.qa-btn').forEach(btn => {
-    btn.addEventListener('click', () => triggerAction(btn.dataset.action));
-  });
+  $('btn-stop').addEventListener('click', () => triggerAction('stop'));
   $('btn-new-chat').addEventListener('click', () => { triggerAction('new_chat'); closeDrawer(); });
-  $('btn-refresh-convs').addEventListener('click', () => refreshConversations(false));
   $('btn-manual-refresh').addEventListener('click', () => {
     refreshOverview();
     refreshConversations(false);
@@ -414,16 +390,13 @@
   });
   $('btn-logout').addEventListener('click', async () => {
     await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin' });
-    showLogin('已安全退出登录');
+    showLogin('已退出登录');
   });
   $('btn-open-drawer').addEventListener('click', () => {
     $('sidebar').classList.add('open');
     $('drawer-backdrop').classList.add('open');
   });
   $('drawer-backdrop').addEventListener('click', closeDrawer);
-  $('btn-screenshot').addEventListener('click', loadScreenshot);
-  $('btn-reload-shot').addEventListener('click', loadScreenshot);
-  $('btn-close-shot').addEventListener('click', () => $('modal-screenshot').classList.remove('active'));
 
   checkAuth();
 })();

@@ -5,123 +5,105 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#ffffff">
-  <title>Antigravity Orbit Remote</title>
+  <title>Antigravity</title>
   <link rel="manifest" href="/remote/manifest.json">
   <link rel="stylesheet" href="/remote/app.css">
 </head>
 <body>
-  <!-- 登录鉴权视图 -->
+  <!-- 登录界面 -->
   <div id="login-view" class="login-view" style="display: none;">
     <div class="login-card">
-      <div class="login-brand">
-        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-        <span>Antigravity Orbit</span>
+      <div class="login-logo">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 22 12 17 22 22 12 2"/></svg>
+        <span>Antigravity</span>
       </div>
-      <h1>远程控制台</h1>
-      <p id="login-subtitle" class="login-sub">请输入在 Orbit 设置中配置的远程访问密码</p>
+      <h1>远程访问验证</h1>
+      <p id="login-subtitle" class="login-sub">请输入 Orbit 设置中的远程访问密码</p>
       <form id="login-form">
-        <input type="password" id="login-password" class="input-field" placeholder="输入访问密码" autocomplete="current-password" required>
+        <input type="password" id="login-password" class="input-field" placeholder="访问密码" autocomplete="current-password" required>
         <div id="login-error" class="login-error"></div>
-        <button type="submit" class="btn-primary btn-block" id="btn-login-submit">进入控制台</button>
+        <button type="submit" class="btn-primary btn-block" id="btn-login-submit">进入</button>
       </form>
     </div>
   </div>
 
-  <!-- 主远程控制界面 (Antigravity 亮色原生风格) -->
+  <!-- Antigravity 1:1 极简亮色主界面 -->
   <div id="app-view" class="app-shell" style="display: none;">
     <div id="drawer-backdrop" class="drawer-backdrop"></div>
 
-    <!-- 左侧项目与会话栏 -->
+    <!-- 左侧项目与对话侧边栏 -->
     <aside id="sidebar" class="sidebar">
-      <div class="sidebar-header">
-        <div class="sidebar-title">
-          <span class="brand-dot"></span>
+      <div class="sidebar-top">
+        <div class="sidebar-brand">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 22 12 17 22 22 12 2"/></svg>
           <span>Antigravity</span>
         </div>
         <button type="button" class="icon-btn" id="btn-new-chat" title="新建对话" aria-label="新建对话">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
         </button>
       </div>
 
-      <div class="account-mini-card">
-        <div class="account-mini-top">
-          <span id="acc-email" class="acc-email">加载中...</span>
-          <span id="acc-tier" class="pill">Pro</span>
-        </div>
-        <div class="account-mini-quota">
-          <span id="acc-quota-text">C:-- / G:--</span>
-          <button type="button" class="btn-xs" id="btn-switch-acc">切号</button>
-        </div>
-      </div>
-
-      <div class="sidebar-section-label">
-        <span>项目与对话</span>
-        <button type="button" class="link-btn" id="btn-refresh-convs">刷新</button>
-      </div>
       <div id="conv-list" class="conv-list"></div>
 
-      <div class="sidebar-footer">
-        <span id="ag-status-pill" class="status-pill">检测中</span>
-        <button type="button" class="link-btn" id="btn-logout">退出</button>
+      <div class="sidebar-bottom">
+        <div class="account-line">
+          <div class="account-meta">
+            <div id="acc-email" class="acc-email">加载中...</div>
+            <div id="acc-quota-text" class="acc-quota">--</div>
+          </div>
+          <div class="account-btns">
+            <button type="button" class="icon-btn-sm" id="btn-switch-acc" title="切换账号" aria-label="切换账号">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+            </button>
+            <button type="button" class="icon-btn-sm" id="btn-logout" title="退出登录" aria-label="退出登录">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            </button>
+          </div>
+        </div>
       </div>
     </aside>
 
     <!-- 右侧主对话画布 -->
     <main class="main-area">
       <header class="topbar">
-        <button type="button" class="icon-btn mobile-only" id="btn-open-drawer" aria-label="展开项目与对话">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        <button type="button" class="icon-btn mobile-only" id="btn-open-drawer" aria-label="打开侧边栏">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
-        <div class="topbar-info">
-          <div id="active-conv-title" class="topbar-title">请选择对话</div>
-          <div id="active-conv-sub" class="topbar-sub">等待连接本机 Antigravity</div>
+        <div class="topbar-title-wrap">
+          <span id="active-conv-title" class="topbar-title">Antigravity</span>
+          <span id="active-conv-proj" class="topbar-proj" style="display: none;"></span>
         </div>
-        <div class="topbar-actions">
-          <button type="button" class="btn-ghost" id="btn-screenshot" title="查看反重力实时画面">画面</button>
-          <button type="button" class="btn-ghost" id="btn-manual-refresh" title="刷新当前对话">刷新</button>
-        </div>
+        <button type="button" class="icon-btn" id="btn-manual-refresh" title="刷新对话" aria-label="刷新对话">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+        </button>
       </header>
 
       <section id="messages-pane" class="messages-pane">
         <div class="messages-inner" id="messages-inner">
-          <div class="empty-hint">从左侧项目列表中选择一个对话，或直接在下方输入指令。</div>
+          <div class="empty-hint">选择一个对话开始查看</div>
         </div>
       </section>
 
+      <!-- Antigravity 原生风格底部悬浮输入框 -->
       <footer class="composer-wrap">
-        <div class="composer-container">
-          <div class="quick-actions">
-            <button type="button" class="qa-btn qa-approve" data-action="approve">同意 / 继续</button>
-            <button type="button" class="qa-btn qa-reject" data-action="reject">拒绝</button>
-            <button type="button" class="qa-btn" data-action="retry">重试</button>
-            <button type="button" class="qa-btn qa-danger" data-action="stop">停止生成</button>
-          </div>
-          <form id="composer-form" class="composer-box">
-            <textarea id="composer-input" class="composer-input" rows="2" placeholder="向 Antigravity 发送指令... (Ctrl+Enter 发送)"></textarea>
-            <button type="submit" class="btn-send" id="btn-send" aria-label="发送">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-            </button>
+        <div class="composer-shell">
+          <form id="composer-form" class="composer-card">
+            <textarea id="composer-input" class="composer-input" rows="2" placeholder="输入消息..."></textarea>
+            <div class="composer-bar">
+              <span id="composer-proj-badge" class="composer-proj-badge">Antigravity</span>
+              <div class="composer-right">
+                <button type="button" class="btn-stop" id="btn-stop" style="display: none;" title="停止生成" aria-label="停止生成">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                </button>
+                <button type="submit" class="btn-send" id="btn-send" title="发送" aria-label="发送">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </div>
+            </div>
           </form>
         </div>
       </footer>
     </main>
-  </div>
-
-  <!-- 实时画面预览弹窗 -->
-  <div id="modal-screenshot" class="modal-backdrop">
-    <div class="modal-card">
-      <div class="modal-head">
-        <span>Antigravity 实时画面</span>
-        <div style="display:flex;gap:8px;">
-          <button type="button" class="btn-xs" id="btn-reload-shot">重新抓取</button>
-          <button type="button" class="btn-xs" id="btn-close-shot">关闭</button>
-        </div>
-      </div>
-      <div class="modal-body">
-        <img id="shot-img" alt="Antigravity Screenshot" style="display:none;max-width:100%;border-radius:8px;border:1px solid var(--border);">
-        <div id="shot-status" class="empty-hint">正在抓取...</div>
-      </div>
-    </div>
   </div>
 
   <div id="toast-box" class="toast-box"></div>

@@ -362,8 +362,112 @@ class RemoteController:
         return "", ""
 
     @classmethod
+    def _call_ls_conversation_service(cls, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """调用本机 language_server 的 product.v1.ConversationService (支持 HTTP/HTTPS 自动回退)"""
+        try:
+            import ssl
+            from core.localization import LocalizationManager
+
+            ls_info = LocalizationManager.get_live_language_server_info()
+            if not ls_info or not ls_info.get("port") or not ls_info.get("csrf"):
+                return None
+
+            port = int(ls_info["port"])
+            csrf = str(ls_info["csrf"])
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+                "x-codeium-csrf-token": csrf,
+            }
+            ctx = ssl._create_unverified_context()
+            opener_no_proxy = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            for scheme in ("http", "https"):
+                url = f"{scheme}://127.0.0.1:{port}/product.v1.ConversationService/{method}"
+                try:
+                    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                    with opener_no_proxy.open(req, timeout=1.0) as resp:
+                        if resp.status == 200:
+                            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _load_db_workspace_map(cls) -> Dict[str, Tuple[str, str]]:
+        """从 conversation_summaries.db 构建 conversation_id -> (project_name, workspace_path) 映射"""
+        mapping: Dict[str, Tuple[str, str]] = {}
+        if not DB_PATH.exists():
+            return mapping
+        try:
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            cur.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries;")
+            for cid, raw_uris in cur.fetchall():
+                if cid:
+                    mapping[str(cid)] = cls._decode_workspace_project(raw_uris)
+            con.close()
+        except Exception:
+            pass
+        return mapping
+
+    @classmethod
     def list_conversations(cls, limit: int = 40) -> List[Dict[str, Any]]:
-        """读取主会话列表（过滤子代理），附带运行状态与等待用户输入标记"""
+        """读取未归档的主会话列表（优先调用官方 ConversationService/ListConversations 精准剔除归档与子代理）"""
+        ws_map = cls._load_db_workspace_map()
+
+        # 1. 优先调用本机 language_server 官方接口，天然过滤 archived=true 与所有子代理会话
+        ls_resp = cls._call_ls_conversation_service("ListConversations", {"pageSize": min(100, max(20, int(limit))), "includeArchived": False})
+        if isinstance(ls_resp, dict) and isinstance(ls_resp.get("conversations"), list):
+            result: List[Dict[str, Any]] = []
+            for c in ls_resp["conversations"]:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "").strip()
+                if not cid:
+                    continue
+                ann = c.get("annotations") or {}
+                if ann.get("archived"):
+                    continue
+                meta = c.get("metadata") or {}
+                if meta.get("parentConversationId"):
+                    continue
+                st = c.get("state") or {}
+                title = (ann.get("title") or st.get("summary") or "").strip()
+                if not title:
+                    continue
+                proj_name, ws_path = ws_map.get(cid, ("", ""))
+                run_state = str(st.get("runState") or "")
+                is_running = run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+                t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                mtime = 0
+                try:
+                    if t_path.exists():
+                        mtime = int(t_path.stat().st_mtime)
+                except Exception:
+                    pass
+                result.append({
+                    "id": cid,
+                    "title": title,
+                    "project_name": proj_name or "默认工程",
+                    "project_id": str(meta.get("projectId") or ""),
+                    "workspace_path": ws_path,
+                    "status": "running" if is_running else "idle",
+                    "is_running": is_running,
+                    "updated_at": str(st.get("updateTime") or ""),
+                    "mtime": mtime,
+                })
+                if len(result) >= limit:
+                    break
+            return result
+
+        # 2. 兜底：language_server 未运行时从本地 SQLite 读取（过滤子代理与无标题内部会话）
         if not DB_PATH.exists():
             return []
         rows = []
@@ -372,7 +476,7 @@ class RemoteController:
             cur = con.cursor()
             try:
                 cur.execute(
-                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_conversation_id, nesting_depth, agent_name "
+                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name "
                     "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
                     (max(1, min(200, int(limit) * 3)),),
                 )
@@ -389,7 +493,7 @@ class RemoteController:
         except Exception:
             return []
 
-        result: List[Dict[str, Any]] = []
+        result = []
         for row in rows:
             if has_hierarchy:
                 conv_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_id, depth, agent_name = row
@@ -399,7 +503,9 @@ class RemoteController:
                 conv_id, title, status, not_fully_idle, workspace_uris = row
                 updated_at = ""
 
-            if not conv_id:
+            clean_title = (title or "").strip()
+            # 无标题的通常是浏览器/工具子代理会话，跳过
+            if not conv_id or not clean_title:
                 continue
             proj_name, ws_path = cls._decode_workspace_project(workspace_uris)
             is_running = bool(status == "CASCADE_RUN_STATUS_RUNNING" or not_fully_idle)
@@ -412,12 +518,13 @@ class RemoteController:
                 pass
             result.append({
                 "id": str(conv_id),
-                "title": (title or "").strip() or (proj_name or str(conv_id)[:8]),
+                "title": clean_title,
                 "project_name": proj_name or "默认工程",
+                "project_id": "",
                 "workspace_path": ws_path,
                 "status": "running" if is_running else "idle",
                 "is_running": is_running,
-                "updated_at": updated_at or "",
+                "updated_at": str(updated_at or ""),
                 "mtime": mtime,
             })
             if len(result) >= limit:
@@ -466,16 +573,20 @@ class RemoteController:
                 tool_calls = obj.get("tool_calls") or []
                 status = obj.get("status") or ""
 
-                # 与 Antigravity 主界面一致：只展示用户消息、模型正文回复与明确错误，不刷屏显示中间工具调用
+                # 与 Antigravity 主界面一致：只展示纯净用户消息、模型正文回复与明确错误，彻底剥离系统标签与内部字符
                 role = ""
                 if src == "USER" or mtype == "USER_INPUT":
-                    # 提取纯净用户正文（剥离 <USER_REQUEST> 外壳与 <ADDITIONAL_METADATA>/<SYSTEM_MESSAGE> 系统注入）
                     m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
                     if m_req:
                         content = m_req.group(1).strip()
                     else:
-                        content = re.sub(r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>", "", content).strip()
-                    if not content:
+                        content = re.sub(
+                            r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>",
+                            "",
+                            content,
+                        ).strip()
+                    # 跳过纯系统自动注入消息（没有真实用户输入）
+                    if not content or content.startswith("The following is a <SYSTEM_MESSAGE>"):
                         continue
                     role = "user"
                 elif status == "ERROR" or mtype == "ERROR_MESSAGE":
@@ -483,6 +594,10 @@ class RemoteController:
                         continue
                     role = "error"
                 elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
+                    content = re.sub(r"<thought>[\s\S]*?</thought>", "", content).strip()
+                    # 将本地 file:/// markdown 链接简化为干净可读文件名，消除多余长路径与转义字符
+                    content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content)
+                    content = re.sub(r"!\[[^\]]*\]\(file:///[^)]+\)", "", content).strip()
                     if not content:
                         continue
                     role = "assistant"
