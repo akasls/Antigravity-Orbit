@@ -73,6 +73,9 @@
           <span id="active-conv-title" class="topbar-title">Antigravity</span>
           <span id="active-conv-proj" class="topbar-proj" style="display: none;"></span>
         </div>
+        <button type="button" class="icon-btn mobile-only" id="btn-new-chat-mobile" title="新建对话" aria-label="新建对话">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
         <button type="button" class="icon-btn" id="btn-manual-refresh" title="刷新对话" aria-label="刷新对话">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
         </button>
@@ -84,13 +87,28 @@
         </div>
       </section>
 
-      <!-- Antigravity 原生风格底部悬浮输入框 -->
+      <!-- Antigravity 原生风格底部悬浮输入框（含附件上传、模型切换、新建对话项目选择） -->
       <footer class="composer-wrap">
         <div class="composer-shell">
           <form id="composer-form" class="composer-card">
+            <div id="attachments-bar" class="attachments-bar" style="display: none;"></div>
             <textarea id="composer-input" class="composer-input" rows="2" placeholder="输入消息..."></textarea>
             <div class="composer-bar">
-              <span id="composer-proj-badge" class="composer-proj-badge">Antigravity</span>
+              <div class="composer-left">
+                <button type="button" class="composer-tool-btn" id="btn-upload-file" title="上传文件或图片" aria-label="上传文件">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <input type="file" id="input-remote-file" multiple style="display: none;">
+
+                <select id="remote-model-select" class="composer-select" title="选择模型" aria-label="选择模型">
+                  <option value="pro">Pro (推荐)</option>
+                  <option value="flash">Flash (极速)</option>
+                </select>
+
+                <select id="new-chat-project-select" class="composer-select" style="display: none;" title="选择新建对话所属项目" aria-label="选择项目">
+                  <option value="">默认项目</option>
+                </select>
+              </div>
               <div class="composer-right">
                 <button type="button" class="btn-stop" id="btn-stop" style="display: none;" title="停止生成" aria-label="停止生成">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>

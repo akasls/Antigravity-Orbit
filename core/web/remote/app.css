@@ -427,16 +427,98 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-top: 6px;
 }
-.composer-proj-badge {
-  font-size: 11.5px;
-  color: var(--muted);
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.composer-tool-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.composer-tool-btn:hover { background: var(--hover); color: var(--text); }
+.composer-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+.composer-select:hover { border-color: var(--border-input); color: var(--text); }
+
+.attachments-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  max-width: 220px;
+}
+.att-chip-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.composer-right { display: flex; align-items: center; gap: 6px; }
+.att-chip-del {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+.att-chip-del:hover { color: var(--red); }
+
+.new-chat-welcome {
+  text-align: center;
+  padding: 64px 16px 24px;
+}
+.new-chat-welcome h2 {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+.new-chat-welcome p {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.composer-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .btn-send, .btn-stop {
   width: 32px;
   height: 32px;

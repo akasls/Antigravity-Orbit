@@ -1,7 +1,13 @@
 (() => {
   const state = {
     conversations: [],
+    projects: [],
+    models: [],
+    selectedModel: 'pro',
+    selectedModelLabel: 'Pro (推荐)',
+    pendingAttachments: [],
     collapsedProjects: new Set(),
+    isNewChatMode: false,
     activeConvId: '',
     activeConvTitle: '',
     activeConvProj: '',
@@ -96,12 +102,16 @@
     $('login-view').style.display = 'none';
     $('app-view').style.display = 'flex';
     refreshOverview();
+    loadModels();
+    loadProjects();
     refreshConversations(true);
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(() => {
       refreshOverview();
       refreshConversations(false);
-      if (state.activeConvId) fetchMessages(state.activeConvId, false);
+      if (!state.isNewChatMode && state.activeConvId) {
+        fetchMessages(state.activeConvId, false);
+      }
     }, 3000);
   }
 
@@ -113,8 +123,9 @@
   function syncComposerButtons(isRunning) {
     const btnSend = $('btn-send');
     const btnStop = $('btn-stop');
-    if (btnStop) btnStop.style.display = isRunning ? 'inline-flex' : 'none';
-    if (btnSend) btnSend.style.display = isRunning ? 'none' : 'inline-flex';
+    const showStop = !state.isNewChatMode && isRunning;
+    if (btnStop) btnStop.style.display = showStop ? 'inline-flex' : 'none';
+    if (btnSend) btnSend.style.display = showStop ? 'none' : 'inline-flex';
   }
 
   async function checkAuth() {
@@ -127,6 +138,38 @@
     } catch (_) {
       showLogin('无法连接本机 Orbit 服务');
     }
+  }
+
+  async function loadModels() {
+    try {
+      const res = await api('/api/remote/models');
+      if (!res || !res.success || !Array.isArray(res.models)) return;
+      state.models = res.models;
+      const sel = $('remote-model-select');
+      if (!sel) return;
+      sel.innerHTML = state.models.map(m => {
+        const pct = typeof m.remaining_pct === 'number' ? ` (${m.remaining_pct}%)` : '';
+        return `<option value="${esc(m.id)}">${esc(m.label)}${pct}</option>`;
+      }).join('');
+      if (state.selectedModel && state.models.some(m => m.id === state.selectedModel)) {
+        sel.value = state.selectedModel;
+      }
+    } catch (_) {}
+  }
+
+  async function loadProjects() {
+    try {
+      const res = await api('/api/remote/projects');
+      if (!res || !res.success || !Array.isArray(res.projects)) return;
+      state.projects = res.projects;
+      const sel = $('new-chat-project-select');
+      if (!sel) return;
+      const opts = ['<option value="">默认项目</option>'];
+      state.projects.forEach(p => {
+        opts.push(`<option value="${esc(p.id)}">${esc(p.name)}</option>`);
+      });
+      sel.innerHTML = opts.join('');
+    } catch (_) {}
   }
 
   async function refreshOverview() {
@@ -150,7 +193,7 @@
       if (!res || !res.success) return;
       state.conversations = res.conversations || [];
       renderConvList();
-      if (autoSelect && !state.activeConvId && state.conversations.length > 0) {
+      if (autoSelect && !state.isNewChatMode && !state.activeConvId && state.conversations.length > 0) {
         selectConversation(state.conversations[0]);
       }
     } catch (_) {}
@@ -182,7 +225,7 @@
           </button>
           <div class="project-group-items">
             ${items.map(c => `
-              <button type="button" class="conv-item ${c.id === state.activeConvId ? 'active' : ''}" data-id="${esc(c.id)}">
+              <button type="button" class="conv-item ${(!state.isNewChatMode && c.id === state.activeConvId) ? 'active' : ''}" data-id="${esc(c.id)}">
                 <span class="conv-dot ${c.is_running ? 'running' : ''}"></span>
                 <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
               </button>
@@ -211,9 +254,32 @@
     });
   }
 
+  function enterNewChatMode() {
+    state.isNewChatMode = true;
+    state.activeConvId = '';
+    state.activeConvTitle = '';
+    state.isRunning = false;
+    $('active-conv-title').textContent = '新建对话';
+    const projEl = $('active-conv-proj');
+    if (projEl) projEl.style.display = 'none';
+    const projSel = $('new-chat-project-select');
+    if (projSel) projSel.style.display = 'inline-block';
+
+    $('messages-inner').innerHTML = `
+      <div class="new-chat-welcome">
+        <h2>有什么可以帮你的？</h2>
+        <p>选择模型与项目，输入指令或上传附件即可直接发起新对话</p>
+      </div>
+    `;
+    syncComposerButtons(false);
+    renderConvList();
+    closeDrawer();
+    $('composer-input').focus();
+  }
+
   function updateRunningIndicator(isRunning) {
     const inner = $('messages-inner');
-    if (!inner) return;
+    if (!inner || state.isNewChatMode) return;
     const old = document.getElementById('live-running-indicator');
     if (isRunning) {
       if (!old) {
@@ -232,6 +298,7 @@
   }
 
   function selectConversation(conv) {
+    state.isNewChatMode = false;
     state.activeConvId = conv.id;
     state.activeConvTitle = conv.title;
     state.activeConvProj = conv.project_name || '';
@@ -244,8 +311,8 @@
       projEl.textContent = state.activeConvProj;
       projEl.style.display = state.activeConvProj ? 'inline-block' : 'none';
     }
-    const cBadge = $('composer-proj-badge');
-    if (cBadge) cBadge.textContent = state.activeConvProj || 'Antigravity';
+    const projSel = $('new-chat-project-select');
+    if (projSel) projSel.style.display = 'none';
 
     $('messages-inner').innerHTML = '<div class="empty-hint">加载中...</div>';
     renderConvList();
@@ -256,7 +323,7 @@
     try {
       const after = reset ? -1 : state.maxStep;
       const res = await api(`/api/remote/messages?conv_id=${encodeURIComponent(convId)}&after_step=${after}`);
-      if (!res || !res.success || convId !== state.activeConvId) return;
+      if (!res || !res.success || state.isNewChatMode || convId !== state.activeConvId) return;
       const pane = $('messages-pane');
       const inner = $('messages-inner');
       const msgs = (res.messages || []).filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'error');
@@ -299,26 +366,126 @@
     } catch (_) {}
   }
 
+  function renderAttachments() {
+    const bar = $('attachments-bar');
+    if (!bar) return;
+    if (!state.pendingAttachments.length) {
+      bar.style.display = 'none';
+      bar.innerHTML = '';
+      return;
+    }
+    bar.style.display = 'flex';
+    bar.innerHTML = state.pendingAttachments.map((a, idx) => `
+      <span class="att-chip" title="${esc(a.name)}">
+        <span class="att-chip-name">${esc(a.name)}</span>
+        <button type="button" class="att-chip-del" data-rm-att="${idx}" aria-label="移除">&times;</button>
+      </span>
+    `).join('');
+    bar.querySelectorAll('[data-rm-att]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.getAttribute('data-rm-att'), 10);
+        state.pendingAttachments.splice(idx, 1);
+        renderAttachments();
+      });
+    });
+  }
+
+  async function handleFileSelect(ev) {
+    const files = Array.from((ev.target && ev.target.files) || []);
+    if (!files.length) return;
+    for (const file of files) {
+      if (file.size > 15 * 1024 * 1024) {
+        toast(`${file.name} 超过 15MB 限制`, 'err');
+        continue;
+      }
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        const res = await api('/api/remote/upload', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename: file.name,
+            content_b64: b64,
+            mime_type: file.type || '',
+          }),
+        });
+        if (res && res.success) {
+          state.pendingAttachments.push({ name: res.name, saved_path: res.saved_path });
+          renderAttachments();
+          toast(`已上传 ${res.name}`);
+        } else {
+          toast((res && res.message) || `上传 ${file.name} 失败`, 'err');
+        }
+      } catch (e) {
+        toast(`上传 ${file.name} 异常`, 'err');
+      }
+    }
+    ev.target.value = '';
+  }
+
   async function sendPrompt(e) {
     e.preventDefault();
     const input = $('composer-input');
     const text = (input.value || '').trim();
-    if (!text) return;
+    if (!text && !state.pendingAttachments.length) return;
+
     const btn = $('btn-send');
     btn.disabled = true;
+    const atts = [...state.pendingAttachments];
+
     try {
-      const res = await api('/api/remote/send', {
-        method: 'POST',
-        body: JSON.stringify({ text, conv_title: state.activeConvTitle }),
-      });
-      if (res && res.success) {
-        input.value = '';
-        toast('已发送');
-        setTimeout(() => {
-          if (state.activeConvId) fetchMessages(state.activeConvId, false);
-        }, 1200);
+      if (state.isNewChatMode || !state.activeConvId) {
+        const projSel = $('new-chat-project-select');
+        const projectId = projSel ? projSel.value : '';
+        const res = await api('/api/remote/new_chat', {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: text,
+            project_id: projectId,
+            model: state.selectedModel,
+            attachments: atts,
+          }),
+        });
+        if (res && res.success && res.conversation_id) {
+          input.value = '';
+          state.pendingAttachments = [];
+          renderAttachments();
+          toast('已发起新对话');
+          await refreshConversations(false);
+          const created = state.conversations.find(c => c.id === res.conversation_id) || {
+            id: res.conversation_id,
+            title: res.title || '新对话',
+            project_name: projSel && projSel.selectedIndex > 0 ? projSel.options[projSel.selectedIndex].text : '默认工程',
+            is_running: true,
+          };
+          selectConversation(created);
+        } else {
+          toast((res && res.message) || '创建新对话失败', 'err');
+        }
       } else {
-        toast((res && res.message) || '发送失败', 'err');
+        const res = await api('/api/remote/send', {
+          method: 'POST',
+          body: JSON.stringify({
+            text,
+            conv_title: state.activeConvTitle,
+            attachments: atts,
+          }),
+        });
+        if (res && res.success) {
+          input.value = '';
+          state.pendingAttachments = [];
+          renderAttachments();
+          toast('已发送');
+          setTimeout(() => {
+            if (state.activeConvId) fetchMessages(state.activeConvId, false);
+          }, 1200);
+        } else {
+          toast((res && res.message) || '发送失败', 'err');
+        }
       }
     } catch (err) {
       toast('发送异常: ' + err.message, 'err');
@@ -373,12 +540,31 @@
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendPrompt(e);
   });
 
+  $('btn-upload-file').addEventListener('click', () => $('input-remote-file').click());
+  $('input-remote-file').addEventListener('change', handleFileSelect);
+
+  $('remote-model-select').addEventListener('change', async (e) => {
+    const sel = e.target;
+    state.selectedModel = sel.value;
+    state.selectedModelLabel = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : sel.value;
+    try {
+      const res = await api('/api/remote/switch_model', {
+        method: 'POST',
+        body: JSON.stringify({ id: state.selectedModel, label: state.selectedModelLabel }),
+      });
+      toast((res && res.message) || `已切换模型：${state.selectedModelLabel}`);
+    } catch (_) {}
+  });
+
   $('btn-stop').addEventListener('click', () => triggerAction('stop'));
-  $('btn-new-chat').addEventListener('click', () => { triggerAction('new_chat'); closeDrawer(); });
+  $('btn-new-chat').addEventListener('click', enterNewChatMode);
+  if ($('btn-new-chat-mobile')) {
+    $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
+  }
   $('btn-manual-refresh').addEventListener('click', () => {
     refreshOverview();
     refreshConversations(false);
-    if (state.activeConvId) fetchMessages(state.activeConvId, false);
+    if (!state.isNewChatMode && state.activeConvId) fetchMessages(state.activeConvId, false);
     toast('已刷新');
   });
   $('btn-switch-acc').addEventListener('click', async () => {

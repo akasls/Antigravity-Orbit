@@ -187,6 +187,12 @@ class SingleInstanceLock:
                             if req_path == "/api/remote/conversations":
                                 self._send_json(200, {"success": True, "conversations": RemoteController.list_conversations(limit=40)})
                                 return
+                            if req_path == "/api/remote/models":
+                                self._send_json(200, RemoteController.list_models())
+                                return
+                            if req_path == "/api/remote/projects":
+                                self._send_json(200, RemoteController.list_projects())
+                                return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]
@@ -297,7 +303,30 @@ class SingleInstanceLock:
                                     res = RemoteController.send_message_via_cdp(
                                         req_json.get("text", ""),
                                         conv_title=req_json.get("conv_title", ""),
+                                        attachments=req_json.get("attachments"),
                                     )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/new_chat":
+                                    res = RemoteController.create_conversation(
+                                        prompt=req_json.get("prompt", ""),
+                                        project_id=req_json.get("project_id", ""),
+                                        model=req_json.get("model", "pro"),
+                                        title=req_json.get("title", ""),
+                                        attachments=req_json.get("attachments"),
+                                    )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/upload":
+                                    res = RemoteController.save_uploaded_file(
+                                        filename=req_json.get("filename", "upload.bin"),
+                                        content_b64=req_json.get("content_b64", ""),
+                                        mime_type=req_json.get("mime_type", ""),
+                                    )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/switch_model":
+                                    res = RemoteController.switch_model_via_cdp(req_json.get("label", ""))
                                     self._send_json(200, res)
                                     return
                                 if req_path == "/api/remote/action":

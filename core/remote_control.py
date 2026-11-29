@@ -679,9 +679,24 @@ class RemoteController:
         return None
 
     @classmethod
-    def send_message_via_cdp(cls, text: str, conv_title: str = "") -> Dict[str, Any]:
-        """通过 Electron CDP 向 Antigravity 活跃输入框发送提示词"""
+    def send_message_via_cdp(
+        cls,
+        text: str,
+        conv_title: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """通过 Electron CDP 向 Antigravity 活跃输入框发送提示词（支持附带已上传文件路径）"""
         msg = str(text or "").strip()
+        att_list = attachments if isinstance(attachments, list) else []
+        if att_list:
+            att_lines = []
+            for a in att_list:
+                if isinstance(a, dict) and a.get("saved_path"):
+                    att_lines.append(f"- {a.get('name', 'file')}: {a['saved_path']}")
+            if att_lines:
+                att_block = "[附件文件]\n" + "\n".join(att_lines)
+                msg = f"{msg}\n\n{att_block}" if msg else att_block
+
         if not msg:
             return {"success": False, "message": "消息内容不能为空"}
 
@@ -776,6 +791,179 @@ class RemoteController:
             return {"success": True, "message": f"已发送到 Antigravity ({res.get('method', 'cdp')})"}
         err = res.get("error") if isinstance(res, dict) else "CDP 执行未返回结果"
         return {"success": False, "message": err}
+
+    @classmethod
+    def list_models(cls) -> Dict[str, Any]:
+        """读取当前账号在 Antigravity language_server 中可用的真实模型列表"""
+        models: List[Dict[str, Any]] = [
+            {"id": "pro", "label": "Pro (推荐)", "is_alias": True},
+            {"id": "flash", "label": "Flash (极速)", "is_alias": True},
+            {"id": "flash_lite", "label": "Flash Lite (轻量)", "is_alias": True},
+        ]
+        seen = {"pro", "flash", "flash_lite"}
+        try:
+            from core.localization import LocalizationManager
+            info = LocalizationManager.get_live_language_server_info()
+            us = (info or {}).get("user_status") or {}
+            cfgs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
+            for c in cfgs:
+                if not isinstance(c, dict):
+                    continue
+                label = str(c.get("label") or "").strip()
+                moa = c.get("modelOrAlias") or {}
+                mid = str(moa.get("model") or moa.get("alias") or "").strip()
+                if not label or not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                q_info = c.get("quotaInfo") or {}
+                rem_pct = None
+                if isinstance(q_info, dict) and "remainingFraction" in q_info:
+                    try:
+                        rem_pct = max(0, min(100, int(round(float(q_info["remainingFraction"]) * 100))))
+                    except Exception:
+                        pass
+                models.append({"id": mid, "label": label, "remaining_pct": rem_pct, "is_alias": False})
+        except Exception:
+            pass
+        return {"success": True, "models": models}
+
+    @classmethod
+    def list_projects(cls) -> Dict[str, Any]:
+        """列出可用项目（合并活跃会话中的 projectId 与本地已发现项目）"""
+        projects: List[Dict[str, Any]] = []
+        seen_names = set()
+        for c in cls.list_conversations(limit=50):
+            pname = (c.get("project_name") or "").strip()
+            pid = (c.get("project_id") or "").strip()
+            if pname and pname not in seen_names:
+                seen_names.add(pname)
+                projects.append({
+                    "id": pid,
+                    "name": pname,
+                    "path": c.get("workspace_path") or "",
+                })
+        return {"success": True, "projects": projects}
+
+    @classmethod
+    def save_uploaded_file(cls, filename: str, content_b64: str, mime_type: str = "") -> Dict[str, Any]:
+        """保存远程网页上传的附件文件到本机安全目录，供 Antigravity 对话直接读取"""
+        MAX_BYTES = 15 * 1024 * 1024
+        raw_name = Path(str(filename or "upload.bin")).name
+        safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name).strip(". ") or "upload.bin"
+        if not content_b64:
+            return {"success": False, "message": "文件内容为空"}
+        try:
+            b64_clean = str(content_b64)
+            if "," in b64_clean and b64_clean.startswith("data:"):
+                b64_clean = b64_clean.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64_clean, validate=False)
+        except Exception as e:
+            return {"success": False, "message": f"文件解码失败: {e}"}
+        if len(raw_bytes) > MAX_BYTES:
+            return {"success": False, "message": "单个文件不能超过 15 MB"}
+
+        upload_dir = get_canonical_config_file().parent / "remote_uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        unique_name = f"{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}_{safe_base}"
+        dest = (upload_dir / unique_name).resolve()
+        try:
+            dest.relative_to(upload_dir.resolve())
+        except ValueError:
+            return {"success": False, "message": "非法文件名"}
+
+        try:
+            dest.write_bytes(raw_bytes)
+            return {
+                "success": True,
+                "name": raw_name,
+                "saved_path": str(dest),
+                "size": len(raw_bytes),
+                "mime": str(mime_type or ""),
+            }
+        except Exception as e:
+            return {"success": False, "message": f"保存上传文件失败: {e}"}
+
+    @classmethod
+    def create_conversation(
+        cls,
+        prompt: str = "",
+        project_id: str = "",
+        model: str = "pro",
+        title: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """调用本机 language_server 官方 ConversationService/CreateConversation 新建对话并可选立即发送首条消息"""
+        msg = str(prompt or "").strip()
+        att_list = attachments if isinstance(attachments, list) else []
+        if att_list:
+            att_lines = [f"- {a.get('name', 'file')}: {a['saved_path']}" for a in att_list if isinstance(a, dict) and a.get("saved_path")]
+            if att_lines:
+                att_block = "[附件文件]\n" + "\n".join(att_lines)
+                msg = f"{msg}\n\n{att_block}" if msg else att_block
+
+        payload: Dict[str, Any] = {}
+        if title and str(title).strip():
+            payload["title"] = str(title).strip()
+        if project_id and str(project_id).strip():
+            payload["projectId"] = str(project_id).strip()
+        if model and str(model).strip():
+            payload["model"] = str(model).strip()
+        if msg:
+            payload["prompt"] = [{"text": msg}]
+
+        resp = cls._call_ls_conversation_service("CreateConversation", payload)
+        if isinstance(resp, dict) and isinstance(resp.get("conversation"), dict):
+            conv = resp["conversation"]
+            cid = str(conv.get("id") or "")
+            ann = conv.get("annotations") or {}
+            st = conv.get("state") or {}
+            c_title = (ann.get("title") or st.get("summary") or msg[:28] or "新对话").strip()
+            return {
+                "success": True,
+                "conversation_id": cid,
+                "title": c_title,
+                "message": "已创建新对话",
+            }
+        return {"success": False, "message": "创建新对话失败：未能连接到本机 Antigravity 服务"}
+
+    @classmethod
+    def switch_model_via_cdp(cls, model_label: str) -> Dict[str, Any]:
+        """尝试通过 CDP 同步切换 Antigravity 当前窗口的模型选择器（无 CDP 时仍作为新对话默认模型生效）"""
+        lbl = str(model_label or "").strip()
+        if not lbl:
+            return {"success": False, "message": "未指定模型"}
+        ws_url = cls._get_cdp_page_ws()
+        if not ws_url:
+            return {"success": True, "synced_cdp": False, "message": f"已选定模型：{lbl}（新建对话时生效）"}
+
+        from core.localization import LocalizationManager
+        js = f"""
+        (async () => {{
+            const target = {json.dumps(lbl.lower(), ensure_ascii=False)};
+            const isVis = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 16 && r.height > 12;
+            }};
+            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVis);
+            const trigger = btns.find(b => {{
+                const t = (b.innerText || '').toLowerCase();
+                return t.includes('gemini') || t.includes('claude') || t.includes('gpt') || t.includes('flash') || t.includes('pro');
+            }});
+            if (!trigger) return {{ ok: false }};
+            trigger.click();
+            await new Promise(r => setTimeout(r, 220));
+            const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li')).filter(isVis);
+            const pick = opts.find(o => (o.innerText || '').toLowerCase().includes(target));
+            if (pick) {{ pick.click(); return {{ ok: true }}; }}
+            document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
+            return {{ ok: false }};
+        }})()
+        """
+        res = LocalizationManager._cdp_eval_js(ws_url, js, timeout=3.5)
+        if isinstance(res, dict) and res.get("ok"):
+            return {"success": True, "synced_cdp": True, "message": f"已切换模型：{lbl}"}
+        return {"success": True, "synced_cdp": False, "message": f"已选定模型：{lbl}"}
 
     @classmethod
     def trigger_action_via_cdp(cls, action: str) -> Dict[str, Any]:

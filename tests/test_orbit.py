@@ -2230,6 +2230,32 @@ console.log('OK_EMBED');
             conv_res = json.loads(urllib.request.urlopen(conv_req, timeout=3).read().decode("utf-8"))
             self.assertTrue(conv_res.get("success"))
             self.assertIsInstance(conv_res.get("conversations"), list)
+
+            # 3e. 模型列表与附件上传接口验证
+            mod_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/models",
+                headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
+            )
+            mod_res = json.loads(urllib.request.urlopen(mod_req, timeout=3).read().decode("utf-8"))
+            self.assertTrue(mod_res.get("success"))
+            self.assertGreaterEqual(len(mod_res.get("models", [])), 3)
+
+            import base64
+            up_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/upload",
+                data=json.dumps({
+                    "filename": "../../demo_note.txt",
+                    "content_b64": base64.b64encode(b"hello orbit remote").decode("ascii"),
+                    "mime_type": "text/plain",
+                }).encode("utf-8"),
+                headers={**ext_headers, "Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+            )
+            up_res = json.loads(urllib.request.urlopen(up_req, timeout=3).read().decode("utf-8"))
+            self.assertTrue(up_res.get("success"))
+            saved_p = Path(up_res["saved_path"])
+            self.assertTrue(saved_p.exists())
+            self.assertEqual(saved_p.read_bytes(), b"hello orbit remote")
+            saved_p.unlink(missing_ok=True)
         finally:
             lock.release()
 
