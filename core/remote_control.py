@@ -794,18 +794,20 @@ class RemoteController:
 
     @classmethod
     def list_models(cls) -> Dict[str, Any]:
-        """读取当前账号在 Antigravity language_server 中可用的真实模型列表"""
-        models: List[Dict[str, Any]] = [
-            {"id": "pro", "label": "Pro (推荐)", "is_alias": True},
-            {"id": "flash", "label": "Flash (极速)", "is_alias": True},
-            {"id": "flash_lite", "label": "Flash Lite (轻量)", "is_alias": True},
-        ]
-        seen = {"pro", "flash", "flash_lite"}
+        """读取当前账号在 Antigravity language_server 中真实的模型列表与默认选中模型（与客户端 1:1 对齐）"""
+        models: List[Dict[str, Any]] = []
+        default_model_id = ""
+        seen = set()
         try:
             from core.localization import LocalizationManager
             info = LocalizationManager.get_live_language_server_info()
             us = (info or {}).get("user_status") or {}
-            cfgs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
+            cm = us.get("cascadeModelConfigData") or {}
+            def_cfg = cm.get("defaultOverrideModelConfig") or {}
+            def_moa = def_cfg.get("modelOrAlias") or {}
+            default_model_id = str(def_moa.get("model") or def_moa.get("alias") or "").strip()
+
+            cfgs = cm.get("clientModelConfigs") or []
             for c in cfgs:
                 if not isinstance(c, dict):
                     continue
@@ -822,10 +824,27 @@ class RemoteController:
                         rem_pct = max(0, min(100, int(round(float(q_info["remainingFraction"]) * 100))))
                     except Exception:
                         pass
-                models.append({"id": mid, "label": label, "remaining_pct": rem_pct, "is_alias": False})
+                models.append({
+                    "id": mid,
+                    "label": label,
+                    "remaining_pct": rem_pct,
+                    "tag": str(c.get("tagTitle") or ""),
+                })
         except Exception:
             pass
-        return {"success": True, "models": models}
+
+        # 仅当本机 language_server 未启动时才兜底提供标准官方档位
+        if not models:
+            models = [
+                {"id": "pro", "label": "Pro"},
+                {"id": "flash", "label": "Flash"},
+                {"id": "flash_lite", "label": "Flash Lite"},
+            ]
+            default_model_id = "pro"
+        elif not default_model_id or default_model_id not in seen:
+            default_model_id = models[0]["id"]
+
+        return {"success": True, "models": models, "default_model_id": default_model_id}
 
     @classmethod
     def list_projects(cls) -> Dict[str, Any]:

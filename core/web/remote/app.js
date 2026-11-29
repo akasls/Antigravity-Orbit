@@ -3,8 +3,8 @@
     conversations: [],
     projects: [],
     models: [],
-    selectedModel: 'pro',
-    selectedModelLabel: 'Pro (推荐)',
+    selectedModel: '',
+    selectedModelLabel: '',
     pendingAttachments: [],
     collapsedProjects: new Set(),
     isNewChatMode: false,
@@ -148,11 +148,18 @@
       const sel = $('remote-model-select');
       if (!sel) return;
       sel.innerHTML = state.models.map(m => {
-        const pct = typeof m.remaining_pct === 'number' ? ` (${m.remaining_pct}%)` : '';
-        return `<option value="${esc(m.id)}">${esc(m.label)}${pct}</option>`;
+        return `<option value="${esc(m.id)}">${esc(m.label)}</option>`;
       }).join('');
-      if (state.selectedModel && state.models.some(m => m.id === state.selectedModel)) {
-        sel.value = state.selectedModel;
+      const preferred = (state.selectedModel && state.models.some(m => m.id === state.selectedModel))
+        ? state.selectedModel
+        : (res.default_model_id && state.models.some(m => m.id === res.default_model_id)
+          ? res.default_model_id
+          : (state.models[0] ? state.models[0].id : ''));
+      if (preferred) {
+        sel.value = preferred;
+        state.selectedModel = preferred;
+        const found = state.models.find(m => m.id === preferred);
+        state.selectedModelLabel = found ? found.label : preferred;
       }
     } catch (_) {}
   }
