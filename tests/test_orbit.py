@@ -1903,6 +1903,58 @@ console.log('OK_EMBED');
         self.assertIn("【反重力等待您提交信息】", txt_wait)
         self.assertIn("【反重力任务已完成】", txt_done)
 
+        # 验证“反重力在前台时免打扰”开关：前台跳过发送，后台正常发送
+        from unittest.mock import MagicMock
+        from core.localization import LocalizationManager
+        mon_fg = AntigravityMonitor()
+        fake_n = MagicMock()
+        fake_n.name = "telegram"
+        fg_cfg = {"customization": {"skip_notify_when_foreground": True}}
+        with patch("core.monitor.load_config", return_value=fg_cfg), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_n]), \
+             patch.object(LocalizationManager, "is_antigravity_foreground", return_value=True):
+            mon_fg.dispatch_notification("DemoProj", "正常完成", "前台免打扰测试")
+            self.assertEqual(fake_n.send.call_count, 0)
+        with patch("core.monitor.load_config", return_value=fg_cfg), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_n]), \
+             patch.object(LocalizationManager, "is_antigravity_foreground", return_value=False):
+            mon_fg.dispatch_notification("DemoProj", "正常完成", "后台正常推送测试")
+            self.assertEqual(fake_n.send.call_count, 1)
+
+    def test_403_and_ineligible_account_detection(self):
+        """测试账号被 403 Forbidden (loadCodeAssist / fetchAvailableModels) 或 ineligibleTiers 限制时严格标记为 FORBIDDEN 绝不误显正常"""
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        # 场景 1: loadCodeAssist 直接返回 HTTP 403
+        with patch.object(AccountPoolManager, "_make_request", return_value=(403, {"error": {"message": "Account restricted"}}, "PERMISSION_DENIED")):
+            q1 = AccountPoolManager.fetch_account_quota_data("fake_at")
+            self.assertEqual(q1["status"], "FORBIDDEN")
+            self.assertEqual(q1["five_hour_percent"], 0)
+            self.assertIn("Account restricted", q1["error"])
+
+        # 场景 2: loadCodeAssist 返回 200 但无有效 tier 且包含 ineligibleTiers
+        ineligible_resp = {
+            "ineligibleTiers": [{"reasonCode": "INELIGIBLE_ACCOUNT", "reasonMessage": "Your account is not eligible for Antigravity"}]
+        }
+        with patch.object(AccountPoolManager, "_make_request", return_value=(200, ineligible_resp, "")):
+            q2 = AccountPoolManager.fetch_account_quota_data("fake_at")
+            self.assertEqual(q2["status"], "FORBIDDEN")
+            self.assertEqual(q2["five_hour_percent"], 0)
+            self.assertIn("INELIGIBLE_ACCOUNT", q2["error"])
+
+        # 场景 3: loadCodeAssist & retrieveUserQuotaSummary 返回 200，但 fetchAvailableModels 返回 403
+        calls = [
+            (200, {"currentTier": {"id": "standard-tier", "name": "Free"}}, ""),
+            (200, {"groups": []}, ""),
+            (403, {"error": {"message": "Permission denied for fetchAvailableModels"}}, "PERMISSION_DENIED"),
+        ]
+        with patch.object(AccountPoolManager, "_make_request", side_effect=calls):
+            q3 = AccountPoolManager.fetch_account_quota_data("fake_at")
+            self.assertEqual(q3["status"], "FORBIDDEN")
+            self.assertEqual(q3["five_hour_percent"], 0)
+            self.assertIn("Permission denied", q3["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

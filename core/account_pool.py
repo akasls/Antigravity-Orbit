@@ -824,7 +824,35 @@ class AccountPoolManager:
             "status": "HEALTHY",  # HEALTHY / LOW / EXHAUSTED / FORBIDDEN / EXPIRED / ERROR
         }
 
-        # 1. 查询 loadCodeAssist 识别订阅计划
+        def _extract_api_error(resp_data: Any, raw_text: str, default_msg: str) -> str:
+            err_msg = ""
+            if isinstance(resp_data, dict):
+                err_obj = resp_data.get("error")
+                if isinstance(err_obj, dict):
+                    err_msg = err_obj.get("message") or ""
+                elif isinstance(err_obj, str):
+                    err_msg = err_obj
+            if not err_msg and raw_text:
+                err_msg = raw_text.strip()
+            return err_msg or default_msg
+
+        def _finalize_status(status_code: str, err_msg: str) -> Dict[str, Any]:
+            quota_result["status"] = status_code
+            quota_result["error"] = err_msg
+            quota_result["five_hour_fraction"] = 0.0
+            quota_result["five_hour_percent"] = 0
+            quota_result["five_hour_pct"] = 0
+            quota_result["weekly_fraction"] = 0.0
+            quota_result["weekly_percent"] = 0
+            quota_result["weekly_pct"] = 0
+            quota_result["claude_5h_percent"] = 0
+            quota_result["claude_weekly_percent"] = 0
+            quota_result["gemini_5h_percent"] = 0
+            quota_result["gemini_weekly_percent"] = 0
+            quota_result["tier"] = quota_result["tier_display"]
+            return quota_result
+
+        # 1. 查询 loadCodeAssist 识别订阅计划与账号准入资格 (严格拦截 403 受限与 ineligibleTiers)
         try:
             assist_payload = {
                 "metadata": {
@@ -839,16 +867,36 @@ class AccountPoolManager:
             if project_id:
                 assist_payload["cloudaicompanionProject"] = project_id
 
-            code, assist_data, _ = cls._make_request(
+            code, assist_data, assist_err = cls._make_request(
                 "POST",
                 f"{CLOUD_CODE_PROD_URL}/v1internal:loadCodeAssist",
                 headers=headers,
                 json_data=assist_payload,
                 timeout=12
             )
+            if code == 401:
+                return _finalize_status("EXPIRED", "登录凭据已过期，请重新登录")
+            if code == 403 or "PERMISSION_DENIED" in (assist_err or ""):
+                return _finalize_status(
+                    "FORBIDDEN",
+                    _extract_api_error(assist_data, assist_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
+                )
             if code == 200 and isinstance(assist_data, dict):
                 paid_tier = assist_data.get("paidTier") or {}
                 current_tier = assist_data.get("currentTier") or {}
+                ineligible = assist_data.get("ineligibleTiers") or []
+                # 若账号无任何有效订阅/免费资格且 Google 返回了明确的 ineligibleTiers 受限原因，直接判定为受限 (FORBIDDEN)
+                if not paid_tier and not current_tier and isinstance(ineligible, list) and len(ineligible) > 0:
+                    reasons = []
+                    for item in ineligible:
+                        if isinstance(item, dict):
+                            r_code = item.get("reasonCode") or ""
+                            r_msg = item.get("reasonMessage") or ""
+                            if r_msg or r_code:
+                                reasons.append(f"[{r_code}] {r_msg}".strip() if r_code else r_msg)
+                    reason_text = "; ".join(reasons) or "Google 返回账号不符合 Antigravity 使用资格 (ineligibleTiers)"
+                    return _finalize_status("FORBIDDEN", reason_text)
+
                 tier_id = paid_tier.get("id") or current_tier.get("id") or ""
                 tier_name = paid_tier.get("name") or current_tier.get("name") or ""
 
@@ -868,14 +916,6 @@ class AccountPoolManager:
                         quota_result["project_id"] = proj
                     elif isinstance(proj, dict) and proj.get("id"):
                         quota_result["project_id"] = proj.get("id")
-            elif code == 401:
-                quota_result["status"] = "EXPIRED"
-                quota_result["error"] = "登录凭据已过期，请重新登录"
-                quota_result["five_hour_percent"] = 0
-                quota_result["claude_5h_percent"] = 0
-                quota_result["gemini_5h_percent"] = 0
-                quota_result["weekly_percent"] = 0
-                return quota_result
         except Exception:
             pass
 
@@ -917,23 +957,11 @@ class AccountPoolManager:
             quota_result["status"] = "EXHAUSTED"
             claude_found = True
             gemini_found = True
-        elif code == 403:
-            quota_result["status"] = "FORBIDDEN"
-            err_msg = ""
-            if isinstance(summary_data, dict) and "error" in summary_data:
-                err_obj = summary_data.get("error", {})
-                if isinstance(err_obj, dict):
-                    err_msg = err_obj.get("message", "")
-                elif isinstance(err_obj, str):
-                    err_msg = err_obj
-            if not err_msg and err_text:
-                err_msg = err_text.strip()
-            quota_result["error"] = err_msg or "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限"
-            quota_result["five_hour_percent"] = 0
-            quota_result["claude_5h_percent"] = 0
-            quota_result["gemini_5h_percent"] = 0
-            claude_found = True
-            gemini_found = True
+        elif code == 403 or "PERMISSION_DENIED" in (err_text or ""):
+            return _finalize_status(
+                "FORBIDDEN",
+                _extract_api_error(summary_data, err_text, "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限")
+            )
         elif code == 200 and isinstance(summary_data, dict):
             groups = summary_data.get("groups") or []
             if not groups and isinstance(summary_data.get("response"), dict):
@@ -1029,7 +1057,14 @@ class AccountPoolManager:
             )
             if fb_m_code == 200:
                 m_code, models_data, m_err = fb_m_code, fb_m_data, fb_m_err
-        if m_code == 200 and isinstance(models_data, dict):
+        if m_code == 401:
+            return _finalize_status("EXPIRED", "登录授权已失效，请重新登录或更新 Token")
+        elif m_code == 403 or "PERMISSION_DENIED" in (m_err or ""):
+            return _finalize_status(
+                "FORBIDDEN",
+                _extract_api_error(models_data, m_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
+            )
+        elif m_code == 200 and isinstance(models_data, dict):
             for m_id, m_info in models_data.get("models", {}).items():
                 q_info = m_info.get("quotaInfo") or {}
                 frac = None

@@ -744,6 +744,7 @@ function renderConfigForm() {
   setCheckbox('custom-auto-retry', Boolean(cfg.auto_retry_on_error || custom.auto_retry_on_error));
   setInput('custom-max-retries', custom.max_retry_count || cfg.max_retry_count || 3);
   setCheckbox('custom-notify-quota', Boolean(cfg.notify_on_quota_exhausted || custom.notify_on_quota_exhausted));
+  setCheckbox('custom-skip-notify-foreground', Boolean(custom.skip_notify_when_foreground));
   setCheckbox('custom-auto-switch-quota', custom.auto_switch_on_low_quota !== false);
   setSelect('custom-auto-switch-threshold', String(custom.low_quota_threshold_pct !== undefined ? custom.low_quota_threshold_pct : 10));
   const rowThresh = document.getElementById('row-auto-switch-threshold');
@@ -1144,6 +1145,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
       const notifyQuota = getCheckbox('custom-notify-quota');
       cfg.notify_on_quota_exhausted = notifyQuota;
       cfg.customization.notify_on_quota_exhausted = notifyQuota;
+      cfg.customization.skip_notify_when_foreground = getCheckbox('custom-skip-notify-foreground');
       cfg.customization.auto_switch_on_low_quota = getCheckbox('custom-auto-switch-quota');
       cfg.customization.low_quota_threshold_pct = parseInt(getSelect('custom-auto-switch-threshold')) || cfg.customization.low_quota_threshold_pct || 10;
     }
@@ -1238,7 +1240,7 @@ function setupEvents() {
   const autoSaveChecks = [
     'custom-prune-skills',
     'custom-proxy-enabled', 'custom-proxy-type',
-    'custom-auto-retry', 'custom-notify-quota',
+    'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
     'tg-enabled', 'feishu-enabled', 'wecom-enabled',
     'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle'

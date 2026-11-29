@@ -1237,6 +1237,34 @@ class LocalizationManager:
             return False, f"热重载后台服务异常: {e}"
 
     @classmethod
+    def is_antigravity_foreground(cls) -> bool:
+        """检测 Antigravity 客户端窗口当前是否处于系统前台活动窗口"""
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetForegroundWindow()
+                if not hwnd:
+                    return False
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not pid.value:
+                    return False
+                try:
+                    import psutil
+                    pname = (psutil.Process(pid.value).name() or "").lower()
+                    return pname == "antigravity.exe"
+                except Exception:
+                    pass
+                # 兜底：使用窗口标题判断
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                return "antigravity" in (buf.value or "").lower()
+        except Exception:
+            pass
+        return False
+
+    @classmethod
     def focus_antigravity(cls) -> bool:
         """若 Antigravity 正在运行且有可见窗口，将其主窗口唤醒并置顶到前台"""
         if sys.platform != "win32":

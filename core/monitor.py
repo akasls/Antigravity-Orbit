@@ -242,6 +242,17 @@ class AntigravityMonitor:
                     except Exception as sw_err:
                         Logger.log(f"自动切号异常: {sw_err}")
 
+        # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过外部推送
+        custom_cfg = self.config.get("customization", {})
+        if custom_cfg.get("skip_notify_when_foreground", False):
+            try:
+                from core.localization import LocalizationManager
+                if LocalizationManager.is_antigravity_foreground():
+                    Logger.log(f"反重力当前处于前台活动窗口，已免打扰跳过推送 (工程={proj_display}, 状态={status})", echo=False)
+                    return
+            except Exception:
+                pass
+
         active_notifiers = get_active_notifiers(self.config)
         if not active_notifiers:
             Logger.log(f"未配置或未开启任何通知渠道，跳过推送 ({status})")

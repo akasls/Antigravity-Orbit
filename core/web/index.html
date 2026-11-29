@@ -633,7 +633,7 @@
         <div class="card">
           <div class="card-header">
             <div class="card-title">任务异常自动重试</div>
-            <span class="badge-realtime">⚡ 实时生效</span>
+            <span class="badge-realtime">实时生效</span>
           </div>
           <div class="card-body">
             <div class="setting-row">
@@ -668,6 +668,19 @@
               <div class="row-ctrl">
                 <label class="switch">
                   <input type="checkbox" id="custom-notify-quota">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">反重力在前台时免打扰</div>
+                <div class="row-desc">当 Antigravity 客户端处于当前活动前台窗口时，不发送任务完成或等待输入通知</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="custom-skip-notify-foreground">
                   <span class="slider"></span>
                 </label>
               </div>
