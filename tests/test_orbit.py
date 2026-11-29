@@ -2138,6 +2138,101 @@ console.log('OK_EMBED');
                 bad_res = api.import_orbit_backup('{"schema": "unknown"}')
                 self.assertFalse(bad_res["success"])
 
+    def test_remote_web_control_auth_and_security_isolation(self):
+        """测试远程网页控制台：HMAC 会话鉴权、防爆破限速、外部/隧道访问严格隔离本机 /ui 与 /api/* 以及路径穿越防护"""
+        import socket
+        import urllib.request
+        import urllib.error
+        from core.config import load_config, save_config
+        from core.utils import SingleInstanceLock
+        from core.remote_control import RemoteAuthManager, RemoteController
+
+        # 1. RemoteAuthManager 密码校验、限速锁定与密码变更失效
+        auth = RemoteAuthManager()
+        for _ in range(5):
+            ok, _ = auth.verify_password("wrong", "SecretPass123", client_key="10.0.0.9")
+            self.assertFalse(ok)
+        ok_lock, msg_lock = auth.verify_password("SecretPass123", "SecretPass123", client_key="10.0.0.9")
+        self.assertFalse(ok_lock)
+        self.assertIn("错误次数过多", msg_lock)
+
+        ok_good, _ = auth.verify_password("SecretPass123", "SecretPass123", client_key="10.0.0.10")
+        self.assertTrue(ok_good)
+        tok = auth.issue_session_token("SecretPass123")
+        self.assertTrue(auth.verify_session_token(tok, "SecretPass123"))
+        self.assertFalse(auth.verify_session_token(tok, "ChangedPassword"))
+
+        # 2. 路径穿越防护
+        bad_msg = RemoteController.get_conversation_messages("../secret")
+        self.assertFalse(bad_msg["success"])
+
+        # 3. 临时启动本地 HTTP 网关，验证外部隧道隔离与远程登录全链路
+        cfg = load_config()
+        cfg["customization"]["remote_access_enabled"] = True
+        cfg["customization"]["remote_access_password"] = "OrbitRemote!99"
+        save_config(cfg)
+
+        api = OrbitApi()
+        # 验证脱敏导出不会泄露远程访问密码
+        exp_r = api.export_orbit_backup(include_secrets=False)
+        self.assertTrue(exp_r["success"])
+        self.assertNotIn("OrbitRemote!99", exp_r["content"])
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *a: None, api_bridge=api)
+        self.assertTrue(lock.acquire())
+        try:
+            # 3a. 模拟来自 Cloudflare Tunnel 的外部请求：严禁访问 /ui/ 和本机 /api/*
+            ext_headers = {"CF-Connecting-IP": "203.0.113.5", "Host": "demo.trycloudflare.com"}
+            with self.assertRaises(urllib.error.HTTPError) as ctx_ui:
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/ui/", headers=ext_headers), timeout=3)
+            self.assertEqual(ctx_ui.exception.code, 403)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_api:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/get_account_pool",
+                        data=b"{}",
+                        headers={**ext_headers, "Content-Type": "application/json"},
+                    ),
+                    timeout=3,
+                )
+            self.assertEqual(ctx_api.exception.code, 403)
+
+            # 3b. 外部请求可正常加载 /remote/ 静态页面
+            html = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/remote/", headers=ext_headers), timeout=3).read().decode("utf-8")
+            self.assertIn("Antigravity Orbit Remote", html)
+
+            # 3c. 未登录访问 /api/remote/overview 必须返回 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/remote/overview", headers=ext_headers), timeout=3)
+            self.assertEqual(ctx_unauth.exception.code, 401)
+
+            # 3d. 使用正确密码登录获取 token 后，可正常访问受保护的远程接口
+            login_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/login",
+                data=json.dumps({"password": "OrbitRemote!99"}).encode("utf-8"),
+                headers={**ext_headers, "Content-Type": "application/json"},
+            )
+            login_res = json.loads(urllib.request.urlopen(login_req, timeout=3).read().decode("utf-8"))
+            self.assertTrue(login_res.get("success"))
+            bearer = login_res.get("token")
+            self.assertTrue(bearer)
+
+            conv_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/conversations",
+                headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
+            )
+            conv_res = json.loads(urllib.request.urlopen(conv_req, timeout=3).read().decode("utf-8"))
+            self.assertTrue(conv_res.get("success"))
+            self.assertIsInstance(conv_res.get("conversations"), list)
+        finally:
+            lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,22 +50,88 @@ class SingleInstanceLock:
                 callback = self.notify_callback
                 api_obj = self.api_bridge
                 web_root = _resolve_web_root()
+                remote_root = (web_root / "remote").resolve()
+                server_port = self.port
 
                 class _OrbitHttpHandler(http.server.BaseHTTPRequestHandler):
-                    def _send_cors_headers(self):
-                        self.send_header("Access-Control-Allow-Origin", "*")
-                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                        self.send_header("Access-Control-Allow-Headers", "Content-Type, x-codeium-csrf-token")
+                    def _is_external_request(self) -> bool:
+                        client_ip = (self.client_address[0] if self.client_address else "") or ""
+                        if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                            return True
+                        if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray") or self.headers.get("X-Forwarded-For"):
+                            return True
+                        host_hdr = (self.headers.get("Host") or "").strip().lower()
+                        if host_hdr and not (host_hdr.startswith("127.0.0.1") or host_hdr.startswith("localhost")):
+                            return True
+                        return False
 
-                    def _send_json(self, status_code: int, payload: dict):
+                    def _get_client_key(self) -> str:
+                        return (
+                            self.headers.get("CF-Connecting-IP")
+                            or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                            or (self.client_address[0] if self.client_address else "local")
+                        )
+
+                    def _check_remote_auth(self) -> tuple[bool, str]:
+                        from core.config import load_config
+                        from core.remote_control import get_auth_manager
+                        cfg = load_config()
+                        custom = cfg.get("customization", {})
+                        if not custom.get("remote_access_enabled", False):
+                            return False, "远程网页控制未开启"
+                        pw = str(custom.get("remote_access_password", "")).strip()
+                        if not pw:
+                            return False, "尚未配置远程访问密码"
+                        auth = get_auth_manager()
+                        tok = auth.extract_token_from_headers(self.headers)
+                        if not auth.verify_session_token(tok, pw):
+                            return False, "未登录或会话已过期"
+                        return True, ""
+
+                    def _send_cors_headers(self):
+                        if not self._is_external_request():
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                            self.send_header("Access-Control-Allow-Headers", "Content-Type, x-codeium-csrf-token, Authorization")
+
+                    def _send_json(self, status_code: int, payload: dict, extra_headers: dict | None = None):
                         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
                         self.send_response(status_code)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
                         self.send_header("Cache-Control", "no-store")
                         self._send_cors_headers()
+                        if extra_headers:
+                            for hk, hv in extra_headers.items():
+                                self.send_header(hk, hv)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
+
+                    def _serve_static_file(self, base_dir: Path, rel_path: str):
+                        target = (base_dir / rel_path).resolve()
+                        try:
+                            target.relative_to(base_dir)
+                        except ValueError:
+                            self.send_response(403)
+                            self.end_headers()
+                            return
+                        if target.exists() and target.is_file():
+                            content = target.read_bytes()
+                            ctype, _ = mimetypes.guess_type(str(target))
+                            if not ctype:
+                                ctype = "application/octet-stream"
+                            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                                ctype += "; charset=utf-8"
+                            self.send_response(200)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Cache-Control", "no-store")
+                            self._send_cors_headers()
+                            self.send_header("Content-Length", str(len(content)))
+                            self.end_headers()
+                            self.wfile.write(content)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
 
                     def do_OPTIONS(self):
                         self.send_response(204)
@@ -75,6 +141,71 @@ class SingleInstanceLock:
                     def do_GET(self):
                         parsed = urllib.parse.urlparse(self.path)
                         req_path = parsed.path
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        is_ext = self._is_external_request()
+
+                        # 外部隧道/局域网访问根路径时直接跳转 /remote/
+                        if is_ext and req_path == "/":
+                            self.send_response(302)
+                            self.send_header("Location", "/remote/")
+                            self.end_headers()
+                            return
+
+                        # 远程控制静态页面: /remote, /remote/*
+                        if req_path == "/remote":
+                            self.send_response(302)
+                            self.send_header("Location", "/remote/")
+                            self.end_headers()
+                            return
+                        if req_path.startswith("/remote/"):
+                            rel = req_path[8:].lstrip("/") or "index.html"
+                            self._serve_static_file(remote_root, rel)
+                            return
+
+                        # 远程控制鉴权状态与受保护 GET 接口
+                        if req_path == "/api/remote/auth_status":
+                            from core.config import load_config
+                            from core.remote_control import get_auth_manager
+                            custom = load_config().get("customization", {})
+                            enabled = bool(custom.get("remote_access_enabled", False))
+                            pw = str(custom.get("remote_access_password", "")).strip()
+                            auth = get_auth_manager()
+                            tok = auth.extract_token_from_headers(self.headers)
+                            authed = bool(enabled and pw and auth.verify_session_token(tok, pw))
+                            self._send_json(200, {"enabled": enabled, "configured": bool(pw), "authenticated": authed})
+                            return
+
+                        if req_path.startswith("/api/remote/"):
+                            ok_auth, err_auth = self._check_remote_auth()
+                            if not ok_auth:
+                                self._send_json(401, {"success": False, "error": err_auth})
+                                return
+                            from core.remote_control import RemoteController
+                            if req_path == "/api/remote/overview":
+                                self._send_json(200, RemoteController.get_overview(port=server_port))
+                                return
+                            if req_path == "/api/remote/conversations":
+                                self._send_json(200, {"success": True, "conversations": RemoteController.list_conversations(limit=40)})
+                                return
+                            if req_path == "/api/remote/messages":
+                                cid = (qs.get("conv_id") or [""])[0]
+                                after_s = (qs.get("after_step") or ["-1"])[0]
+                                try:
+                                    after_step = int(after_s)
+                                except Exception:
+                                    after_step = -1
+                                self._send_json(200, RemoteController.get_conversation_messages(cid, after_step=after_step))
+                                return
+                            if req_path == "/api/remote/screenshot":
+                                self._send_json(200, RemoteController.capture_screenshot_via_cdp())
+                                return
+                            self._send_json(404, {"success": False, "error": "未知远程接口"})
+                            return
+
+                        # 安全隔离：外部/隧道请求严禁访问本机免密管理面板与内部接口
+                        if is_ext:
+                            self._send_json(403, {"success": False, "error": "外部访问仅允许通过 /remote 认证进入"})
+                            return
 
                         if req_path == "/ping":
                             self._send_json(200, {"status": "ok", "pid": os.getpid(), "embedded_api": api_obj is not None})
@@ -103,29 +234,8 @@ class SingleInstanceLock:
                                 rel = req_path.lstrip("/")
                             if not rel:
                                 rel = "index.html"
-                            target = (web_root / rel).resolve()
-                            try:
-                                target.relative_to(web_root)
-                            except ValueError:
-                                self.send_response(403)
-                                self.end_headers()
-                                return
-
-                            if target.exists() and target.is_file():
-                                content = target.read_bytes()
-                                ctype, _ = mimetypes.guess_type(str(target))
-                                if not ctype:
-                                    ctype = "application/octet-stream"
-                                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-                                    ctype += "; charset=utf-8"
-                                self.send_response(200)
-                                self.send_header("Content-Type", ctype)
-                                self.send_header("Cache-Control", "no-store")
-                                self._send_cors_headers()
-                                self.send_header("Content-Length", str(len(content)))
-                                self.end_headers()
-                                self.wfile.write(content)
-                                return
+                            self._serve_static_file(web_root, rel)
+                            return
 
                         self.send_response(404)
                         self.end_headers()
@@ -133,6 +243,85 @@ class SingleInstanceLock:
                     def do_POST(self):
                         parsed = urllib.parse.urlparse(self.path)
                         req_path = parsed.path
+                        is_ext = self._is_external_request()
+
+                        # 远程控制登录 / 登出 / 受保护控制动作
+                        if req_path == "/api/remote/login":
+                            try:
+                                length = int(self.headers.get("Content-Length", 0))
+                                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                                req_json = json.loads(raw_body) if raw_body.strip() else {}
+                                input_pw = str(req_json.get("password") or "")
+                                from core.config import load_config
+                                from core.remote_control import get_auth_manager
+                                custom = load_config().get("customization", {})
+                                if not custom.get("remote_access_enabled", False):
+                                    self._send_json(403, {"success": False, "message": "本机未开启远程网页控制开关"})
+                                    return
+                                conf_pw = str(custom.get("remote_access_password", "")).strip()
+                                auth = get_auth_manager()
+                                ok_pw, msg_pw = auth.verify_password(input_pw, conf_pw, client_key=self._get_client_key())
+                                if not ok_pw:
+                                    self._send_json(401, {"success": False, "message": msg_pw})
+                                    return
+                                tok = auth.issue_session_token(conf_pw)
+                                is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                                cookie_val = f"{auth.COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SEC}"
+                                if is_https:
+                                    cookie_val += "; Secure"
+                                self._send_json(200, {"success": True, "message": "登录成功", "token": tok}, extra_headers={"Set-Cookie": cookie_val})
+                            except Exception as err:
+                                self._send_json(500, {"success": False, "message": str(err)})
+                            return
+
+                        if req_path == "/api/remote/logout":
+                            from core.remote_control import RemoteAuthManager
+                            self._send_json(
+                                200,
+                                {"success": True},
+                                extra_headers={"Set-Cookie": f"{RemoteAuthManager.COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"},
+                            )
+                            return
+
+                        if req_path.startswith("/api/remote/"):
+                            ok_auth, err_auth = self._check_remote_auth()
+                            if not ok_auth:
+                                self._send_json(401, {"success": False, "message": err_auth})
+                                return
+                            try:
+                                length = int(self.headers.get("Content-Length", 0))
+                                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                                req_json = json.loads(raw_body) if raw_body.strip() else {}
+                                from core.remote_control import RemoteController
+                                if req_path == "/api/remote/send":
+                                    res = RemoteController.send_message_via_cdp(
+                                        req_json.get("text", ""),
+                                        conv_title=req_json.get("conv_title", ""),
+                                    )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/action":
+                                    res = RemoteController.trigger_action_via_cdp(req_json.get("action", ""))
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/switch_account":
+                                    from core.account_pool import AccountPoolManager
+                                    ok_sw, new_acc, desc = AccountPoolManager().auto_switch_on_low_quota(force=True)
+                                    self._send_json(200, {
+                                        "success": ok_sw,
+                                        "email": (new_acc or {}).get("email", ""),
+                                        "message": desc,
+                                    })
+                                    return
+                                self._send_json(404, {"success": False, "message": "未知远程接口"})
+                            except Exception as err:
+                                self._send_json(500, {"success": False, "message": str(err)})
+                            return
+
+                        # 安全隔离：外部/隧道请求严禁调用本机免密 /api/* 或 /notify
+                        if is_ext:
+                            self._send_json(403, {"success": False, "error": "外部访问仅允许调用受鉴权的 /api/remote/* 接口"})
+                            return
 
                         if req_path == "/notify" and callback:
                             try:
@@ -183,7 +372,16 @@ class SingleInstanceLock:
                     def log_message(self, format, *args):
                         pass
 
-                self.httpd = _ThreadingHTTPServer(("127.0.0.1", self.port), _OrbitHttpHandler)
+                bind_host = "127.0.0.1"
+                try:
+                    from core.config import load_config
+                    custom = load_config().get("customization", {})
+                    if custom.get("remote_access_enabled", False) and custom.get("remote_allow_lan", False):
+                        bind_host = "0.0.0.0"
+                except Exception:
+                    pass
+
+                self.httpd = _ThreadingHTTPServer((bind_host, self.port), _OrbitHttpHandler)
                 self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
                 self.server_thread.start()
                 return True
@@ -199,6 +397,11 @@ class SingleInstanceLock:
                 return False
 
     def release(self):
+        try:
+            from core.remote_control import get_tunnel_manager
+            get_tunnel_manager().stop()
+        except Exception:
+            pass
         if self.httpd:
             try:
                 self.httpd.shutdown()

@@ -140,6 +140,9 @@ DEFAULT_CONFIG = {
         "notify_on_max_retry_failed": False, # 重试超限告警 (达到最大重试次数发送"任务失败")
         "skip_notify_when_foreground": False, # 反重力窗口在前台活动时免打扰，不发送通知
         "tg_bot_commands_enabled": False,    # 允许通过 Telegram 机器人发送 /status /accounts /switch 远程指令
+        "remote_access_enabled": False,      # 开启远程网页控制面板 (/remote)
+        "remote_access_password": "",        # 远程网页访问密码（必须设置后才允许远程登录/公网隧道）
+        "remote_allow_lan": False,           # 允许同局域网 / Tailscale 设备直接访问 (监听 0.0.0.0)
         "auto_switch_on_low_quota": True,    # 低额度自动热切换账号 (额度低于阈值时自动免重启切换至健康账号)
         "low_quota_threshold_pct": 10,       # 触发自动切号的 5h 剩余额度百分比阈值 (默认 10%)
         "auto_switch_cooldown_sec": 60,      # 自动切号保护冷却 (秒，默认 60 秒，防止死循环切换)

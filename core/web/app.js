@@ -794,6 +794,12 @@ function renderConfigForm() {
     : 900;
   setSelect('custom-quota-refresh-active', String(activeInterval));
   setSelect('custom-quota-refresh-idle', String(idleInterval));
+
+  // 5. 远程网页控制
+  setCheckbox('remote-access-enabled', Boolean(custom.remote_access_enabled));
+  setInput('remote-access-password', custom.remote_access_password || '');
+  setCheckbox('remote-allow-lan', Boolean(custom.remote_allow_lan));
+  refreshRemoteTunnelStatusUI();
 }
 
 /**
@@ -1298,6 +1304,14 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.quota_refresh_idle_interval = parseInt(qIdleEl.value) || 900;
   }
 
+  // 5. 远程网页控制
+  const remoteEnEl = document.getElementById('remote-access-enabled');
+  if (remoteEnEl) {
+    cfg.customization.remote_access_enabled = remoteEnEl.checked;
+    cfg.customization.remote_access_password = getInput('remote-access-password').trim();
+    cfg.customization.remote_allow_lan = getCheckbox('remote-allow-lan');
+  }
+
   return cfg;
 }
 
@@ -1345,7 +1359,8 @@ function setupEvents() {
     'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
     'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled',
-    'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle'
+    'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
+    'remote-access-enabled', 'remote-allow-lan'
   ];
   autoSaveChecks.forEach(id => {
     const el = document.getElementById(id);
@@ -1367,7 +1382,8 @@ function setupEvents() {
 
   const autoSaveTexts = [
     'custom-proxy-host', 'custom-proxy-port', 'custom-proxy-bypass', 'custom-max-retries',
-    'tg-bot-token', 'tg-chat-id', 'tg-proxy', 'feishu-webhook', 'wecom-webhook'
+    'tg-bot-token', 'tg-chat-id', 'tg-proxy', 'feishu-webhook', 'wecom-webhook',
+    'remote-access-password'
   ];
   autoSaveTexts.forEach(id => {
     const el = document.getElementById(id);
@@ -1583,6 +1599,96 @@ function setupEvents() {
       inputImportBackup.click();
     });
     inputImportBackup.addEventListener('change', handleImportOrbitBackupFile);
+  }
+
+  // 远程网页控制与 Cloudflare 隧道按钮
+  const btnGenRemotePw = document.getElementById('btn-gen-remote-password');
+  const btnStartTunnel = document.getElementById('btn-start-remote-tunnel');
+  const btnStopTunnel = document.getElementById('btn-stop-remote-tunnel');
+  const btnCopyRemoteUrl = document.getElementById('btn-copy-remote-url');
+
+  if (btnGenRemotePw) {
+    btnGenRemotePw.addEventListener('click', () => {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+      let pw = '';
+      for (let i = 0; i < 12; i++) pw += chars[Math.floor(Math.random() * chars.length)];
+      setInput('remote-access-password', pw);
+      triggerAutoSave(0);
+      showToast('已生成 12 位随机远程访问密码并保存', 'success');
+    });
+  }
+  if (btnStartTunnel) {
+    btnStartTunnel.addEventListener('click', handleStartRemoteTunnel);
+  }
+  if (btnStopTunnel) {
+    btnStopTunnel.addEventListener('click', handleStopRemoteTunnel);
+  }
+  if (btnCopyRemoteUrl) {
+    btnCopyRemoteUrl.addEventListener('click', () => {
+      const val = getInput('remote-tunnel-url-input');
+      if (!val) return;
+      navigator.clipboard.writeText(val).then(() => showToast('远程访问链接已复制到剪贴板', 'success')).catch(() => {});
+    });
+  }
+}
+
+async function refreshRemoteTunnelStatusUI() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_remote_tunnel_status) return;
+  try {
+    const res = await window.pywebview.api.get_remote_tunnel_status();
+    if (!res || !res.success) return;
+    const descEl = document.getElementById('remote-tunnel-status-desc');
+    const urlRow = document.getElementById('remote-tunnel-url-row');
+    const urlInput = document.getElementById('remote-tunnel-url-input');
+    const btnStart = document.getElementById('btn-start-remote-tunnel');
+    const btnStop = document.getElementById('btn-stop-remote-tunnel');
+
+    if (res.running && res.remote_url) {
+      if (descEl) descEl.textContent = '公网 HTTPS 隧道运行中（手机浏览器打开下方链接并输入密码即可远程控机）';
+      if (urlRow) urlRow.style.display = 'flex';
+      if (urlInput) urlInput.value = res.remote_url;
+      if (btnStart) btnStart.style.display = 'none';
+      if (btnStop) btnStop.style.display = 'inline-flex';
+    } else {
+      const lanHint = res.lan_url ? ` · 局域网地址：${res.lan_url}` : '';
+      if (descEl) descEl.textContent = `未启动（本机测试地址：${res.local_url || 'http://127.0.0.1:49222/remote'}${lanHint}）`;
+      if (urlRow) urlRow.style.display = 'none';
+      if (btnStart) btnStart.style.display = 'inline-flex';
+      if (btnStop) btnStop.style.display = 'none';
+    }
+  } catch (_) {}
+}
+
+async function handleStartRemoteTunnel() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.start_remote_tunnel) return;
+  const btn = document.getElementById('btn-start-remote-tunnel');
+  if (btn) { btn.disabled = true; btn.textContent = '正在建立隧道...'; }
+  showToast('正在启动 Cloudflare 公网隧道（首次需自动下载约 35MB 官方组件）...', 'info');
+  try {
+    // 先确保当前页面开关与密码已落盘
+    await handleAutoSaveConfig();
+    const res = await window.pywebview.api.start_remote_tunnel();
+    if (res && res.success) {
+      showToast(res.message || '公网隧道已启动！', 'success');
+      refreshRemoteTunnelStatusUI();
+    } else {
+      showToast((res && res.message) || '启动公网隧道失败', 'error');
+    }
+  } catch (e) {
+    showToast('启动隧道异常: ' + e, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '启动公网隧道'; }
+  }
+}
+
+async function handleStopRemoteTunnel() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.stop_remote_tunnel) return;
+  try {
+    const res = await window.pywebview.api.stop_remote_tunnel();
+    showToast((res && res.message) || '公网隧道已停止', 'info');
+    refreshRemoteTunnelStatusUI();
+  } catch (e) {
+    showToast('停止隧道异常: ' + e, 'error');
   }
 }
 

@@ -562,6 +562,9 @@ class OrbitApi:
 
             cfg = copy.deepcopy(load_config())
             if not include_secrets:
+                cust = cfg.get("customization", {})
+                if isinstance(cust, dict) and cust.get("remote_access_password"):
+                    cust["remote_access_password"] = "__REDACTED__"
                 ch = cfg.get("channels", {})
                 tg = ch.get("telegram", {})
                 if isinstance(tg, dict) and tg.get("bot_token"):
@@ -615,6 +618,9 @@ class OrbitApi:
             if isinstance(in_cfg, dict) and in_cfg:
                 import copy
                 clean_in = copy.deepcopy(in_cfg)
+                in_cust = clean_in.get("customization", {})
+                if isinstance(in_cust, dict) and in_cust.get("remote_access_password") == "__REDACTED__":
+                    in_cust.pop("remote_access_password", None)
                 in_ch = clean_in.get("channels", {})
                 if isinstance(in_ch, dict):
                     tg = in_ch.get("telegram", {})
@@ -672,6 +678,38 @@ class OrbitApi:
             return {"success": False, "message": "备份文件 JSON 解析失败，请检查文件是否完整"}
         except Exception as e:
             return {"success": False, "message": f"导入配置备份失败: {e}"}
+
+    # ------------------------------------------------------------------
+    # 远程网页控制与 Cloudflare 公网隧道管理 API
+    # ------------------------------------------------------------------
+    def get_remote_tunnel_status(self) -> dict:
+        """获取远程网页控制地址与 Cloudflare 公网隧道状态"""
+        try:
+            from core.remote_control import get_tunnel_manager
+            cfg = load_config()
+            port = int(cfg.get("lock_port", 49222))
+            st = get_tunnel_manager().get_status(port=port)
+            return {"success": True, **st}
+        except Exception as e:
+            return {"success": False, "message": str(e)}
+
+    def start_remote_tunnel(self) -> dict:
+        """一键启动 Cloudflare Quick Tunnel 公网 HTTPS 隧道"""
+        try:
+            from core.remote_control import get_tunnel_manager
+            cfg = load_config()
+            port = int(cfg.get("lock_port", 49222))
+            return get_tunnel_manager().start(port=port, auto_download=True)
+        except Exception as e:
+            return {"success": False, "message": f"启动公网隧道异常: {e}"}
+
+    def stop_remote_tunnel(self) -> dict:
+        """停止 Cloudflare 公网隧道"""
+        try:
+            from core.remote_control import get_tunnel_manager
+            return get_tunnel_manager().stop()
+        except Exception as e:
+            return {"success": False, "message": f"停止公网隧道异常: {e}"}
 
     def test_notifier(self, channel: str, params: dict) -> dict:
         """测试通知渠道 (调用各 Notifier 标准 test() 方法并返回真实回执)"""

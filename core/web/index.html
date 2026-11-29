@@ -906,6 +906,67 @@
           </div>
         </div>
 
+        <!-- 远程网页控制 (Remote Web UI & Cloudflare Tunnel) -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">远程网页控制 (Remote Web UI)</div>
+            <span class="badge-realtime">实时生效</span>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">开启远程网页控制 (/remote)</div>
+                <div class="row-desc">在手机或外网浏览器实时查看对话进度、远程发消息、审批操作与一键切号（外部访问强制密码鉴权，完全隔离本机管理接口）</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="remote-access-enabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">远程访问密码</div>
+                <div class="row-desc">启动公网隧道或远程登录前必须设置密码（连续错 5 次自动锁定 60 秒）</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 6px; align-items: center;">
+                <input type="text" class="input-clean" id="remote-access-password" placeholder="设置访问密码" style="width: 170px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-gen-remote-password">随机生成</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">允许局域网 / Tailscale 直接访问</div>
+                <div class="row-desc">开启并重启 Orbit 服务后监听 0.0.0.0:49222，方便同一局域网或 Tailscale 设备直连；仅用 Cloudflare 公网隧道时无需开启</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="remote-allow-lan">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">Cloudflare 公网 HTTPS 隧道</div>
+                <div class="row-desc" id="remote-tunnel-status-desc">未启动（首次点击启动会自动下载官方 cloudflared，无需公网 IP 或端口映射）</div>
+                <div id="remote-tunnel-url-row" style="display: none; margin-top: 8px; gap: 6px; align-items: center;">
+                  <input type="text" class="input-clean" id="remote-tunnel-url-input" readonly style="width: 320px; font-size: 12px;">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-remote-url">复制链接</button>
+                </div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 8px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-start-remote-tunnel">启动公网隧道</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-stop-remote-tunnel" style="display: none;">停止隧道</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 配置备份与迁移 -->
         <div class="card">
           <div class="card-header">

@@ -1,0 +1,789 @@
+"""
+Antigravity Orbit 远程网页控制引擎 (Remote Web Control Engine)
+提供：
+1. HMAC-SHA256 会话鉴权与防爆破限速 (RemoteAuthManager)
+2. 会话列表/增量对话流读取与 CDP 实时操控 Antigravity (RemoteController)
+3. Cloudflare Quick Tunnel 一键公网 HTTPS 隧道与自动安装 (CloudflareTunnelManager)
+"""
+
+import os
+import re
+import hmac
+import json
+import time
+import base64
+import shutil
+import socket
+import hashlib
+import secrets
+import sqlite3
+import platform
+import threading
+import subprocess
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import BRAIN_DIR, DB_PATH, load_config, get_canonical_config_file
+from .utils import Logger
+
+
+# ------------------------------------------------------------------
+# 1. 安全鉴权与防爆破限速
+# ------------------------------------------------------------------
+class RemoteAuthManager:
+    COOKIE_NAME = "orbit_remote_session"
+    SESSION_TTL_SEC = 7 * 86400
+    MAX_FAILED_ATTEMPTS = 5
+    LOCKOUT_SEC = 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failed_attempts: Dict[str, List[float]] = {}
+        self._server_salt = self._load_or_create_salt()
+
+    @staticmethod
+    def _load_or_create_salt() -> str:
+        try:
+            salt_file = get_canonical_config_file().parent / ".remote_salt"
+            if salt_file.exists():
+                val = salt_file.read_text(encoding="utf-8").strip()
+                if len(val) >= 32:
+                    return val
+            val = secrets.token_hex(32)
+            salt_file.parent.mkdir(parents=True, exist_ok=True)
+            salt_file.write_text(val, encoding="utf-8")
+            return val
+        except Exception:
+            return secrets.token_hex(32)
+
+    def _get_signing_key(self, password: str) -> bytes:
+        return hashlib.sha256(f"{self._server_salt}:{password}".encode("utf-8")).digest()
+
+    def issue_session_token(self, password: str) -> str:
+        exp = int(time.time()) + self.SESSION_TTL_SEC
+        nonce = secrets.token_hex(8)
+        payload = f"{exp}.{nonce}"
+        sig = hmac.new(self._get_signing_key(password), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{payload}.{sig}"
+
+    def verify_session_token(self, token: str, password: str) -> bool:
+        if not token or not password:
+            return False
+        parts = str(token).strip().split(".")
+        if len(parts) != 3:
+            return False
+        exp_str, nonce, sig = parts
+        if not exp_str.isdigit():
+            return False
+        if int(exp_str) < int(time.time()):
+            return False
+        payload = f"{exp_str}.{nonce}"
+        expected = hmac.new(self._get_signing_key(password), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+    def verify_password(self, input_password: str, configured_password: str, client_key: str = "default") -> Tuple[bool, str]:
+        if not configured_password:
+            return False, "尚未在 Orbit 设置中配置远程访问密码"
+        now = time.time()
+        with self._lock:
+            hist = [ts for ts in self._failed_attempts.get(client_key, []) if now - ts < self.LOCKOUT_SEC]
+            if len(hist) >= self.MAX_FAILED_ATTEMPTS:
+                self._failed_attempts[client_key] = hist
+                wait_sec = max(1, int(self.LOCKOUT_SEC - (now - hist[0])))
+                return False, f"密码错误次数过多，请在 {wait_sec} 秒后重试"
+
+        if hmac.compare_digest(str(input_password or ""), str(configured_password)):
+            with self._lock:
+                self._failed_attempts.pop(client_key, None)
+            return True, "登录成功"
+
+        with self._lock:
+            hist = [ts for ts in self._failed_attempts.get(client_key, []) if now - ts < self.LOCKOUT_SEC]
+            hist.append(now)
+            self._failed_attempts[client_key] = hist
+            remain = max(0, self.MAX_FAILED_ATTEMPTS - len(hist))
+        return False, f"访问密码错误（剩余尝试次数：{remain}）"
+
+    @classmethod
+    def extract_token_from_headers(cls, headers) -> str:
+        auth_hdr = headers.get("Authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        cookie_hdr = headers.get("Cookie") or ""
+        for item in cookie_hdr.split(";"):
+            k, _, v = item.strip().partition("=")
+            if k.strip() == cls.COOKIE_NAME:
+                return v.strip()
+        return ""
+
+
+_AUTH_MANAGER = RemoteAuthManager()
+
+
+def get_auth_manager() -> RemoteAuthManager:
+    return _AUTH_MANAGER
+
+
+# ------------------------------------------------------------------
+# 2. Cloudflare Quick Tunnel 一键公网 HTTPS 隧道管理
+# ------------------------------------------------------------------
+class CloudflareTunnelManager:
+    DOWNLOAD_URL_WIN = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+    URL_REGEX = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._public_url: str = ""
+        self._last_error: str = ""
+        self._port: int = 49222
+
+    @classmethod
+    def get_local_bin_path(cls) -> Path:
+        exe_name = "cloudflared.exe" if platform.system().lower() == "windows" else "cloudflared"
+        return get_canonical_config_file().parent / "bin" / exe_name
+
+    @classmethod
+    def find_cloudflared(cls) -> Optional[Path]:
+        found = shutil.which("cloudflared")
+        if found:
+            return Path(found)
+        local_bin = cls.get_local_bin_path()
+        if local_bin.exists() and local_bin.is_file() and local_bin.stat().st_size > 1_000_000:
+            return local_bin
+        return None
+
+    @classmethod
+    def download_cloudflared(cls) -> Tuple[bool, str]:
+        if platform.system().lower() != "windows":
+            return False, "请先通过系统包管理器安装 cloudflared（例如 brew install cloudflared）"
+        target = cls.get_local_bin_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".exe.tmp")
+        try:
+            import requests
+            from core.account_pool import AccountPoolManager
+
+            proxy_url = AccountPoolManager._get_proxy_url()
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            Logger.log(f"[RemoteTunnel] 正在下载 cloudflared 官方二进制 ({'经代理' if proxy_url else '直连'})...")
+            with requests.get(cls.DOWNLOAD_URL_WIN, proxies=proxies, stream=True, timeout=60, allow_redirects=True) as resp:
+                if resp.status_code != 200:
+                    return False, f"下载 cloudflared 失败: HTTP {resp.status_code}"
+                with open(tmp, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            if tmp.stat().st_size < 1_000_000:
+                tmp.unlink(missing_ok=True)
+                return False, "下载的 cloudflared 文件不完整，请检查网络后重试"
+            os.replace(str(tmp), str(target))
+            Logger.log(f"[RemoteTunnel] cloudflared 已就绪: {target}")
+            return True, "cloudflared 已自动下载就绪"
+        except Exception as e:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
+            return False, f"自动下载 cloudflared 失败: {e}"
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _tail_stderr(self, proc: subprocess.Popen):
+        try:
+            assert proc.stderr is not None
+            for raw_line in proc.stderr:
+                line = raw_line.decode("utf-8", errors="ignore").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+                if not line:
+                    continue
+                m = self.URL_REGEX.search(line)
+                if m:
+                    with self._lock:
+                        self._public_url = m.group(0)
+                        self._last_error = ""
+                    Logger.log(f"[RemoteTunnel] 公网 HTTPS 隧道已建立: {m.group(0)}/remote")
+                elif "ERR" in line or "failed" in line.lower():
+                    with self._lock:
+                        if not self._public_url:
+                            self._last_error = line[-180:]
+        except Exception:
+            pass
+
+    def start(self, port: int = 49222, auto_download: bool = True) -> Dict[str, Any]:
+        cfg = load_config()
+        custom = cfg.get("customization", {})
+        if not custom.get("remote_access_enabled", False):
+            return {"success": False, "message": "请先开启「启用远程网页控制」并设置访问密码后再启动公网隧道"}
+        if not str(custom.get("remote_access_password", "")).strip():
+            return {"success": False, "message": "安全保护：启动公网隧道前必须先设置远程访问密码"}
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._public_url:
+                return {
+                    "success": True,
+                    "message": "公网隧道已在运行中",
+                    "url": self._public_url,
+                    "remote_url": f"{self._public_url}/remote",
+                }
+
+        bin_path = self.find_cloudflared()
+        if not bin_path and auto_download:
+            dl_ok, dl_msg = self.download_cloudflared()
+            if not dl_ok:
+                return {"success": False, "message": dl_msg}
+            bin_path = self.find_cloudflared()
+
+        if not bin_path:
+            return {"success": False, "message": "未找到 cloudflared，请先安装或点击一键启动自动下载"}
+
+        self.stop()
+        cmd = [str(bin_path), "tunnel", "--url", f"http://127.0.0.1:{int(port)}", "--no-autoupdate"]
+        kwargs: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "stdin": subprocess.DEVNULL,
+        }
+        if platform.system().lower() == "windows":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except Exception as e:
+            return {"success": False, "message": f"启动 cloudflared 失败: {e}"}
+
+        with self._lock:
+            self._proc = proc
+            self._public_url = ""
+            self._last_error = ""
+            self._port = int(port)
+
+        threading.Thread(target=self._tail_stderr, args=(proc,), name="OrbitCloudflaredTail", daemon=True).start()
+
+        # 等待公网地址生成（最多 18 秒）
+        deadline = time.time() + 18.0
+        while time.time() < deadline:
+            with self._lock:
+                if self._public_url:
+                    return {
+                        "success": True,
+                        "message": "Cloudflare 公网 HTTPS 隧道已启动！",
+                        "url": self._public_url,
+                        "remote_url": f"{self._public_url}/remote",
+                    }
+                if proc.poll() is not None:
+                    err = self._last_error or f"cloudflared 提前退出 (code={proc.returncode})"
+                    return {"success": False, "message": err}
+            time.sleep(0.35)
+
+        return {
+            "success": False,
+            "message": self._last_error or "等待 Cloudflare 分配公网域名超时，请检查网络连接",
+        }
+
+    def stop(self) -> Dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._public_url = ""
+            self._last_error = ""
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            Logger.log("[RemoteTunnel] 公网隧道已停止")
+        return {"success": True, "message": "公网隧道已停止"}
+
+    def get_status(self, port: int = 49222) -> Dict[str, Any]:
+        running = self.is_running()
+        with self._lock:
+            url = self._public_url if running else ""
+            err = self._last_error if not url else ""
+        lan_ip = RemoteController.get_lan_ip()
+        return {
+            "running": running,
+            "installed": self.find_cloudflared() is not None,
+            "url": url,
+            "remote_url": f"{url}/remote" if url else "",
+            "local_url": f"http://127.0.0.1:{port}/remote",
+            "lan_url": f"http://{lan_ip}:{port}/remote" if lan_ip else "",
+            "error": err,
+        }
+
+
+_TUNNEL_MANAGER = CloudflareTunnelManager()
+
+
+def get_tunnel_manager() -> CloudflareTunnelManager:
+    return _TUNNEL_MANAGER
+
+
+# ------------------------------------------------------------------
+# 3. 会话读取与 Electron CDP 远程操控
+# ------------------------------------------------------------------
+class RemoteController:
+    @staticmethod
+    def get_lan_ip() -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.3)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _decode_workspace_project(raw_uris: Any) -> Tuple[str, str]:
+        if not raw_uris:
+            return "", ""
+        try:
+            uris = json.loads(raw_uris) if isinstance(raw_uris, str) else raw_uris
+            if isinstance(uris, list) and uris:
+                decoded = urllib.parse.unquote(str(uris[0]))
+                if decoded.startswith("file:///"):
+                    local_path = decoded[8:] if (os.name == "nt" and len(decoded) > 9 and decoded[9] == ":") else decoded[7:]
+                else:
+                    local_path = decoded.replace("file://", "")
+                norm = os.path.normpath(local_path)
+                return Path(norm).name or norm, norm
+        except Exception:
+            pass
+        return "", ""
+
+    @classmethod
+    def list_conversations(cls, limit: int = 40) -> List[Dict[str, Any]]:
+        """读取主会话列表（过滤子代理），附带运行状态与等待用户输入标记"""
+        if not DB_PATH.exists():
+            return []
+        rows = []
+        try:
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            try:
+                cur.execute(
+                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_conversation_id, nesting_depth, agent_name "
+                    "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
+                    (max(1, min(200, int(limit) * 3)),),
+                )
+                has_hierarchy = True
+            except sqlite3.OperationalError:
+                cur.execute(
+                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris "
+                    "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
+                    (max(1, min(200, int(limit) * 2)),),
+                )
+                has_hierarchy = False
+            rows = cur.fetchall()
+            con.close()
+        except Exception:
+            return []
+
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            if has_hierarchy:
+                conv_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_id, depth, agent_name = row
+                if (parent_id and str(parent_id).strip()) or int(depth or 0) > 0 or (agent_name and str(agent_name).strip()):
+                    continue
+            else:
+                conv_id, title, status, not_fully_idle, workspace_uris = row
+                updated_at = ""
+
+            if not conv_id:
+                continue
+            proj_name, ws_path = cls._decode_workspace_project(workspace_uris)
+            is_running = bool(status == "CASCADE_RUN_STATUS_RUNNING" or not_fully_idle)
+            t_path = BRAIN_DIR / str(conv_id) / ".system_generated" / "logs" / "transcript.jsonl"
+            mtime = 0
+            try:
+                if t_path.exists():
+                    mtime = int(t_path.stat().st_mtime)
+            except Exception:
+                pass
+            result.append({
+                "id": str(conv_id),
+                "title": (title or "").strip() or (proj_name or str(conv_id)[:8]),
+                "project_name": proj_name or "默认工程",
+                "workspace_path": ws_path,
+                "status": "running" if is_running else "idle",
+                "is_running": is_running,
+                "updated_at": updated_at or "",
+                "mtime": mtime,
+            })
+            if len(result) >= limit:
+                break
+
+        result.sort(key=lambda x: (1 if x["is_running"] else 0, x["mtime"]), reverse=True)
+        return result
+
+    @classmethod
+    def get_conversation_messages(cls, conv_id: str, after_step: int = -1, max_messages: int = 100) -> Dict[str, Any]:
+        """增量读取指定会话的 transcript.jsonl 步骤流"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return {"success": False, "message": "无效的会话 ID", "messages": [], "max_step": after_step}
+
+        t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not t_path.exists():
+            return {"success": True, "messages": [], "max_step": after_step, "is_running": False}
+
+        messages: List[Dict[str, Any]] = []
+        max_step = int(after_step)
+        try:
+            with open(t_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+
+            for raw in lines:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                s_idx = obj.get("step_index")
+                if s_idx is None:
+                    continue
+                s_idx = int(s_idx)
+                if s_idx <= after_step:
+                    continue
+                if s_idx > max_step:
+                    max_step = s_idx
+
+                src = obj.get("source") or ""
+                mtype = obj.get("type") or ""
+                content = (obj.get("content") or "").strip()
+                tool_calls = obj.get("tool_calls") or []
+                status = obj.get("status") or ""
+
+                role = "system"
+                if src == "USER" or mtype == "USER_INPUT":
+                    role = "user"
+                elif status == "ERROR" or mtype == "ERROR_MESSAGE":
+                    role = "error"
+                elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
+                    role = "assistant" if (content and not tool_calls) else "tool"
+                elif tool_calls:
+                    role = "tool"
+                else:
+                    continue
+
+                if role == "tool" and not tool_calls and not content:
+                    continue
+
+                tc_summary = []
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        tc_name = tc.get("name") or "tool"
+                        tc_args = tc.get("args") or {}
+                        hint = ""
+                        if isinstance(tc_args, dict):
+                            for k in ("CommandLine", "Path", "query", "toolSummary", "focus"):
+                                if tc_args.get(k):
+                                    hint = str(tc_args[k])[:120]
+                                    break
+                        tc_summary.append({"name": tc_name, "hint": hint})
+
+                messages.append({
+                    "step": s_idx,
+                    "role": role,
+                    "text": content[:4000],
+                    "tools": tc_summary,
+                    "created_at": obj.get("created_at") or "",
+                    "input_tokens": int(obj.get("input_tokens") or 0),
+                    "cache_read_tokens": int(obj.get("cache_read_tokens") or 0),
+                    "output_tokens": int(obj.get("output_tokens") or 0),
+                })
+
+            if len(messages) > max_messages:
+                messages = messages[-max_messages:]
+        except Exception as e:
+            return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": max_step}
+
+        # 检查是否仍在运行
+        is_running = False
+        try:
+            if DB_PATH.exists():
+                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
+                cur = con.cursor()
+                cur.execute("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
+                r = cur.fetchone()
+                con.close()
+                if r:
+                    is_running = bool(r[0] == "CASCADE_RUN_STATUS_RUNNING" or r[1])
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "conv_id": cid,
+            "messages": messages,
+            "max_step": max_step,
+            "is_running": is_running,
+        }
+
+    @classmethod
+    def _get_cdp_page_ws(cls) -> Optional[str]:
+        """获取正在运行的 Antigravity 主窗口 CDP WebSocket 地址"""
+        try:
+            port_candidates = []
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                port_candidates.append(Path(appdata) / "Antigravity" / "DevToolsActivePort")
+            port_candidates.append(Path.home() / "AppData" / "Roaming" / "Antigravity" / "DevToolsActivePort")
+
+            cdp_port = None
+            for pf in port_candidates:
+                if pf.exists():
+                    lines = pf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if lines and lines[0].strip().isdigit():
+                        cdp_port = int(lines[0].strip())
+                        break
+            if not cdp_port:
+                return None
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{cdp_port}/json", timeout=2.0) as resp:
+                targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            # 优先选择可见的主应用页面 (非 devtools / 非嵌入 iframe)
+            for t in targets:
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                    url = str(t.get("url") or "")
+                    if "devtools://" not in url and "127.0.0.1:49222" not in url:
+                        return t["webSocketDebuggerUrl"]
+            for t in targets:
+                if t.get("webSocketDebuggerUrl"):
+                    return t["webSocketDebuggerUrl"]
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def send_message_via_cdp(cls, text: str, conv_title: str = "") -> Dict[str, Any]:
+        """通过 Electron CDP 向 Antigravity 活跃输入框发送提示词"""
+        msg = str(text or "").strip()
+        if not msg:
+            return {"success": False, "message": "消息内容不能为空"}
+
+        ws_url = cls._get_cdp_page_ws()
+        if not ws_url:
+            return {"success": False, "message": "未检测到运行中的 Antigravity CDP 端口，请确认客户端已启动"}
+
+        from core.localization import LocalizationManager
+
+        js = f"""
+        (async () => {{
+            const text = {json.dumps(msg, ensure_ascii=False)};
+            const targetTitle = {json.dumps(str(conv_title or "").strip(), ensure_ascii=False)};
+
+            const isVisible = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                return r.width > 20 && r.height > 12 && st.visibility !== 'hidden' && st.display !== 'none';
+            }};
+
+            // 可选：如果传入了会话标题，尝试在左侧栏点击切换
+            if (targetTitle) {{
+                const items = Array.from(document.querySelectorAll('a, button, [role="button"], [role="listitem"], div'));
+                const match = items.find(el => {{
+                    if (!isVisible(el)) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.left > 340 || r.height > 64) return false;
+                    return (el.innerText || '').trim() === targetTitle;
+                }});
+                if (match) {{
+                    match.click();
+                    await new Promise(r => setTimeout(r, 260));
+                }}
+            }}
+
+            // 寻找最底部的可见聊天输入框 (支持 ProseMirror / Lexical / contenteditable / textarea)
+            const candidates = Array.from(document.querySelectorAll(
+                'textarea, [contenteditable="true"], .ProseMirror, [role="textbox"]'
+            )).filter(el => isVisible(el) && !el.closest('#orbit-embedded-modal'));
+
+            if (!candidates.length) {{
+                return {{ ok: false, error: '未在当前反重力窗口中找到聊天输入框，请先打开一个对话页面' }};
+            }}
+            candidates.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+            const input = candidates[0];
+            input.focus();
+
+            if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {{
+                const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(input, text);
+                else input.value = text;
+                input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }} else {{
+                try {{
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(input);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    document.execCommand('insertText', false, text);
+                }} catch (e) {{
+                    input.textContent = text;
+                }}
+                input.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: text, inputType: 'insertText' }}));
+            }}
+
+            await new Promise(r => setTimeout(r, 120));
+
+            // 优先点击发送按钮，兜底触发 Enter
+            const composer = input.closest('form') || input.parentElement?.parentElement?.parentElement || document.body;
+            const btns = Array.from(composer.querySelectorAll('button')).filter(b => isVisible(b) && !b.disabled);
+            const sendBtn = btns.find(b => {{
+                const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.title || '') + ' ' + (b.innerText || '')).toLowerCase();
+                return lbl.includes('send') || lbl.includes('submit') || lbl.includes('发送') || lbl.includes('提交');
+            }});
+            if (sendBtn) {{
+                sendBtn.click();
+                return {{ ok: true, method: 'button' }};
+            }}
+
+            input.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }}));
+            input.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+            return {{ ok: true, method: 'enter' }};
+        }})()
+        """
+
+        res = LocalizationManager._cdp_eval_js(ws_url, js, timeout=5.0)
+        if isinstance(res, dict) and res.get("ok"):
+            return {"success": True, "message": f"已发送到 Antigravity ({res.get('method', 'cdp')})"}
+        err = res.get("error") if isinstance(res, dict) else "CDP 执行未返回结果"
+        return {"success": False, "message": err}
+
+    @classmethod
+    def trigger_action_via_cdp(cls, action: str) -> Dict[str, Any]:
+        """通过 CDP 远程触发 Antigravity 快捷操作：approve / reject / stop / retry / new_chat"""
+        act = str(action or "").strip().lower()
+        patterns = {
+            "approve": ["accept", "allow", "proceed", "approve", "run", "confirm", "允许", "同意", "继续", "确认", "运行"],
+            "reject": ["reject", "deny", "decline", "拒绝", "取消授权"],
+            "stop": ["stop", "cancel", "abort", "停止", "中止"],
+            "retry": ["retry", "try again", "重试", "重新尝试"],
+            "new_chat": ["new chat", "new conversation", "start conversation", "新对话", "新建对话"],
+        }
+        if act not in patterns:
+            return {"success": False, "message": f"不支持的远程操作: {act}"}
+
+        ws_url = cls._get_cdp_page_ws()
+        if not ws_url:
+            return {"success": False, "message": "未检测到运行中的 Antigravity 客户端"}
+
+        from core.localization import LocalizationManager
+
+        kw_list = patterns[act]
+        js = f"""
+        (() => {{
+            const kws = {json.dumps(kw_list, ensure_ascii=False)};
+            const isVisible = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                return r.width > 12 && r.height > 12 && st.visibility !== 'hidden' && st.display !== 'none';
+            }};
+            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && !b.disabled);
+            for (const kw of kws) {{
+                const hit = btns.find(b => {{
+                    const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.title || '')).trim().toLowerCase();
+                    return txt === kw || (txt.length <= 28 && txt.includes(kw));
+                }});
+                if (hit) {{
+                    hit.click();
+                    return {{ ok: true, label: (hit.innerText || hit.getAttribute('aria-label') || kw).trim() }};
+                }}
+            }}
+            return {{ ok: false, error: '当前页面未找到对应的可点击按钮' }};
+        }})()
+        """
+        res = LocalizationManager._cdp_eval_js(ws_url, js, timeout=4.0)
+        if isinstance(res, dict) and res.get("ok"):
+            return {"success": True, "message": f"已触发操作：{res.get('label', act)}"}
+        err = res.get("error") if isinstance(res, dict) else "未找到可触发的按钮"
+        return {"success": False, "message": err}
+
+    @classmethod
+    def capture_screenshot_via_cdp(cls) -> Dict[str, Any]:
+        """按需通过 CDP Page.captureScreenshot 抓取当前 Antigravity 画面预览"""
+        ws_url = cls._get_cdp_page_ws()
+        if not ws_url:
+            return {"success": False, "message": "未检测到运行中的 Antigravity 客户端"}
+        try:
+            import websocket
+            ws = websocket.create_connection(ws_url, timeout=5.0, suppress_origin=True)
+            try:
+                ws.send(json.dumps({
+                    "id": 2,
+                    "method": "Page.captureScreenshot",
+                    "params": {"format": "jpeg", "quality": 65},
+                }))
+                resp = json.loads(ws.recv())
+                b64 = (resp.get("result") or {}).get("data")
+                if b64:
+                    return {"success": True, "mime": "image/jpeg", "data_url": f"data:image/jpeg;base64,{b64}"}
+                return {"success": False, "message": "截图返回数据为空"}
+            finally:
+                ws.close()
+        except Exception as e:
+            return {"success": False, "message": f"截图失败: {e}"}
+
+    @classmethod
+    def get_overview(cls, port: int = 49222) -> Dict[str, Any]:
+        from core.localization import LocalizationManager
+        from core.account_pool import AccountPoolManager
+
+        ag_running = False
+        try:
+            ag_running = LocalizationManager.is_running()
+        except Exception:
+            pass
+        cdp_ready = cls._get_cdp_page_ws() is not None
+
+        mgr = AccountPoolManager()
+        summary = mgr.get_accounts_summary()
+        accounts = summary.get("accounts", [])
+        active = next((a for a in accounts if a.get("is_active")), None)
+        healthy_backups = sum(
+            1 for a in accounts
+            if not a.get("is_active") and str((a.get("quota") or {}).get("status") or "").upper() in ("HEALTHY", "LOW")
+        )
+        active_info = None
+        if active:
+            q = active.get("quota") or {}
+            active_info = {
+                "email": active.get("email", ""),
+                "tier": q.get("tier_display") or q.get("tier") or "Free",
+                "status": q.get("status") or "HEALTHY",
+                "claude_5h_percent": q.get("claude_5h_percent", q.get("five_hour_percent", 0)),
+                "gemini_5h_percent": q.get("gemini_5h_percent", q.get("five_hour_percent", 0)),
+            }
+
+        convs = cls.list_conversations(limit=30)
+        running_tasks = sum(1 for c in convs if c.get("is_running"))
+
+        return {
+            "success": True,
+            "antigravity_running": ag_running,
+            "cdp_ready": cdp_ready,
+            "running_tasks": running_tasks,
+            "total_accounts": len(accounts),
+            "healthy_backups": healthy_backups,
+            "active_account": active_info,
+            "tunnel": get_tunnel_manager().get_status(port=port),
+        }
