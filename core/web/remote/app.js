@@ -312,12 +312,18 @@
       const ov = await api('/api/remote/overview');
       if (!ov || !ov.success) return;
       const acc = ov.active_account;
+      const quotaPill = $('topbar-quota-pill');
+      const quotaText = $('topbar-quota-text');
       if (acc) {
         $('acc-email').textContent = acc.email || '未登录';
-        $('acc-quota-text').textContent = `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% / G ${acc.gemini_5h_percent}%`;
+        $('acc-email').title = acc.email || '';
+        if (quotaPill && quotaText) {
+          quotaText.textContent = `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% · G ${acc.gemini_5h_percent}%`;
+          quotaPill.style.display = 'inline-flex';
+        }
       } else {
         $('acc-email').textContent = '无活跃账号';
-        $('acc-quota-text').textContent = `账号池 ${ov.total_accounts}`;
+        if (quotaPill) quotaPill.style.display = 'none';
       }
       maybeProbeLan(ov.tunnel);
     } catch (_) {}
@@ -813,12 +819,10 @@
   $('btn-new-chat').addEventListener('click', enterNewChatMode);
   if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
 
-  // 切换账号：清晰展示切换中状态与结果反馈
+  // 切换账号：图标旋转反馈 + 明确 Toast 提示
   $('btn-switch-acc').addEventListener('click', async () => {
     const btn = $('btn-switch-acc');
-    const lbl = $('switch-acc-label');
-    if (btn) btn.disabled = true;
-    if (lbl) lbl.textContent = '切换中...';
+    if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
     toast('正在无感热切换至健康备用账号...', 'ok');
     try {
       const res = await api('/api/remote/switch_account', { method: 'POST', body: '{}' });
@@ -831,8 +835,7 @@
     } catch (e) {
       toast('切换账号异常: ' + e.message, 'err');
     } finally {
-      if (btn) btn.disabled = false;
-      if (lbl) lbl.textContent = '切号';
+      if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
     }
   });
 
@@ -850,24 +853,9 @@
     $('btn-dismiss-lan').addEventListener('click', () => { $('lan-switch-banner').style.display = 'none'; });
   }
 
-  // PWA Service Worker 注册与桌面安装引导
+  // 注册 PWA Service Worker（浏览器原生支持添加到主屏幕，无需页面额外占位按钮）
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/remote/sw.js', { scope: '/remote/' }).catch(() => {});
-  }
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault();
-    state.deferredPwaPrompt = e;
-    const btn = $('btn-install-pwa');
-    if (btn) btn.style.display = 'flex';
-  });
-  if ($('btn-install-pwa')) {
-    $('btn-install-pwa').addEventListener('click', async () => {
-      if (!state.deferredPwaPrompt) return;
-      state.deferredPwaPrompt.prompt();
-      await state.deferredPwaPrompt.userChoice;
-      state.deferredPwaPrompt = null;
-      $('btn-install-pwa').style.display = 'none';
-    });
   }
 
   checkAuth();

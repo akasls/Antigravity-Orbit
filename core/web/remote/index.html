@@ -50,24 +50,15 @@
 
       <div class="sidebar-bottom">
         <div class="account-line">
-          <div class="account-meta">
-            <div id="acc-email" class="acc-email">加载中...</div>
-            <div id="acc-quota-text" class="acc-quota">--</div>
+          <div id="acc-email" class="acc-email" title="当前活跃账号">加载中...</div>
+          <div class="account-btns">
+            <button type="button" class="icon-btn-sm" id="btn-switch-acc" title="切换账号" aria-label="切换账号">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+            </button>
+            <button type="button" class="icon-btn-sm" id="btn-logout" title="退出 Antigravity Orbit" aria-label="退出 Antigravity Orbit">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            </button>
           </div>
-          <button type="button" class="btn-switch-acc" id="btn-switch-acc" title="无感热切换账号">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
-            <span id="switch-acc-label">切号</span>
-          </button>
-        </div>
-        <div class="sidebar-bottom-actions">
-          <button type="button" class="sidebar-text-btn" id="btn-install-pwa" style="display: none;">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>安装到桌面 (PWA)</span>
-          </button>
-          <button type="button" class="sidebar-text-btn" id="btn-logout">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-            <span>退出 Antigravity Orbit</span>
-          </button>
         </div>
       </div>
     </aside>
@@ -88,9 +79,14 @@
         <div class="topbar-title-wrap">
           <span id="active-conv-title" class="topbar-title">Antigravity Orbit</span>
         </div>
-        <button type="button" class="icon-btn mobile-only" id="btn-new-chat-mobile" title="新建对话" aria-label="新建对话">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
-        </button>
+        <div class="topbar-right">
+          <div id="topbar-quota-pill" class="topbar-quota-pill" title="当前账号 5 小时剩余额度" style="display: none;">
+            <span id="topbar-quota-text">--</span>
+          </div>
+          <button type="button" class="icon-btn mobile-only" id="btn-new-chat-mobile" title="新建对话" aria-label="新建对话">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
       </header>
 
       <div class="chat-stage">

@@ -229,13 +229,10 @@ html, body {
   flex-shrink: 0;
 }
 
-/* 左侧栏底部账号与明确退出按钮 */
+/* 左侧栏底部极简一行：账号 + 切号图标 + 退出图标 */
 .sidebar-bottom {
   border-top: 1px solid var(--border);
-  padding: 10px 10px 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  padding: 10px 10px 10px 14px;
 }
 .account-line {
   display: flex;
@@ -243,53 +240,42 @@ html, body {
   justify-content: space-between;
   gap: 8px;
 }
-.account-meta { flex: 1; min-width: 0; }
 .acc-email {
-  font-size: 12px;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.acc-quota { font-size: 11px; color: var(--muted); margin-top: 1px; }
-.btn-switch-acc {
-  display: inline-flex;
+.account-btns {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 4px 8px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-2);
-  cursor: pointer;
+  gap: 2px;
   flex-shrink: 0;
 }
-.btn-switch-acc:hover { background: var(--hover); color: var(--text); }
-.btn-switch-acc:disabled { opacity: 0.6; cursor: wait; }
-
-.sidebar-bottom-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.sidebar-text-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
+.icon-btn-sm {
   background: transparent;
   border: none;
-  border-radius: 7px;
-  padding: 6px 8px;
-  font-size: 12px;
   color: var(--text-2);
+  border-radius: 7px;
+  width: 28px;
+  height: 28px;
   cursor: pointer;
-  text-align: left;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease;
 }
-.sidebar-text-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn-sm:hover { background: var(--hover); color: var(--text); }
+.icon-btn-sm:disabled { opacity: 0.5; cursor: wait; }
+.icon-btn-sm.spinning svg { animation: spinIcon 0.9s linear infinite; }
+@keyframes spinIcon {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 
 /* 局域网提示条 */
 .lan-banner {
@@ -345,6 +331,25 @@ html, body {
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.topbar-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
   white-space: nowrap;
 }
 
