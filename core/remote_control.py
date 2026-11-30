@@ -587,6 +587,8 @@ class RemoteController:
 
         all_msgs: List[Dict[str, Any]] = []
         max_step = int(after_step)
+        pending_prompt: Optional[Dict[str, Any]] = None
+        last_raw_obj: Optional[Dict[str, Any]] = None
         try:
             with open(t_path, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
@@ -603,6 +605,7 @@ class RemoteController:
                 if s_idx is None:
                     continue
                 s_idx = int(s_idx)
+                last_raw_obj = obj
                 if s_idx > max_step:
                     max_step = s_idx
                 if after_step >= 0 and s_idx <= after_step:
@@ -658,6 +661,39 @@ class RemoteController:
             else:
                 messages = all_msgs
             earliest_step = messages[0]["step"] if messages else None
+
+            # 检测最新一步是否为等待用户选择的 ask_question 或待确认的 RequestFeedback
+            if isinstance(last_raw_obj, dict):
+                tcs = last_raw_obj.get("tool_calls") or []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_name = tc.get("name") or ""
+                    tc_args = tc.get("args") or {}
+                    if tc_name == "ask_question" and isinstance(tc_args, dict):
+                        raw_q = tc_args.get("questions")
+                        try:
+                            q_list = json.loads(raw_q) if isinstance(raw_q, str) else raw_q
+                            if isinstance(q_list, list) and q_list:
+                                q0 = q_list[0] if isinstance(q_list[0], dict) else {}
+                                opts = [str(o) for o in (q0.get("options") or []) if o]
+                                pending_prompt = {
+                                    "type": "ask_question",
+                                    "question": str(q0.get("question") or "请选择一项继续"),
+                                    "options": opts[:8],
+                                }
+                                break
+                        except Exception:
+                            pass
+                    elif tc_name in ("write_file", "edit_file") and isinstance(tc_args, dict):
+                        args_s = json.dumps(tc_args, ensure_ascii=False)
+                        if '"RequestFeedback": true' in args_s or '"RequestFeedback":true' in args_s:
+                            pending_prompt = {
+                                "type": "feedback",
+                                "question": "已生成待确认方案，是否继续执行？",
+                                "options": ["继续执行", "需要调整"],
+                            }
+                            break
         except Exception as e:
             return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": max_step, "has_more": False}
 
@@ -683,6 +719,7 @@ class RemoteController:
             "earliest_step": earliest_step,
             "has_more": has_more,
             "is_running": is_running,
+            "pending_prompt": pending_prompt,
         }
 
     @classmethod
@@ -782,6 +819,35 @@ class RemoteController:
             if code == 200:
                 return {"success": True, "message": "已停止当前任务"}
         return cls.trigger_action_via_cdp("stop")
+
+    @classmethod
+    def update_conversation(cls, conv_id: str, title: Optional[str] = None, archived: Optional[bool] = None) -> Dict[str, Any]:
+        """重命名或归档对话（调用官方 ConversationService/UpdateConversation）"""
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return {"success": False, "message": "缺少会话 ID"}
+        ann: Dict[str, Any] = {}
+        if title is not None and str(title).strip():
+            ann["title"] = str(title).strip()
+        if archived is not None:
+            ann["archived"] = bool(archived)
+        if not ann:
+            return {"success": False, "message": "未提供要更新的字段"}
+        resp = cls._call_ls_conversation_service("UpdateConversation", {"conversationId": cid, "annotations": ann})
+        if isinstance(resp, dict):
+            return {"success": True, "message": "已归档对话" if archived else "对话已更新"}
+        return {"success": False, "message": "更新对话失败：未能连接到本机 Antigravity 服务"}
+
+    @classmethod
+    def delete_conversation(cls, conv_id: str) -> Dict[str, Any]:
+        """删除对话（调用官方 ConversationService/DeleteConversation）"""
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return {"success": False, "message": "缺少会话 ID"}
+        resp = cls._call_ls_conversation_service("DeleteConversation", {"conversationId": cid})
+        if resp is not None:
+            return {"success": True, "message": "已删除对话"}
+        return {"success": False, "message": "删除对话失败：未能连接到本机 Antigravity 服务"}
 
     @classmethod
     def get_remote_conv_url(cls, conv_id: str = "", port: int = 49222) -> str:

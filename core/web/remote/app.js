@@ -7,11 +7,14 @@
     conversations: [],
     projects: [],
     models: [],
+    promptTemplates: [],
     selectedModel: '',
     selectedModelLabel: '',
     selectedProjectId: '',
     selectedProjectName: '默认项目',
     pendingAttachments: [],
+    pendingPrompt: null,
+    contextConvId: '',
     collapsedProjects: new Set(),
     isNewChatMode: false,
     activeConvId: '',
@@ -69,40 +72,108 @@
     if (!text) return '';
     const codeBlocks = [];
     let safe = esc(text);
-    safe = safe.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+    safe = safe.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
-      codeBlocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
+      const cleanCode = code.replace(/\n$/, '');
+      const langLabel = lang || 'code';
+      codeBlocks.push(
+        `<pre><div class="code-block-head"><span>${langLabel}</span><button type="button" class="code-copy-btn" data-copy-code="1">复制</button></div><code>${cleanCode}</code></pre>`
+      );
       return `@@CODEBLOCK_${idx}@@`;
     });
-    safe = safe.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-    safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+
+    const formatInline = (s) => s
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
 
     const lines = safe.split('\n');
     const out = [];
     let inUl = false;
-    for (const line of lines) {
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
       const trimmed = line.trim();
+
       if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) {
         if (inUl) { out.push('</ul>'); inUl = false; }
         const idx = parseInt(trimmed.match(/^@@CODEBLOCK_(\d+)@@$/)[1], 10);
         out.push(codeBlocks[idx] || '');
+        i++;
         continue;
       }
+
+      // Markdown 表格识别
+      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        const parseRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => formatInline(c.trim()));
+        const headers = parseRow(trimmed);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+          bodyRows.push(parseRow(lines[i]));
+          i++;
+        }
+        const thead = `<thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>`;
+        const tbody = `<tbody>${bodyRows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>`;
+        out.push(`<table>${thead}${tbody}</table>`);
+        continue;
+      }
+
       if (/^#{1,3}\s+/.test(trimmed)) {
         if (inUl) { out.push('</ul>'); inUl = false; }
-        out.push(`<h3>${trimmed.replace(/^#{1,3}\s+/, '')}</h3>`);
+        out.push(`<h3>${formatInline(trimmed.replace(/^#{1,3}\s+/, ''))}</h3>`);
+        i++;
         continue;
       }
       if (/^[-*•]\s+/.test(trimmed)) {
         if (!inUl) { out.push('<ul>'); inUl = true; }
-        out.push(`<li>${trimmed.replace(/^[-*•]\s+/, '')}</li>`);
+        out.push(`<li>${formatInline(trimmed.replace(/^[-*•]\s+/, ''))}</li>`);
+        i++;
         continue;
       }
       if (inUl) { out.push('</ul>'); inUl = false; }
-      if (trimmed) out.push(`<p>${line}</p>`);
+      if (trimmed) out.push(`<p>${formatInline(line)}</p>`);
+      i++;
     }
     if (inUl) out.push('</ul>');
-    return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, i) => codeBlocks[parseInt(i, 10)] || '');
+    return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[parseInt(idx, 10)] || '');
+  }
+
+  function bindCodeCopyButtons(container) {
+    if (!container) return;
+    container.querySelectorAll('.code-copy-btn').forEach(btn => {
+      if (btn.dataset.bound) return;
+      btn.dataset.bound = '1';
+      btn.addEventListener('click', () => {
+        const pre = btn.closest('pre');
+        const codeEl = pre ? pre.querySelector('code') : null;
+        const txt = codeEl ? codeEl.textContent : '';
+        if (!txt) return;
+        const done = () => {
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = '复制'; }, 1600);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done).catch(() => {
+            const ta = document.createElement('textarea');
+            ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+            document.body.appendChild(ta); ta.select();
+            try { document.execCommand('copy'); } catch (_) {}
+            document.body.removeChild(ta);
+            done();
+          });
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select();
+          try { document.execCommand('copy'); } catch (_) {}
+          document.body.removeChild(ta);
+          done();
+        }
+      });
+    });
   }
 
   function toast(msg, type = 'ok') {
@@ -149,6 +220,7 @@
     refreshOverview();
     loadModels();
     loadProjects();
+    loadPromptTemplates();
     refreshConversations(true);
     clearTimers();
     state.pollMsgTimer = setInterval(() => {
@@ -280,6 +352,15 @@
     } catch (_) {}
   }
 
+  async function loadPromptTemplates() {
+    try {
+      const res = await api('/api/remote/prompts');
+      if (res && res.success && Array.isArray(res.templates)) {
+        state.promptTemplates = res.templates;
+      }
+    } catch (_) {}
+  }
+
   // 公网访问时自动探测同局域网是否直连可达
   function maybeProbeLan(tunnelInfo) {
     if (state.lanChecked || !tunnelInfo || !tunnelInfo.lan_url) return;
@@ -385,11 +466,12 @@
               const dotCls = c.is_running ? 'running' : (isUnreadDone ? 'unread' : '');
               const relTime = formatRelTime(c.mtime, c.updated_at);
               return `
-                <button type="button" class="conv-item ${isAct ? 'active' : ''}" data-id="${esc(c.id)}">
+                <div class="conv-item ${isAct ? 'active' : ''}" data-id="${esc(c.id)}" role="button" tabindex="0">
                   <span class="conv-dot ${dotCls}"></span>
                   <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
                   ${relTime ? `<span class="conv-time">${esc(relTime)}</span>` : ''}
-                </button>
+                  <button type="button" class="conv-more-btn" data-more-id="${esc(c.id)}" title="更多操作" aria-label="更多操作">···</button>
+                </div>
               `;
             }).join('')}
           </div>
@@ -408,10 +490,25 @@
     });
 
     box.querySelectorAll('.conv-item').forEach(btn => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
+        if (e.target && e.target.closest('.conv-more-btn')) return;
         const found = state.conversations.find(x => x.id === btn.dataset.id);
         if (found) selectConversation(found);
         closeDrawer();
+      });
+    });
+
+    box.querySelectorAll('.conv-more-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const cid = btn.getAttribute('data-more-id');
+        const menu = $('conv-context-menu');
+        if (!menu || !cid) return;
+        state.contextConvId = cid;
+        const r = btn.getBoundingClientRect();
+        menu.style.top = `${Math.min(window.innerHeight - 130, r.bottom + 4)}px`;
+        menu.style.left = `${Math.min(window.innerWidth - 150, Math.max(8, r.left - 80))}px`;
+        menu.style.display = 'block';
       });
     });
   }
@@ -501,11 +598,39 @@
     bubble.className = 'msg-bubble';
     if (m.role === 'assistant') {
       bubble.innerHTML = renderMarkdown(m.text);
+      bindCodeCopyButtons(bubble);
     } else {
       bubble.textContent = m.text || '';
     }
     row.appendChild(bubble);
     return row;
+  }
+
+  function renderPendingPromptCard(promptObj) {
+    const inner = $('messages-inner');
+    if (!inner) return;
+    const old = document.getElementById('live-pending-prompt');
+    if (old) old.remove();
+    if (!promptObj || state.isNewChatMode) return;
+    const card = document.createElement('div');
+    card.id = 'live-pending-prompt';
+    card.className = 'pending-prompt-card';
+    const opts = Array.isArray(promptObj.options) ? promptObj.options : [];
+    card.innerHTML = `
+      <div class="pending-prompt-q">${esc(promptObj.question || '等待确认')}</div>
+      <div class="pending-prompt-opts">
+        ${opts.map(o => `<button type="button" class="pending-opt-btn" data-opt="${esc(o)}">${esc(o)}</button>`).join('')}
+      </div>
+    `;
+    card.querySelectorAll('.pending-opt-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-opt') || '';
+        if (!val) return;
+        $('composer-input').value = val;
+        sendPrompt({ preventDefault: () => {} });
+      });
+    });
+    inner.appendChild(card);
   }
 
   function selectConversation(conv) {
@@ -600,7 +725,9 @@
       }
 
       state.isRunning = Boolean(res.is_running);
+      state.pendingPrompt = res.pending_prompt || null;
       updateRunningIndicator(state.isRunning);
+      renderPendingPromptCard(state.pendingPrompt);
       renderHistoryRail();
 
       if (mode === 'reset' || (mode === 'incremental' && msgs.length && atBottom)) {
@@ -789,8 +916,112 @@
   });
 
   $('composer-form').addEventListener('submit', sendPrompt);
-  $('composer-input').addEventListener('keydown', (e) => {
+  const composerInput = $('composer-input');
+  function autoResizeComposer() {
+    if (!composerInput) return;
+    composerInput.style.height = 'auto';
+    composerInput.style.height = `${Math.min(160, Math.max(36, composerInput.scrollHeight))}px`;
+  }
+  function updateSlashMenu() {
+    const menu = $('slash-menu');
+    if (!menu || !composerInput) return;
+    const val = composerInput.value || '';
+    if (!val.startsWith('/') || val.includes('\n')) {
+      menu.style.display = 'none';
+      return;
+    }
+    const q = val.slice(1).trim().toLowerCase();
+    const list = (state.promptTemplates || []).filter(t => {
+      if (!t || !t.title) return false;
+      return !q || t.title.toLowerCase().includes(q) || (t.content || '').toLowerCase().includes(q);
+    }).slice(0, 8);
+    if (!list.length) {
+      menu.style.display = 'none';
+      return;
+    }
+    menu.innerHTML = list.map(t => `
+      <button type="button" class="slash-item" data-tpl-id="${esc(t.id)}">
+        <span class="slash-item-title">${esc(t.title)}</span>
+        <span class="slash-item-desc">${esc((t.content || '').replace(/\s+/g, ' ').slice(0, 60))}</span>
+      </button>
+    `).join('');
+    menu.style.display = 'block';
+    menu.querySelectorAll('.slash-item').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tid = btn.getAttribute('data-tpl-id');
+        const found = state.promptTemplates.find(x => x.id === tid);
+        if (found) {
+          composerInput.value = found.content || found.title;
+          autoResizeComposer();
+          composerInput.focus();
+        }
+        menu.style.display = 'none';
+      });
+    });
+  }
+  composerInput.addEventListener('input', () => {
+    autoResizeComposer();
+    updateSlashMenu();
+  });
+  composerInput.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendPrompt(e);
+    if (e.key === 'Escape') {
+      const menu = $('slash-menu');
+      if (menu) menu.style.display = 'none';
+    }
+  });
+
+  // 会话上下文菜单（重命名 / 归档 / 删除）
+  const ctxMenu = $('conv-context-menu');
+  if (ctxMenu) {
+    ctxMenu.querySelectorAll('.ctx-item').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const act = btn.getAttribute('data-ctx');
+        const cid = state.contextConvId;
+        ctxMenu.style.display = 'none';
+        if (!cid) return;
+        const found = state.conversations.find(x => x.id === cid);
+        if (act === 'rename') {
+          const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
+          if (!newTitle || !newTitle.trim()) return;
+          const res = await api('/api/remote/update_conversation', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: cid, title: newTitle.trim() }),
+          });
+          toast((res && res.message) || '已重命名', res && res.success ? 'ok' : 'err');
+          if (res && res.success && cid === state.activeConvId) {
+            $('active-conv-title').textContent = newTitle.trim();
+          }
+          refreshConversations(false);
+        } else if (act === 'archive') {
+          const res = await api('/api/remote/update_conversation', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: cid, archived: true }),
+          });
+          toast((res && res.message) || '已归档', res && res.success ? 'ok' : 'err');
+          if (cid === state.activeConvId) {
+            state.activeConvId = '';
+            enterNewChatMode();
+          }
+          refreshConversations(false);
+        } else if (act === 'delete') {
+          if (!confirm(`确定要永久删除对话「${found ? found.title : cid}」吗？此操作不可恢复。`)) return;
+          const res = await api('/api/remote/delete_conversation', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: cid }),
+          });
+          toast((res && res.message) || '已删除', res && res.success ? 'ok' : 'err');
+          if (cid === state.activeConvId) {
+            state.activeConvId = '';
+            enterNewChatMode();
+          }
+          refreshConversations(false);
+        }
+      });
+    });
+  }
+  document.addEventListener('click', () => {
+    if (ctxMenu) ctxMenu.style.display = 'none';
   });
 
   $('btn-upload-file').addEventListener('click', () => $('input-remote-file').click());
@@ -819,8 +1050,8 @@
   $('btn-new-chat').addEventListener('click', enterNewChatMode);
   if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
 
-  // 切换账号：图标旋转反馈 + 明确 Toast 提示
-  $('btn-switch-acc').addEventListener('click', async () => {
+  // 切换账号：弹出确认弹窗，经用户确认后再执行无感热切号
+  async function executeAccountSwitch() {
     const btn = $('btn-switch-acc');
     if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
     toast('正在无感热切换至健康备用账号...', 'ok');
@@ -837,7 +1068,25 @@
     } finally {
       if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
     }
+  }
+
+  $('btn-switch-acc').addEventListener('click', () => {
+    const modal = $('modal-confirm-switch');
+    if (modal) {
+      modal.classList.add('active');
+    } else if (confirm('确定要无感热切换至下一个健康备用账号吗？')) {
+      executeAccountSwitch();
+    }
   });
+  if ($('btn-cancel-switch')) {
+    $('btn-cancel-switch').addEventListener('click', () => $('modal-confirm-switch').classList.remove('active'));
+  }
+  if ($('btn-confirm-switch')) {
+    $('btn-confirm-switch').addEventListener('click', () => {
+      $('modal-confirm-switch').classList.remove('active');
+      executeAccountSwitch();
+    });
+  }
 
   $('btn-logout').addEventListener('click', async () => {
     await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin' });

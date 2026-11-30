@@ -118,19 +118,47 @@ OAUTH_SUCCESS_HTML = """<!DOCTYPE html>
   <meta charset="utf-8">
   <title>Antigravity Orbit - 授权成功</title>
   <style>
-    body { background: #0c0e14; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-    .card { background: #151823; border: 1px solid #232838; border-radius: 14px; padding: 36px 44px; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.6); max-width: 440px; }
-    .icon { width: 60px; height: 60px; background: rgba(16, 185, 129, 0.15); border: 2px solid rgba(16, 185, 129, 0.4); border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 20px; color: #10b981; font-size: 30px; }
-    h1 { font-size: 20px; margin: 0 0 10px; font-weight: 600; color: #f8fafc; }
-    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 0; }
+    body { background: #f8f9fa; color: #18181b; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; }
+    .card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 32px 36px; text-align: center; box-shadow: 0 12px 32px rgba(15,23,42,0.08); max-width: 500px; width: 100%; }
+    .icon { width: 54px; height: 54px; background: #f0fdf4; border: 1.5px solid #bbf7d0; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 18px; color: #16a34a; font-size: 26px; font-weight: 700; }
+    h1 { font-size: 19px; margin: 0 0 10px; font-weight: 600; color: #18181b; }
+    p { font-size: 13.5px; color: #52525b; line-height: 1.65; margin: 0 0 16px; }
+    .url-box { display: flex; gap: 8px; margin-top: 12px; }
+    .url-input { flex: 1; padding: 9px 11px; border: 1px solid #d4d4d8; border-radius: 8px; font-size: 12px; color: #3f3f46; background: #f8f9fa; outline: none; }
+    .copy-btn { padding: 9px 14px; border: none; border-radius: 8px; background: #18181b; color: #ffffff; font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+    .copy-btn:hover { background: #27272a; }
+    .hint { font-size: 12px; color: #71717a; margin-top: 10px; margin-bottom: 0; }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="icon">✓</div>
     <h1>Google 账号授权成功</h1>
-    <p>凭据已安全接收并导入 Antigravity Orbit。<br>您可以安全关闭此浏览器标签页，返回客户端继续使用。</p>
+    <p>请复制下方完整回调地址（URL），返回 Antigravity Orbit 粘贴到「回调地址 / 授权码」输入框并提交即可完成绑定（若客户端已自动完成绑定，可直接关闭此页）：</p>
+    <div class="url-box">
+      <input id="cb-url" class="url-input" type="text" readonly>
+      <button id="copy-btn" class="copy-btn" type="button">复制回调 URL</button>
+    </div>
+    <p id="copy-tip" class="hint">点击「复制回调 URL」一键复制当前浏览器地址栏完整链接。</p>
   </div>
+  <script>
+    (function(){
+      var inp = document.getElementById('cb-url');
+      var btn = document.getElementById('copy-btn');
+      var tip = document.getElementById('copy-tip');
+      inp.value = window.location.href;
+      btn.onclick = function(){
+        inp.focus(); inp.select();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch(e) {}
+        if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(inp.value).then(function(){ tip.textContent = '已复制回调 URL，请返回 Antigravity Orbit 粘贴到回调地址输入框提交。'; });
+          return;
+        }
+        tip.textContent = ok ? '已复制回调 URL，请返回 Antigravity Orbit 粘贴到回调地址输入框提交。' : '请手动全选上方地址栏 URL 复制。';
+      };
+    })();
+  </script>
 </body>
 </html>"""
 

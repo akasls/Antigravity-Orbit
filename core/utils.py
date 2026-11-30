@@ -193,6 +193,10 @@ class SingleInstanceLock:
                             if req_path == "/api/remote/projects":
                                 self._send_json(200, RemoteController.list_projects())
                                 return
+                            if req_path == "/api/remote/prompts":
+                                from core.prompt_manager import PromptManager
+                                self._send_json(200, {"success": True, "templates": PromptManager.get_custom_templates()})
+                                return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]
@@ -357,6 +361,18 @@ class SingleInstanceLock:
                                         "email": (new_acc or {}).get("email", ""),
                                         "message": desc,
                                     })
+                                    return
+                                if req_path == "/api/remote/update_conversation":
+                                    res = RemoteController.update_conversation(
+                                        conv_id=req_json.get("conv_id", ""),
+                                        title=req_json.get("title"),
+                                        archived=req_json.get("archived"),
+                                    )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/delete_conversation":
+                                    res = RemoteController.delete_conversation(conv_id=req_json.get("conv_id", ""))
+                                    self._send_json(200, res)
                                     return
                                 self._send_json(404, {"success": False, "message": "未知远程接口"})
                             except Exception as err:

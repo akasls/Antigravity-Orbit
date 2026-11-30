@@ -228,6 +228,49 @@ html, body {
   color: var(--muted);
   flex-shrink: 0;
 }
+.conv-more-btn {
+  display: none;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.conv-item:hover .conv-more-btn, .conv-item.active .conv-more-btn { display: inline-flex; }
+.conv-more-btn:hover { background: var(--border); color: var(--text); }
+
+.conv-context-menu {
+  position: fixed;
+  min-width: 130px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 4px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+  z-index: 70;
+}
+.ctx-item {
+  width: 100%;
+  display: block;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.ctx-item:hover { background: var(--sidebar-bg); color: var(--text); }
+.ctx-item.ctx-danger { color: var(--red); }
+.ctx-item.ctx-danger:hover { background: #fef2f2; }
 
 /* 左侧栏底部极简一行：账号 + 切号图标 + 退出图标 */
 .sidebar-bottom {
@@ -499,11 +542,164 @@ html, body {
   background: #f8f9fa;
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 12px 14px;
-  overflow-x: auto;
+  overflow: hidden;
   margin: 10px 0;
 }
-.msg-bubble pre code { background: transparent; padding: 0; font-size: 12.5px; }
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  background: #f1f3f5;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.code-copy-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.code-copy-btn:hover { background: var(--border); color: var(--text); }
+.msg-bubble pre code {
+  display: block;
+  padding: 12px 14px;
+  overflow-x: auto;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.msg-bubble a {
+  color: var(--blue);
+  text-decoration: none;
+}
+.msg-bubble a:hover { text-decoration: underline; }
+.msg-bubble table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.msg-bubble th, .msg-bubble td {
+  border: 1px solid var(--border);
+  padding: 7px 10px;
+  text-align: left;
+}
+.msg-bubble th {
+  background: var(--sidebar-bg);
+  font-weight: 600;
+}
+
+/* 等待用户交互选项卡片 */
+.pending-prompt-card {
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border-input);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pending-prompt-q {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+.pending-prompt-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pending-opt-btn {
+  background: var(--surface);
+  border: 1px solid var(--border-input);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+.pending-opt-btn:hover {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+/* / 快捷提示词模板浮层 */
+.composer-shell { max-width: 740px; margin: 0 auto; position: relative; }
+.slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+  z-index: 45;
+}
+.slash-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-item:hover { background: var(--sidebar-bg); }
+.slash-item-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.slash-item-desc { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 确认弹窗 */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.35);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 80;
+}
+.modal-backdrop.active { display: flex; }
+.confirm-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px 22px;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14);
+}
+.confirm-card h3 { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
+.confirm-card p { font-size: 13px; color: var(--text-2); line-height: 1.55; margin-bottom: 18px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.btn-secondary {
+  background: var(--sidebar-bg);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn-secondary:hover { background: var(--hover); color: var(--text); }
 
 .running-indicator {
   display: inline-flex;

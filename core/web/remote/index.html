@@ -100,12 +100,13 @@
         </section>
       </div>
 
-      <!-- Antigravity 原生风格底部悬浮输入框（含自定义无原生样式下拉组件） -->
+      <!-- Antigravity 原生风格底部悬浮输入框（含自定义无原生样式下拉组件 + / 模板快选） -->
       <footer class="composer-wrap">
         <div class="composer-shell">
+          <div id="slash-menu" class="slash-menu" style="display: none;"></div>
           <form id="composer-form" class="composer-card">
             <div id="attachments-bar" class="attachments-bar" style="display: none;"></div>
-            <textarea id="composer-input" class="composer-input" rows="2" placeholder="输入消息..."></textarea>
+            <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入消息...（输入 / 快捷选择提示词模板）"></textarea>
             <div class="composer-bar">
               <div class="composer-left">
                 <button type="button" class="composer-tool-btn" id="btn-upload-file" title="上传文件或图片" aria-label="上传文件">
@@ -144,6 +145,25 @@
         </div>
       </footer>
     </main>
+  </div>
+
+  <!-- 确认切换账号弹窗 -->
+  <div id="modal-confirm-switch" class="modal-backdrop">
+    <div class="confirm-card">
+      <h3>确认切换账号</h3>
+      <p id="confirm-switch-desc">确定要将当前账号无感热切换至账号池中的下一个健康备用账号吗？</p>
+      <div class="confirm-actions">
+        <button type="button" class="btn-secondary" id="btn-cancel-switch">取消</button>
+        <button type="button" class="btn-primary" id="btn-confirm-switch">确认切换</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 会话快捷操作浮层菜单 -->
+  <div id="conv-context-menu" class="conv-context-menu" style="display: none;">
+    <button type="button" class="ctx-item" data-ctx="rename">重命名</button>
+    <button type="button" class="ctx-item" data-ctx="archive">归档对话</button>
+    <button type="button" class="ctx-item ctx-danger" data-ctx="delete">删除对话</button>
   </div>
 
   <div id="toast-box" class="toast-box"></div>
