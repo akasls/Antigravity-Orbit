@@ -2303,6 +2303,22 @@ console.log('OK_EMBED');
         self.assertNotIn("机密代码细节", sent_payloads[0][2])
         self.assertIn("[本轮统计] 耗时 12s", sent_payloads[0][2])
         self.assertIn("/remote/?conv=conv-xyz-789", sent_payloads[0][2])
+        self.assertNotIn("🔗", sent_payloads[0][2])
+
+        # 5. 验证通知正文精简无多余 emoji 且公网隧道激活时优先附带公网 HTTPS 地址
+        from core.utils import format_notification
+        from core.remote_control import RemoteController, get_tunnel_manager
+        fmt_txt = format_notification("DemoProj", "正常完成", "任务已完成")
+        for emo in ("🔔", "📁", "⚡", "🕒", "📝", "⚠️", "❌", "🔄", "✋", "🔗"):
+            self.assertNotIn(emo, fmt_txt)
+        with patch.object(get_tunnel_manager(), "get_status", return_value={
+            "running": True,
+            "remote_url": "https://orbit-demo.trycloudflare.com/remote",
+            "lan_url": "http://192.168.1.6:49222/remote",
+            "local_url": "http://127.0.0.1:49222/remote",
+        }):
+            pub_url = RemoteController.get_remote_conv_url("conv-pub-1")
+            self.assertEqual(pub_url, "https://orbit-demo.trycloudflare.com/remote/?conv=conv-pub-1")
 
     def test_oauth_single_consumption_and_redirect_uri_extraction(self):
         """测试 OAuth 授权码严格单次消费（防并发轮询重复换取触发 HTTP 400 Bad Request）及 URL redirect_uri 自动提取"""

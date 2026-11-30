@@ -46,8 +46,8 @@ class WeComNotifier(BaseNotifier):
 
     def test(self) -> tuple[bool, str]:
         test_text = (
-            "🎉【Antigravity Notifier】配置测试成功！\n"
+            "【Antigravity Orbit】配置测试成功\n"
             "--------------------------------\n"
-            "当你使用反重力执行完任何任务或长跑测试时，任务完成通知将自动在此处提醒你。"
+            "当反重力执行完任务或需要您确认时，通知将自动发送至此。"
         )
         return self._send_payload(test_text)

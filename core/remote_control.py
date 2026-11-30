@@ -241,7 +241,7 @@ class CloudflareTunnelManager:
         if not bin_path:
             return {"success": False, "message": "未找到 cloudflared，请先安装或点击一键启动自动下载"}
 
-        self.stop()
+        self.stop(persist=False)
         cmd = [str(bin_path), "tunnel", "--url", f"http://127.0.0.1:{int(port)}", "--no-autoupdate"]
         kwargs: Dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
@@ -269,11 +269,19 @@ class CloudflareTunnelManager:
         while time.time() < deadline:
             with self._lock:
                 if self._public_url:
+                    pub = self._public_url
+                    try:
+                        c = load_config()
+                        c.setdefault("customization", {})["remote_tunnel_enabled"] = True
+                        from core.config import save_config
+                        save_config(c)
+                    except Exception:
+                        pass
                     return {
                         "success": True,
                         "message": "Cloudflare 公网 HTTPS 隧道已启动！",
-                        "url": self._public_url,
-                        "remote_url": f"{self._public_url}/remote",
+                        "url": pub,
+                        "remote_url": f"{pub}/remote",
                     }
                 if proc.poll() is not None:
                     err = self._last_error or f"cloudflared 提前退出 (code={proc.returncode})"
@@ -285,7 +293,7 @@ class CloudflareTunnelManager:
             "message": self._last_error or "等待 Cloudflare 分配公网域名超时，请检查网络连接",
         }
 
-    def stop(self) -> Dict[str, Any]:
+    def stop(self, persist: bool = True) -> Dict[str, Any]:
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -301,6 +309,15 @@ class CloudflareTunnelManager:
                 except Exception:
                     pass
             Logger.log("[RemoteTunnel] 公网隧道已停止")
+        if persist:
+            try:
+                c = load_config()
+                if c.get("customization", {}).get("remote_tunnel_enabled"):
+                    c.setdefault("customization", {})["remote_tunnel_enabled"] = False
+                    from core.config import save_config
+                    save_config(c)
+            except Exception:
+                pass
         return {"success": True, "message": "公网隧道已停止"}
 
     def get_status(self, port: int = 49222) -> Dict[str, Any]:

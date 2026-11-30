@@ -475,7 +475,7 @@ class SingleInstanceLock:
     def release(self):
         try:
             from core.remote_control import get_tunnel_manager
-            get_tunnel_manager().stop()
+            get_tunnel_manager().stop(persist=False)
         except Exception:
             pass
         if self.httpd:
@@ -507,31 +507,25 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if len(summary) > 800:
         summary = summary[:800] + "\n\n... (回复内容较长，已自动截断)"
-    
-    # 动态匹配标题图标与状态
+
     if "额度" in status or "耗尽" in status:
-        icon = "⚠️"
         title = "【反重力任务中断：额度已耗尽】"
     elif "失败" in status or "超限" in status or "异常" in status:
-        icon = "❌"
         title = "【反重力任务执行失败】"
     elif "重试" in status:
-        icon = "🔄"
         title = "【反重力任务自动重试中】"
     elif "提交信息" in status or "用户输入" in status or "等待" in status:
-        icon = "✋"
         title = "【反重力等待您提交信息】"
     else:
-        icon = "🔔"
         title = "【反重力任务已完成】"
 
     lines = [
-        f"{icon}{title}",
-        f"📁 工程: {project_name}",
-        f"⚡ 状态: {status}",
-        f"🕒 时间: {now_str}",
+        title,
+        f"工程: {project_name}",
+        f"状态: {status}",
+        f"时间: {now_str}",
         "",
-        "📝 回复摘要 / 详情:",
+        "摘要:",
         summary
     ]
     return "\n".join(lines)

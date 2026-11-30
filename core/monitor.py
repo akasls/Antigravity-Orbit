@@ -349,7 +349,7 @@ class AntigravityMonitor:
                 from core.remote_control import RemoteController
                 remote_url = RemoteController.get_remote_conv_url(conv_id=conv_id, port=int(self.config.get("lock_port", 49222)))
                 if remote_url:
-                    summary = f"{summary}\n\n🔗 远程查看: {remote_url}"
+                    summary = f"{summary}\n\n远程查看: {remote_url}"
             except Exception:
                 pass
 
@@ -448,6 +448,28 @@ class AntigravityMonitor:
             pass
 
         Logger.log(f"Antigravity 监控引擎已启动 (监听端口: {lock_port})，正在监听任务事件...")
+
+        # 若此前已开启公网隧道，服务重启后在后台自动恢复，确保远程推送链接始终为公网 HTTPS 地址
+        try:
+            init_custom = self.config.get("customization", {})
+            if (
+                init_custom.get("remote_access_enabled", False)
+                and str(init_custom.get("remote_access_password", "")).strip()
+                and init_custom.get("remote_tunnel_enabled", False)
+            ):
+                def _auto_restore_tunnel():
+                    try:
+                        from core.remote_control import get_tunnel_manager
+                        res = get_tunnel_manager().start(port=int(lock_port), auto_download=False)
+                        if res.get("success") and res.get("remote_url"):
+                            Logger.log(f"[RemoteTunnel] 已自动恢复公网隧道: {res['remote_url']}")
+                        else:
+                            Logger.log(f"[RemoteTunnel] 自动恢复公网隧道未就绪: {res.get('message', '')}", echo=False)
+                    except Exception as te:
+                        Logger.log(f"[RemoteTunnel] 自动恢复异常: {te}", echo=False)
+                threading.Thread(target=_auto_restore_tunnel, name="OrbitAutoRestoreTunnel", daemon=True).start()
+        except Exception:
+            pass
 
         pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
         self.initialize_state_if_needed(pattern)
