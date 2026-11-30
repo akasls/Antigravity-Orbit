@@ -2320,6 +2320,63 @@ console.log('OK_EMBED');
             pub_url = RemoteController.get_remote_conv_url("conv-pub-1")
             self.assertEqual(pub_url, "https://orbit-demo.trycloudflare.com/remote/?conv=conv-pub-1")
 
+        # 6. 验证自定义固定公网域名优先级、独立常驻隧道跨重启复用、以及飞书卡片/TG 内联按钮
+        from core.remote_control import _normalize_custom_public_url, CloudflareTunnelManager
+        from core.utils import extract_remote_url, is_public_button_url
+        from notifiers.feishu import FeishuNotifier
+        from notifiers.telegram import TelegramNotifier
+
+        self.assertEqual(_normalize_custom_public_url("orbit.example.com"), "https://orbit.example.com/remote")
+        self.assertEqual(_normalize_custom_public_url("https://orbit.example.com/remote/"), "https://orbit.example.com/remote")
+
+        cfg_c = load_config()
+        cfg_c["customization"]["remote_custom_public_url"] = "https://my-orbit.example.com"
+        save_config(cfg_c)
+        self.assertEqual(
+            RemoteController.get_remote_conv_url("conv-fixed-1"),
+            "https://my-orbit.example.com/remote/?conv=conv-fixed-1",
+        )
+        cfg_c["customization"]["remote_custom_public_url"] = ""
+        save_config(cfg_c)
+
+        # 验证独立进程复用 (模拟 Orbit 重启后新实例从 remote_tunnel.json 接管原 PID 与原 URL)
+        tm_new = CloudflareTunnelManager()
+        tm_new._save_state(pid=99999, port=49222, url="https://stable-url.trycloudflare.com")
+        try:
+            with patch.object(CloudflareTunnelManager, "_is_pid_cloudflared", return_value=True):
+                self.assertTrue(tm_new.is_running(port=49222))
+                self.assertEqual(tm_new._public_url, "https://stable-url.trycloudflare.com")
+                # stop(persist=False) 绝不杀进程、不删状态文件
+                tm_new.stop(persist=False)
+                self.assertTrue(tm_new.get_state_file().exists())
+        finally:
+            tm_new._clear_state()
+
+        # 验证飞书交互卡片按钮与 Telegram 内联按钮（仅公网 URL 挂按钮，局域网保留文本）
+        clean_s, parsed_u = extract_remote_url("任务完成\n\n远程查看: https://my-orbit.example.com/remote/?conv=abc")
+        self.assertEqual(clean_s, "任务完成")
+        self.assertEqual(parsed_u, "https://my-orbit.example.com/remote/?conv=abc")
+        self.assertTrue(is_public_button_url(parsed_u))
+        self.assertFalse(is_public_button_url("http://192.168.1.6:49222/remote/?conv=abc"))
+
+        fs = FeishuNotifier({"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/test"})
+        fs_payloads = []
+        with patch.object(fs, "_post_body", side_effect=lambda p: (fs_payloads.append(p), (True, "ok"))[1]):
+            self.assertTrue(fs.send("DemoProj", "正常完成", "已完成\n\n远程查看: https://my-orbit.example.com/remote/?conv=abc"))
+        self.assertEqual(fs_payloads[0]["msg_type"], "interactive")
+        self.assertEqual(fs_payloads[0]["card"]["elements"][1]["actions"][0]["url"], "https://my-orbit.example.com/remote/?conv=abc")
+
+        tg = TelegramNotifier({"bot_token": "123:abc", "chat_id": "999"})
+        tg_calls = []
+        with patch.object(tg, "_send_payload", side_effect=lambda txt, reply_markup=None: (tg_calls.append((txt, reply_markup)), (True, "ok"))[1]):
+            self.assertTrue(tg.send("DemoProj", "正常完成", "已完成\n\n远程查看: https://my-orbit.example.com/remote/?conv=abc"))
+            self.assertTrue(tg.send("DemoProj", "正常完成", "已完成\n\n远程查看: http://192.168.1.6:49222/remote/?conv=abc"))
+        self.assertIsNotNone(tg_calls[0][1])
+        self.assertEqual(tg_calls[0][1]["inline_keyboard"][0][0]["url"], "https://my-orbit.example.com/remote/?conv=abc")
+        self.assertNotIn("远程查看:", tg_calls[0][0])
+        self.assertIsNone(tg_calls[1][1])
+        self.assertIn("http://192.168.1.6:49222/remote/?conv=abc", tg_calls[1][0])
+
     def test_oauth_single_consumption_and_redirect_uri_extraction(self):
         """测试 OAuth 授权码严格单次消费（防并发轮询重复换取触发 HTTP 400 Bad Request）及 URL redirect_uri 自动提取"""
         import tempfile

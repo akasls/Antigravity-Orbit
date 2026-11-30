@@ -19,6 +19,7 @@
     pendingPrompt: null,
     contextConvId: '',
     collapsedProjects: new Set(),
+    convSearchQuery: '',
     isNewChatMode: false,
     activeConvId: '',
     activeConvTitle: '',
@@ -444,8 +445,21 @@
       return;
     }
 
+    const q = (state.convSearchQuery || '').trim().toLowerCase();
+    const filtered = q
+      ? state.conversations.filter(c =>
+          String(c.title || '').toLowerCase().includes(q)
+          || String(c.project_name || '').toLowerCase().includes(q)
+        )
+      : state.conversations;
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-hint">${q ? '未找到匹配的对话' : '暂无进行中的对话'}</div>`;
+      return;
+    }
+
     const groupMap = new Map();
-    for (const c of state.conversations) {
+    for (const c of filtered) {
       const proj = (c.project_name || '默认工程').trim();
       if (!groupMap.has(proj)) groupMap.set(proj, []);
       groupMap.get(proj).push(c);
@@ -453,7 +467,7 @@
 
     const parts = [];
     for (const [projName, items] of groupMap.entries()) {
-      const collapsed = state.collapsedProjects.has(projName);
+      const collapsed = !q && state.collapsedProjects.has(projName);
       parts.push(`
         <div class="project-group ${collapsed ? 'collapsed' : ''}">
           <button type="button" class="project-group-header" data-toggle-proj="${esc(projName)}">
@@ -1052,6 +1066,26 @@
   $('btn-stop').addEventListener('click', triggerStop);
   $('btn-new-chat').addEventListener('click', enterNewChatMode);
   if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
+
+  // 侧边栏对话实时搜索
+  const convSearchEl = $('remote-conv-search');
+  const convSearchClear = $('btn-clear-conv-search');
+  if (convSearchEl) {
+    convSearchEl.addEventListener('input', () => {
+      state.convSearchQuery = convSearchEl.value || '';
+      if (convSearchClear) convSearchClear.style.display = state.convSearchQuery ? 'inline-flex' : 'none';
+      renderConvList();
+    });
+  }
+  if (convSearchClear && convSearchEl) {
+    convSearchClear.addEventListener('click', () => {
+      convSearchEl.value = '';
+      state.convSearchQuery = '';
+      convSearchClear.style.display = 'none';
+      renderConvList();
+      convSearchEl.focus();
+    });
+  }
 
   // 主题切换（默认亮色，持久化至 localStorage）
   function applyTheme(theme) {

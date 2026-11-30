@@ -991,8 +991,18 @@
 
             <div class="setting-row">
               <div class="row-info">
+                <div class="row-title">自定义固定公网地址（可选）</div>
+                <div class="row-desc">若已有自有域名反代、Tailscale Funnel 或 Cloudflare 固定隧道，填写后通知链接与二维码将永久固定不变；留空则使用下方独立常驻公网隧道</div>
+              </div>
+              <div class="row-ctrl">
+                <input type="text" class="input-clean" id="remote-custom-public-url" placeholder="https://orbit.example.com" style="width: 240px;">
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
                 <div class="row-title">Cloudflare 公网 HTTPS 隧道</div>
-                <div class="row-desc" id="remote-tunnel-status-desc">未启动（首次点击启动会自动下载官方 cloudflared，无需公网 IP 或端口映射）</div>
+                <div class="row-desc" id="remote-tunnel-status-desc">未启动（首次点击启动会自动下载官方 cloudflared，独立常驻运行，Orbit 重启不换地址）</div>
                 <div id="remote-tunnel-url-row" style="display: none; margin-top: 8px; gap: 6px; align-items: center;">
                   <input type="text" class="input-clean" id="remote-tunnel-url-input" readonly style="width: 320px; font-size: 12px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-remote-url">复制链接</button>

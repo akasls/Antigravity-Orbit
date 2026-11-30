@@ -428,6 +428,50 @@ class AntigravityMonitor:
             except Exception:
                 pass
 
+    def _ensure_remote_tunnel_alive(self, lock_port: int):
+        """守护 Cloudflare 公网隧道：优先复用原独立进程，掉线自动重连，若公网地址变更则自动推送通知"""
+        if getattr(self, "_tunnel_reconnecting", False):
+            return
+        custom = self.config.get("customization", {})
+        if not (
+            custom.get("remote_access_enabled", False)
+            and str(custom.get("remote_access_password", "")).strip()
+            and custom.get("remote_tunnel_enabled", False)
+        ):
+            return
+        try:
+            from core.remote_control import get_tunnel_manager
+            tm = get_tunnel_manager()
+            if tm.is_running(port=int(lock_port)):
+                return
+        except Exception:
+            return
+
+        self._tunnel_reconnecting = True
+
+        def _worker():
+            try:
+                from core.remote_control import get_tunnel_manager
+                res = get_tunnel_manager().start(port=int(lock_port), auto_download=False)
+                if res.get("success") and res.get("remote_url"):
+                    tag = "已复用原公网隧道" if res.get("reused") else "已自动恢复公网隧道"
+                    Logger.log(f"[RemoteTunnel] {tag}: {res['remote_url']}")
+                    # 若未配置固定自定义域名，且本次重连导致公网临时域名发生变化，自动推送新地址给用户
+                    if res.get("url_changed") and not str(custom.get("remote_custom_public_url", "")).strip():
+                        self.dispatch_notification(
+                            "Antigravity Orbit",
+                            "远程访问地址已更新",
+                            f"公网隧道已自动重连，新的远程访问地址如下：\n{res['remote_url']}",
+                        )
+                else:
+                    Logger.log(f"[RemoteTunnel] 自动恢复公网隧道未就绪: {res.get('message', '')}", echo=False)
+            except Exception as te:
+                Logger.log(f"[RemoteTunnel] 自动恢复异常: {te}", echo=False)
+            finally:
+                self._tunnel_reconnecting = False
+
+        threading.Thread(target=_worker, name="OrbitTunnelWatchdog", daemon=True).start()
+
     def run_loop(self):
         lock_port = self.config.get("lock_port", 49222)
         api_bridge = None
@@ -449,27 +493,8 @@ class AntigravityMonitor:
 
         Logger.log(f"Antigravity 监控引擎已启动 (监听端口: {lock_port})，正在监听任务事件...")
 
-        # 若此前已开启公网隧道，服务重启后在后台自动恢复，确保远程推送链接始终为公网 HTTPS 地址
-        try:
-            init_custom = self.config.get("customization", {})
-            if (
-                init_custom.get("remote_access_enabled", False)
-                and str(init_custom.get("remote_access_password", "")).strip()
-                and init_custom.get("remote_tunnel_enabled", False)
-            ):
-                def _auto_restore_tunnel():
-                    try:
-                        from core.remote_control import get_tunnel_manager
-                        res = get_tunnel_manager().start(port=int(lock_port), auto_download=False)
-                        if res.get("success") and res.get("remote_url"):
-                            Logger.log(f"[RemoteTunnel] 已自动恢复公网隧道: {res['remote_url']}")
-                        else:
-                            Logger.log(f"[RemoteTunnel] 自动恢复公网隧道未就绪: {res.get('message', '')}", echo=False)
-                    except Exception as te:
-                        Logger.log(f"[RemoteTunnel] 自动恢复异常: {te}", echo=False)
-                threading.Thread(target=_auto_restore_tunnel, name="OrbitAutoRestoreTunnel", daemon=True).start()
-        except Exception:
-            pass
+        # 若此前已开启公网隧道，启动时立即复用原独立进程或自动恢复
+        self._ensure_remote_tunnel_alive(int(lock_port))
 
         pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
         self.initialize_state_if_needed(pattern)
@@ -495,9 +520,10 @@ class AntigravityMonitor:
                 except Exception as p_err:
                     Logger.log(f"零中断待重载巡检异常: {p_err}", echo=False)
 
-                # 1b. 自动更新后补丁丢失自愈巡检 (每 30 秒极速校验一次 app.asar 签名，若被官方更新覆盖则无感自动恢复)
+                # 1b. 自动更新后补丁丢失自愈巡检 + 公网隧道 30 秒掉线守护重连
                 if now_ts - getattr(self, "_last_patch_heal_check", 0) >= 30.0:
                     self._last_patch_heal_check = now_ts
+                    self._ensure_remote_tunnel_alive(int(lock_port))
                     try:
                         from core.localization import LocalizationManager
                         healed, heal_msg = LocalizationManager.auto_heal_if_updated(self.config)

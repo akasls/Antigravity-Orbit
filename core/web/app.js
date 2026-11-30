@@ -859,6 +859,7 @@ function renderConfigForm() {
   setCheckbox('remote-access-enabled', Boolean(custom.remote_access_enabled));
   setInput('remote-access-password', custom.remote_access_password || '');
   setCheckbox('remote-allow-lan', Boolean(custom.remote_allow_lan));
+  setInput('remote-custom-public-url', custom.remote_custom_public_url || '');
   refreshRemoteTunnelStatusUI();
 }
 
@@ -1373,6 +1374,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.remote_access_enabled = remoteEnEl.checked;
     cfg.customization.remote_access_password = getInput('remote-access-password').trim();
     cfg.customization.remote_allow_lan = getCheckbox('remote-allow-lan');
+    cfg.customization.remote_custom_public_url = getInput('remote-custom-public-url').trim();
   }
 
   return cfg;
@@ -1752,6 +1754,13 @@ function setupEvents() {
       }
     });
   }
+  const customPubUrlEl = document.getElementById('remote-custom-public-url');
+  if (customPubUrlEl) {
+    customPubUrlEl.addEventListener('change', async () => {
+      await handleAutoSaveConfig();
+      refreshRemoteTunnelStatusUI();
+    });
+  }
 }
 
 async function refreshRemoteTunnelStatusUI() {
@@ -1768,8 +1777,18 @@ async function refreshRemoteTunnelStatusUI() {
     const qrSvgBox = document.getElementById('remote-tunnel-qr-svg');
     const qrHint = document.getElementById('remote-tunnel-qr-hint');
 
-    if (res.running && res.remote_url) {
-      if (descEl) descEl.textContent = '公网 HTTPS 隧道运行中（手机浏览器打开下方链接或扫码并输入密码即可远程控机）';
+    if (res.custom_public_url) {
+      if (descEl) {
+        descEl.textContent = res.running
+          ? '已优先使用自定义固定公网地址（下方 Cloudflare 隧道同步运行中）'
+          : '已启用自定义固定公网地址（推送通知与二维码将永久使用此链接）';
+      }
+      if (urlRow) urlRow.style.display = 'flex';
+      if (urlInput) urlInput.value = res.custom_public_url;
+      if (btnStart) btnStart.style.display = res.running ? 'none' : 'inline-flex';
+      if (btnStop) btnStop.style.display = res.running ? 'inline-flex' : 'none';
+    } else if (res.running && res.remote_url) {
+      if (descEl) descEl.textContent = '公网 HTTPS 隧道独立常驻运行中（Orbit 重启不换地址，掉线自动重连）';
       if (urlRow) urlRow.style.display = 'flex';
       if (urlInput) urlInput.value = res.remote_url;
       if (btnStart) btnStart.style.display = 'none';

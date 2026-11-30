@@ -503,6 +503,37 @@ class Logger:
         except Exception:
             pass
 
+def extract_remote_url(summary: str) -> tuple[str, str]:
+    """从通知摘要末尾剥离「远程查看: URL」行，返回 (净化后的正文, url)"""
+    import re
+    raw = str(summary or "")
+    m = re.search(r"(?:\r?\n)*远程查看:\s*(https?://[^\s]+)\s*$", raw)
+    if not m:
+        return raw, ""
+    url = m.group(1).strip()
+    cleaned = raw[:m.start()].rstrip()
+    return cleaned, url
+
+
+def is_public_button_url(url: str) -> bool:
+    """判断 URL 是否适合作为 Telegram / 飞书外链按钮地址（排除 localhost 与私有局域网 IP）"""
+    if not url or not url.startswith(("https://", "http://")):
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if not host or host in ("localhost", "127.0.0.1", "::1"):
+            return False
+        if host.startswith(("192.168.", "10.", "169.254.")):
+            return False
+        if host.startswith("172."):
+            parts = host.split(".")
+            if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def format_notification(project_name: str, status: str, summary: str) -> str:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if len(summary) > 800:

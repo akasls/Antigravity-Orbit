@@ -6,7 +6,7 @@ import time
 import urllib.request
 import urllib.error
 from .base import BaseNotifier
-from core.utils import Logger, format_notification
+from core.utils import Logger, format_notification, extract_remote_url, is_public_button_url
 
 
 def _normalize_proxy_dict(proxy_url: str) -> dict | None:
@@ -89,7 +89,7 @@ class TelegramNotifier(BaseNotifier):
         except Exception as e:
             return False, str(e)
 
-    def _send_payload(self, text: str) -> tuple[bool, str]:
+    def _send_payload(self, text: str, reply_markup: dict | None = None) -> tuple[bool, str]:
         if not self.bot_token or not self.chat_id:
             return False, "Telegram 配置不完整：缺少 bot_token 或 chat_id"
 
@@ -99,6 +99,8 @@ class TelegramNotifier(BaseNotifier):
             "text": text,
             "disable_web_page_preview": True
         }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
 
         last_error = ""
         # 若用户显式配置了代理，优先走用户代理 (避免直连超时后二次重试导致重复发送)
@@ -126,8 +128,17 @@ class TelegramNotifier(BaseNotifier):
         return False, last_error or "未知网络连接错误"
 
     def send(self, project_name: str, status: str, summary: str) -> bool:
-        text = format_notification(project_name, status, summary)
-        ok, msg = self._send_payload(text)
+        clean_summary, remote_url = extract_remote_url(summary)
+        reply_markup = None
+        if remote_url and is_public_button_url(remote_url):
+            text = format_notification(project_name, status, clean_summary)
+            reply_markup = {
+                "inline_keyboard": [[{"text": "打开远程会话", "url": remote_url}]]
+            }
+        else:
+            text = format_notification(project_name, status, summary)
+
+        ok, msg = self._send_payload(text, reply_markup=reply_markup)
         if ok:
             Logger.log(f"[{self.name}] 通知发送成功: {msg}")
         else:

@@ -146,6 +146,7 @@ DEFAULT_CONFIG = {
         "remote_access_password": "",        # 远程网页访问密码（必须设置后才允许远程登录/公网隧道）
         "remote_allow_lan": False,           # 允许同局域网 / Tailscale 设备直接访问 (监听 0.0.0.0)
         "remote_tunnel_enabled": False,      # 记住公网隧道开启状态，服务重启后自动恢复公网链接
+        "remote_custom_public_url": "",      # 可选：自定义固定公网访问地址（如自有域名反代 / Tailscale Funnel）
         "auto_switch_on_low_quota": True,    # 低额度自动热切换账号 (额度低于阈值时自动免重启切换至健康账号)
         "low_quota_threshold_pct": 10,       # 触发自动切号的 5h 剩余额度百分比阈值 (默认 10%)
         "auto_switch_cooldown_sec": 60,      # 自动切号保护冷却 (秒，默认 60 秒，防止死循环切换)

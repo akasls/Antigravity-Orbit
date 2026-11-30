@@ -126,8 +126,21 @@ def get_auth_manager() -> RemoteAuthManager:
     return _AUTH_MANAGER
 
 
+def _normalize_custom_public_url(raw: str) -> str:
+    """规范化用户自定义的固定公网访问地址（自动补全 https:// 与 /remote）"""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if not val.startswith(("http://", "https://")):
+        val = "https://" + val
+    val = val.rstrip("/")
+    if not val.endswith("/remote"):
+        val = f"{val}/remote"
+    return val
+
+
 # ------------------------------------------------------------------
-# 2. Cloudflare Quick Tunnel 一键公网 HTTPS 隧道管理
+# 2. Cloudflare Quick Tunnel 一键公网 HTTPS 隧道管理（独立常驻，重启不换域名）
 # ------------------------------------------------------------------
 class CloudflareTunnelManager:
     DOWNLOAD_URL_WIN = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
@@ -136,9 +149,74 @@ class CloudflareTunnelManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._external_pid: int = 0
         self._public_url: str = ""
         self._last_error: str = ""
         self._port: int = 49222
+
+    @classmethod
+    def get_state_file(cls) -> Path:
+        return get_canonical_config_file().parent / "remote_tunnel.json"
+
+    @classmethod
+    def get_log_file(cls) -> Path:
+        return get_canonical_config_file().parent / "cloudflared.log"
+
+    @staticmethod
+    def _is_pid_cloudflared(pid: int) -> bool:
+        if not pid or pid <= 0:
+            return False
+        try:
+            import psutil
+            if not psutil.pid_exists(pid):
+                return False
+            p = psutil.Process(pid)
+            if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+                return False
+            name = (p.name() or "").lower()
+            return "cloudflared" in name
+        except Exception:
+            return False
+
+    def _save_state(self, pid: int, port: int, url: str):
+        try:
+            st_file = self.get_state_file()
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(
+                json.dumps({"pid": int(pid), "port": int(port), "url": str(url), "updated_at": time.time()}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _clear_state(self):
+        try:
+            st_file = self.get_state_file()
+            if st_file.exists():
+                st_file.unlink()
+        except Exception:
+            pass
+
+    def _try_adopt_existing(self, port: int = 49222) -> bool:
+        """若之前独立运行的 cloudflared 仍在存活，直接接管复用原进程与原公网 URL（服务重启不换域名）"""
+        try:
+            st_file = self.get_state_file()
+            if not st_file.exists():
+                return False
+            data = json.loads(st_file.read_text(encoding="utf-8"))
+            pid = int(data.get("pid") or 0)
+            url = str(data.get("url") or "").strip()
+            saved_port = int(data.get("port") or 0)
+            if saved_port != int(port) or not url or not self._is_pid_cloudflared(pid):
+                return False
+            with self._lock:
+                self._external_pid = pid
+                self._public_url = url
+                self._port = int(port)
+                self._last_error = ""
+            return True
+        except Exception:
+            return False
 
     @classmethod
     def get_local_bin_path(cls) -> Path:
@@ -190,29 +268,18 @@ class CloudflareTunnelManager:
                 pass
             return False, f"自动下载 cloudflared 失败: {e}"
 
-    def is_running(self) -> bool:
+    def is_running(self, port: int = 49222) -> bool:
         with self._lock:
-            return self._proc is not None and self._proc.poll() is None
-
-    def _tail_stderr(self, proc: subprocess.Popen):
-        try:
-            assert proc.stderr is not None
-            for raw_line in proc.stderr:
-                line = raw_line.decode("utf-8", errors="ignore").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
-                if not line:
-                    continue
-                m = self.URL_REGEX.search(line)
-                if m:
-                    with self._lock:
-                        self._public_url = m.group(0)
-                        self._last_error = ""
-                    Logger.log(f"[RemoteTunnel] 公网 HTTPS 隧道已建立: {m.group(0)}/remote")
-                elif "ERR" in line or "failed" in line.lower():
-                    with self._lock:
-                        if not self._public_url:
-                            self._last_error = line[-180:]
-        except Exception:
-            pass
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            ext_pid = self._external_pid
+        if ext_pid > 0:
+            if self._is_pid_cloudflared(ext_pid):
+                return True
+            with self._lock:
+                self._external_pid = 0
+                self._public_url = ""
+        return self._try_adopt_existing(port=port)
 
     def start(self, port: int = 49222, auto_download: bool = True) -> Dict[str, Any]:
         cfg = load_config()
@@ -222,14 +289,26 @@ class CloudflareTunnelManager:
         if not str(custom.get("remote_access_password", "")).strip():
             return {"success": False, "message": "安全保护：启动公网隧道前必须先设置远程访问密码"}
 
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._public_url:
-                return {
-                    "success": True,
-                    "message": "公网隧道已在运行中",
-                    "url": self._public_url,
-                    "remote_url": f"{self._public_url}/remote",
-                }
+        # 1. 优先复用已存活的独立 cloudflared 进程，确保服务重启/更新后公网 URL 保持不变
+        if self.is_running(port=int(port)):
+            with self._lock:
+                if self._public_url:
+                    return {
+                        "success": True,
+                        "reused": True,
+                        "url_changed": False,
+                        "message": "公网隧道已在运行中（已复用原公网地址）",
+                        "url": self._public_url,
+                        "remote_url": f"{self._public_url}/remote",
+                    }
+
+        prev_url = ""
+        try:
+            st_file = self.get_state_file()
+            if st_file.exists():
+                prev_url = str(json.loads(st_file.read_text(encoding="utf-8")).get("url") or "").strip()
+        except Exception:
+            pass
 
         bin_path = self.find_cloudflared()
         if not bin_path and auto_download:
@@ -241,35 +320,58 @@ class CloudflareTunnelManager:
         if not bin_path:
             return {"success": False, "message": "未找到 cloudflared，请先安装或点击一键启动自动下载"}
 
-        self.stop(persist=False)
+        self._terminate_processes()
+        log_file = self.get_log_file()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
         cmd = [str(bin_path), "tunnel", "--url", f"http://127.0.0.1:{int(port)}", "--no-autoupdate"]
+        log_fp = open(log_file, "wb")
         kwargs: Dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
+            "stderr": log_fp,
             "stdin": subprocess.DEVNULL,
         }
         if platform.system().lower() == "windows":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            # 独立进程组 + 无控制台窗口，确保 Orbit 重启时 cloudflared 继续存活不换域名
+            detached_flag = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            new_group_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | new_group_flag | detached_flag
+        else:
+            kwargs["start_new_session"] = True
 
         try:
             proc = subprocess.Popen(cmd, **kwargs)
         except Exception as e:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
             return {"success": False, "message": f"启动 cloudflared 失败: {e}"}
+        finally:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
 
         with self._lock:
             self._proc = proc
+            self._external_pid = proc.pid
             self._public_url = ""
             self._last_error = ""
             self._port = int(port)
 
-        threading.Thread(target=self._tail_stderr, args=(proc,), name="OrbitCloudflaredTail", daemon=True).start()
-
-        # 等待公网地址生成（最多 18 秒）
+        # 等待公网地址写入日志（最多 18 秒）
         deadline = time.time() + 18.0
         while time.time() < deadline:
-            with self._lock:
-                if self._public_url:
-                    pub = self._public_url
+            try:
+                txt = log_file.read_text(encoding="utf-8", errors="ignore")
+                m = self.URL_REGEX.search(txt)
+                if m:
+                    pub = m.group(0)
+                    with self._lock:
+                        self._public_url = pub
+                        self._last_error = ""
+                    self._save_state(proc.pid, int(port), pub)
+                    Logger.log(f"[RemoteTunnel] 公网 HTTPS 隧道已建立: {pub}/remote")
                     try:
                         c = load_config()
                         c.setdefault("customization", {})["remote_tunnel_enabled"] = True
@@ -279,13 +381,25 @@ class CloudflareTunnelManager:
                         pass
                     return {
                         "success": True,
+                        "reused": False,
+                        "url_changed": bool(prev_url and prev_url != pub),
                         "message": "Cloudflare 公网 HTTPS 隧道已启动！",
                         "url": pub,
                         "remote_url": f"{pub}/remote",
                     }
-                if proc.poll() is not None:
-                    err = self._last_error or f"cloudflared 提前退出 (code={proc.returncode})"
-                    return {"success": False, "message": err}
+            except Exception:
+                pass
+            if proc.poll() is not None:
+                err_tail = ""
+                try:
+                    lines = [ln.strip() for ln in log_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    if lines:
+                        err_tail = lines[-1][-180:]
+                except Exception:
+                    pass
+                with self._lock:
+                    self._last_error = err_tail or f"cloudflared 提前退出 (code={proc.returncode})"
+                return {"success": False, "message": self._last_error}
             time.sleep(0.35)
 
         return {
@@ -293,10 +407,12 @@ class CloudflareTunnelManager:
             "message": self._last_error or "等待 Cloudflare 分配公网域名超时，请检查网络连接",
         }
 
-    def stop(self, persist: bool = True) -> Dict[str, Any]:
+    def _terminate_processes(self):
         with self._lock:
             proc = self._proc
+            ext_pid = self._external_pid
             self._proc = None
+            self._external_pid = 0
             self._public_url = ""
             self._last_error = ""
         if proc is not None and proc.poll() is None:
@@ -308,33 +424,56 @@ class CloudflareTunnelManager:
                     proc.kill()
                 except Exception:
                     pass
-            Logger.log("[RemoteTunnel] 公网隧道已停止")
-        if persist:
+        if ext_pid > 0 and self._is_pid_cloudflared(ext_pid):
             try:
-                c = load_config()
-                if c.get("customization", {}).get("remote_tunnel_enabled"):
-                    c.setdefault("customization", {})["remote_tunnel_enabled"] = False
-                    from core.config import save_config
-                    save_config(c)
+                import psutil
+                p = psutil.Process(ext_pid)
+                p.terminate()
+                p.wait(timeout=3)
             except Exception:
-                pass
+                try:
+                    import psutil
+                    psutil.Process(ext_pid).kill()
+                except Exception:
+                    pass
+
+    def stop(self, persist: bool = True) -> Dict[str, Any]:
+        # 服务重启/退出时 (persist=False) 保持独立 cloudflared 存活，避免公网 URL 变更
+        if not persist:
+            return {"success": True, "message": "保持公网隧道后台常驻以维持原访问地址"}
+
+        self._terminate_processes()
+        self._clear_state()
+        Logger.log("[RemoteTunnel] 公网隧道已停止")
+        try:
+            c = load_config()
+            if c.get("customization", {}).get("remote_tunnel_enabled"):
+                c.setdefault("customization", {})["remote_tunnel_enabled"] = False
+                from core.config import save_config
+                save_config(c)
+        except Exception:
+            pass
         return {"success": True, "message": "公网隧道已停止"}
 
     def get_status(self, port: int = 49222) -> Dict[str, Any]:
-        running = self.is_running()
+        running = self.is_running(port=int(port))
         with self._lock:
             url = self._public_url if running else ""
             err = self._last_error if not url else ""
         lan_ip = RemoteController.get_lan_ip()
-        remote_url = f"{url}/remote" if url else ""
-        lan_url = f"http://{lan_ip}:{port}/remote" if lan_ip else ""
         cfg_custom = load_config().get("customization", {})
+        custom_url = _normalize_custom_public_url(cfg_custom.get("remote_custom_public_url", ""))
+        tunnel_remote_url = f"{url}/remote" if url else ""
+        remote_url = custom_url or tunnel_remote_url
+        lan_url = f"http://{lan_ip}:{port}/remote" if lan_ip else ""
         qr_target = remote_url or (lan_url if (cfg_custom.get("remote_access_enabled") and cfg_custom.get("remote_allow_lan")) else "")
         qr_svg = generate_qr_svg(qr_target) if qr_target else ""
         return {
             "running": running,
             "installed": self.find_cloudflared() is not None,
             "url": url,
+            "tunnel_remote_url": tunnel_remote_url,
+            "custom_public_url": custom_url,
             "remote_url": remote_url,
             "local_url": f"http://127.0.0.1:{port}/remote",
             "lan_url": lan_url,
