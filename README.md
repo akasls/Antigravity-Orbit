@@ -16,25 +16,104 @@
 
 本项目直接以源码 + 原生嵌入式无头服务方式运行，**无需下载或构建任何第三方安装包**。
 
-### 1. 环境要求
+### 方式一：AI 一键自动安装（推荐）
+
+复制下方提示词发给任意具备终端执行能力的 AI 编程助手（如 Antigravity、Claude Code、Cursor、Windsurf、Codex 等），即可自动完成环境检测、依赖安装、补丁注入与启动：
+
+```text
+请帮我在当前 Windows 电脑上自动安装并配置开源项目 Antigravity Orbit：
+1. 检查本机是否已安装 Git、Python（>= 3.10）和 Node.js（>= 18）；若缺少任一项，请通过 winget 自动安装并刷新环境变量。
+2. 将仓库克隆到本地合适目录（如 %USERPROFILE%\Antigravity-Orbit）：
+   git clone https://github.com/akasls/Antigravity-Orbit.git
+3. 进入项目目录并安装 Python 依赖：
+   pip install -r requirements.txt
+4. 检查 Antigravity 客户端是否正在运行；若正在运行请先安全关闭，然后执行一键注入命令（默认简体中文，若需繁体加 --tw）：
+   python main.py localize install
+5. 执行 python main.py localize status 确认注入成功，启动后台无头服务（python main.py start），并帮我重新打开 Antigravity 客户端。
+6. 全部完成后告诉我如何按 Ctrl+, 在反重力设置弹窗左侧的「Antigravity Orbit」分组中开始使用。
+```
+
+### 方式二：手动安装
+
+#### 1. 环境要求
 - **操作系统**：Windows 10 / 11 (64 位)
 - **Python**：3.10 及以上（已加入系统 `PATH`）
 - **Node.js**：18 及以上（用于 ASAR 原子解包与补丁注入）
 
-### 2. 安装依赖
+#### 2. 安装依赖
 ```powershell
 git clone https://github.com/akasls/Antigravity-Orbit.git
 cd Antigravity-Orbit
 pip install -r requirements.txt
 ```
 
-### 3. 一键注入（只需执行一次）
+#### 3. 一键注入（只需执行一次）
 关闭正在运行的 Antigravity 客户端，双击根目录下的 **`install.bat`**（或命令行执行 `python main.py localize install`），按回车选择 **`[1] 一键注入反重力设置弹窗`**：
 
 - 注入完成后，**以后每次直接正常启动 Antigravity 即可**，无需再次运行 `install.bat` 或启动独立窗口；
 - Antigravity 启动时会自动在后台静默拉起 Orbit 无头守护服务（`127.0.0.1:49222`）；
 - 按 `Ctrl+,`（或点击左上角「设置」）打开反重力设置弹窗，在左侧导航栏 **`Antigravity Orbit`** 分组下即可使用全部功能；
 - 如需恢复官方原版英文，再次运行 `install.bat` 选择 **`[2] 还原反重力官方原版英文`** 即可一键无痕卸载。
+
+---
+
+## 界面预览 (Screenshots)
+
+### 反重力原生深度集成 & 嵌入式设置面板
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/antigravity-main.png" alt="反重力深度汉化与极简主界面" /><br />
+      <sub>反重力深度汉化与极简主界面</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-accounts.jpg" alt="账号池管理与双周期额度监控" /><br />
+      <sub>账号池管理：双周期额度监控、搜索筛选与受限诊断</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-perf.jpg" alt="性能/精简/汉化补丁" /><br />
+      <sub>性能 / 精简 / 汉化补丁（支持一键保存并原子重启）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-prompts.jpg" alt="规则与提示词库" /><br />
+      <sub>规则与提示词库（Skills 裁剪 + 全局/项目 AGENTS.md）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-proxy.png" alt="专属网络代理服务" /><br />
+      <sub>专属网络代理服务（HTTP / SOCKS5 全链路接管）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/settings-notify.jpg" alt="任务重试与通知设置" /><br />
+      <sub>任务异常自动重试、低额度自动热切与多渠道通知</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/settings-remote.jpg" alt="远程网页控制与公网隧道二维码" width="72%" /><br />
+      <sub>Orbit 设置：远程网页控制、自定义固定域名教程、常驻公网隧道与手机扫码直连</sub>
+    </td>
+  </tr>
+</table>
+
+### 远程网页控制台 (`/remote` — 桌面端 & 移动端 PWA)
+
+<table>
+  <tr>
+    <td align="center" width="72%">
+      <img src="docs/images/remote-desktop-light.png" alt="远程网页控制台桌面端亮色模式" /><br />
+      <sub>远程网页控制台（桌面端 · 亮色主题：对话搜索、历史快跳、模型切换、实时额度）</sub>
+    </td>
+    <td align="center" width="28%">
+      <img src="docs/images/remote-mobile-dark.png" alt="远程网页控制台移动端深色模式" /><br />
+      <sub>移动端 PWA（深色主题自适应）</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
