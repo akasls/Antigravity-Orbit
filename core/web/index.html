@@ -1075,7 +1075,7 @@
               <div class="row-info">
                 <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
                   <span>Antigravity Orbit</span>
-                  <span class="badge-version">v3.4.0</span>
+                  <span class="badge-version">v3.5.0</span>
                 </div>
                 <div class="row-desc" style="margin-top: 6px;">
                   全自动化 Antigravity 账号池管理、深度性能补丁、多语言界面本地化与任务自愈平台。
@@ -1090,6 +1090,17 @@
                   <svg style="width: 13px; height: 13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
                   <span>访问 GitHub</span>
                 </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">在线检查更新与升级</div>
+                <div class="row-desc" id="orbit-update-status-desc">自动对比 GitHub 仓库最新版本，支持一键拉取代码并平滑重启后台服务</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-check-orbit-update">检查更新</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-apply-orbit-update" style="display: none;">立即在线更新</button>
               </div>
             </div>
           </div>

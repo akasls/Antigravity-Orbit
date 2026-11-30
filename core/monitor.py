@@ -428,6 +428,78 @@ class AntigravityMonitor:
             except Exception:
                 pass
 
+    def _check_pool_quota_recovery(self, mgr, thresh: float):
+        """
+        全员耗尽后的额度恢复监测：
+        - 当账号池内所有有效账号均处于耗尽/低于阈值状态时，标记 _all_accounts_exhausted=True；
+        - 当处于全员耗尽状态时，定期探查非受限账号配额，一旦任意账号 5h 额度刷新恢复可用，
+          自动发送「账号额度已恢复可用」通知（若当前活跃账号仍耗尽则自动无感切回该恢复账号）。
+        """
+        try:
+            mgr.load_pool()
+            accounts = list((mgr._pool_cache or {}).get("accounts", []))
+            valid_accs = []
+            for a in accounts:
+                q = a.get("quota") or {}
+                st = str(q.get("status") or "").upper()
+                if st in ("EXPIRED", "FORBIDDEN", "RESTRICTED") or q.get("error"):
+                    continue
+                valid_accs.append(a)
+            if not valid_accs:
+                return
+
+            healthy = [a for a in valid_accs if mgr.get_account_quota_pct(a) > thresh]
+            if not healthy:
+                if not getattr(self, "_all_accounts_exhausted", False):
+                    self._all_accounts_exhausted = True
+                    Logger.log("[QuotaRecovery] 账号池内可用账号已全部进入冷却，已开启额度恢复监听", echo=False)
+                # 处于全员耗尽时，每次巡检轮询刷新最多 2 个最久未刷新的有效账号，第一时间发现冷却恢复
+                now_ts = time.time()
+                if now_ts - getattr(self, "_last_recovery_probe_ts", 0) >= 180.0:
+                    self._last_recovery_probe_ts = now_ts
+                    candidates = sorted(
+                        valid_accs,
+                        key=lambda x: int((x.get("quota") or {}).get("last_refreshed") or 0),
+                    )[:2]
+                    for cand in candidates:
+                        try:
+                            ref_ok, q_data, _ = mgr.refresh_single_account_quota(cand["id"], force_inference_check=False)
+                            if ref_ok and q_data:
+                                rec_pct = mgr.get_account_quota_pct({"quota": q_data})
+                                if rec_pct > thresh:
+                                    self._all_accounts_exhausted = False
+                                    rec_email = cand.get("email") or cand.get("name") or cand["id"]
+                                    Logger.log(f"[QuotaRecovery] 账号额度已恢复可用: {rec_email} (剩余约 {rec_pct:.0f}%)")
+                                    self.dispatch_notification(
+                                        "Antigravity Orbit",
+                                        "额度恢复可用",
+                                        f"账号额度已恢复可用：{rec_email}（5h 剩余约 {rec_pct:.0f}%）",
+                                    )
+                                    # 若当前活跃账号仍耗尽，自动无感切回已恢复的账号
+                                    if self.config.get("customization", {}).get("auto_switch_on_low_quota", True):
+                                        act_id = mgr.get_active_account_id()
+                                        if act_id != cand["id"]:
+                                            mgr.switch_account(cand["id"], toast_message=f"账号额度已恢复，已自动切换至：{rec_email}")
+                                    return
+                        except Exception:
+                            continue
+                return
+
+            # 此前全员耗尽，现在已有账号恢复可用
+            if getattr(self, "_all_accounts_exhausted", False):
+                self._all_accounts_exhausted = False
+                best = max(healthy, key=lambda a: mgr.get_account_quota_pct(a))
+                rec_pct = mgr.get_account_quota_pct(best)
+                rec_email = best.get("email") or best.get("name") or best.get("id", "")
+                Logger.log(f"[QuotaRecovery] 账号额度已恢复可用: {rec_email} (剩余约 {rec_pct:.0f}%)")
+                self.dispatch_notification(
+                    "Antigravity Orbit",
+                    "额度恢复可用",
+                    f"账号额度已恢复可用：{rec_email}（5h 剩余约 {rec_pct:.0f}%）",
+                )
+        except Exception as rec_err:
+            Logger.log(f"额度恢复监测异常: {rec_err}", echo=False)
+
     def _ensure_remote_tunnel_alive(self, lock_port: int):
         """守护 Cloudflare 公网隧道：优先复用原独立进程，掉线自动重连，若公网地址变更则自动推送通知"""
         if getattr(self, "_tunnel_reconnecting", False):
@@ -597,6 +669,7 @@ class AntigravityMonitor:
                                                     "自动切换账号",
                                                     f"当前账号额度不足，自动切换至账号：{new_acc.get('email', '')}",
                                                 )
+                            self._check_pool_quota_recovery(mgr, thresh)
                         except Exception as q_err:
                             Logger.log(f"自动额度巡检异常: {q_err}", echo=False)
 

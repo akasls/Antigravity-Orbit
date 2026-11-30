@@ -309,6 +309,34 @@ html, body {
 .conv-item:hover .conv-more-btn, .conv-item.active .conv-more-btn { display: inline-flex; }
 .conv-more-btn:hover { background: var(--border); color: var(--text); }
 
+.archived-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.archived-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+.archived-toggle:hover { background: var(--hover); color: var(--text-2); }
+.archived-section.collapsed .project-chevron { transform: rotate(-90deg); }
+.archived-section.collapsed .archived-items { display: none; }
+.archived-items { padding-left: 4px; margin-top: 3px; }
+.archived-empty { font-size: 12px; color: var(--muted); padding: 8px 10px; }
+.conv-item.is-archived { opacity: 0.78; }
+.conv-item.is-archived:hover, .conv-item.is-archived.active { opacity: 1; }
+
 .conv-context-menu {
   position: fixed;
   min-width: 130px;
@@ -894,6 +922,10 @@ html, body {
 .composer-card:focus-within {
   border-color: #a1a1aa;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+}
+.composer-card.drag-over {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
 }
 .composer-input {
   width: 100%;

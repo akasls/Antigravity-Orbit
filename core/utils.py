@@ -185,7 +185,8 @@ class SingleInstanceLock:
                                 self._send_json(200, RemoteController.get_overview(port=server_port))
                                 return
                             if req_path == "/api/remote/conversations":
-                                self._send_json(200, {"success": True, "conversations": RemoteController.list_conversations(limit=40)})
+                                only_arch = (qs.get("archived") or [""])[0].strip().lower() in ("1", "true", "yes")
+                                self._send_json(200, {"success": True, "conversations": RemoteController.list_conversations(limit=40, only_archived=only_arch)})
                                 return
                             if req_path == "/api/remote/models":
                                 self._send_json(200, RemoteController.list_models())
@@ -539,7 +540,9 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
     if len(summary) > 800:
         summary = summary[:800] + "\n\n... (回复内容较长，已自动截断)"
 
-    if "额度" in status or "耗尽" in status:
+    if "额度" in status and "恢复" in status:
+        title = "【反重力账号额度已恢复】"
+    elif "额度" in status or "耗尽" in status:
         title = "【反重力任务中断：额度已耗尽】"
     elif "切换" in status:
         title = "【反重力账号已自动切换】"

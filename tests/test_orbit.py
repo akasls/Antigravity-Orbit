@@ -2231,6 +2231,14 @@ console.log('OK_EMBED');
             self.assertTrue(conv_res.get("success"))
             self.assertIsInstance(conv_res.get("conversations"), list)
 
+            arch_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/conversations?archived=1",
+                headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
+            )
+            arch_res = json.loads(urllib.request.urlopen(arch_req, timeout=8).read().decode("utf-8"))
+            self.assertTrue(arch_res.get("success"))
+            self.assertIsInstance(arch_res.get("conversations"), list)
+
             # 3e. 模型列表、账号池列表、本地二维码与附件上传接口验证
             mod_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/remote/models",
@@ -2376,6 +2384,46 @@ console.log('OK_EMBED');
         self.assertNotIn("远程查看:", tg_calls[0][0])
         self.assertIsNone(tg_calls[1][1])
         self.assertIn("http://192.168.1.6:49222/remote/?conv=abc", tg_calls[1][0])
+
+        # 7. 验证全员耗尽后的额度恢复通知与在线检查更新接口
+        rec_sent = []
+        mon_rec = AntigravityMonitor()
+        fake_mgr = MagicMock()
+        fake_mgr._pool_cache = {
+            "accounts": [
+                {"id": "a1", "email": "u1@gmail.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 0}},
+                {"id": "a2", "email": "u2@gmail.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 5}},
+            ]
+        }
+        fake_mgr.get_account_quota_pct.side_effect = lambda a: float((a.get("quota") or {}).get("five_hour_percent", 0))
+        import time as _time
+        mon_rec._last_recovery_probe_ts = _time.time()  # 跳过主动远端刷新，仅测状态机转换
+        with patch.object(mon_rec, "dispatch_notification", side_effect=lambda p, st, sm: rec_sent.append((p, st, sm))):
+            mon_rec._check_pool_quota_recovery(fake_mgr, 10.0)
+            self.assertTrue(mon_rec._all_accounts_exhausted)
+            self.assertEqual(len(rec_sent), 0)
+
+            # 模拟 u2 配额冷却刷新恢复至 100%
+            fake_mgr._pool_cache["accounts"][1]["quota"] = {"status": "HEALTHY", "five_hour_percent": 100}
+            mon_rec._check_pool_quota_recovery(fake_mgr, 10.0)
+            self.assertFalse(mon_rec._all_accounts_exhausted)
+            self.assertEqual(len(rec_sent), 1)
+            self.assertEqual(rec_sent[0][1], "额度恢复可用")
+            self.assertIn("u2@gmail.com", rec_sent[0][2])
+
+        api_upd = OrbitApi()
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"sha": "abcdef1234567890", "commit": {"message": "feat: demo update", "committer": {"date": "2026-11-30T00:00:00Z"}}}
+        fake_git = MagicMock()
+        fake_git.returncode = 0
+        fake_git.stdout = "1111111\n"
+        with patch("core.api_bridge.subprocess.run", return_value=fake_git), \
+             patch("requests.get", return_value=fake_resp):
+            upd_res = api_upd.check_orbit_update()
+            self.assertTrue(upd_res["success"])
+            self.assertTrue(upd_res["has_update"])
+            self.assertEqual(upd_res["remote_commit"], "abcdef1")
 
     def test_oauth_single_consumption_and_redirect_uri_extraction(self):
         """测试 OAuth 授权码严格单次消费（防并发轮询重复换取触发 HTTP 400 Bad Request）及 URL redirect_uri 自动提取"""

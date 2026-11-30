@@ -650,12 +650,15 @@ class RemoteController:
         return mapping
 
     @classmethod
-    def list_conversations(cls, limit: int = 40) -> List[Dict[str, Any]]:
-        """读取未归档的主会话列表（优先调用官方 ConversationService/ListConversations 精准剔除归档与子代理）"""
+    def list_conversations(cls, limit: int = 40, only_archived: bool = False) -> List[Dict[str, Any]]:
+        """读取主会话列表（支持筛选未归档或已归档会话，精准剔除子代理）"""
         ws_map = cls._load_db_workspace_map()
 
-        # 1. 优先调用本机 language_server 官方接口，天然过滤 archived=true 与所有子代理会话
-        ls_resp = cls._call_ls_conversation_service("ListConversations", {"pageSize": min(100, max(20, int(limit))), "includeArchived": False})
+        # 1. 优先调用本机 language_server 官方接口，支持 includeArchived 参数精准区分归档状态
+        ls_resp = cls._call_ls_conversation_service(
+            "ListConversations",
+            {"pageSize": min(100, max(20, int(limit) * (2 if only_archived else 1))), "includeArchived": bool(only_archived)},
+        )
         if isinstance(ls_resp, dict) and isinstance(ls_resp.get("conversations"), list):
             result: List[Dict[str, Any]] = []
             for c in ls_resp["conversations"]:
@@ -665,7 +668,10 @@ class RemoteController:
                 if not cid:
                     continue
                 ann = c.get("annotations") or {}
-                if ann.get("archived"):
+                is_arch = bool(ann.get("archived"))
+                if only_archived and not is_arch:
+                    continue
+                if not only_archived and is_arch:
                     continue
                 meta = c.get("metadata") or {}
                 if meta.get("parentConversationId"):
@@ -692,12 +698,16 @@ class RemoteController:
                     "workspace_path": ws_path,
                     "status": "running" if is_running else "idle",
                     "is_running": is_running,
+                    "archived": is_arch,
                     "updated_at": str(st.get("updateTime") or ""),
                     "mtime": mtime,
                 })
                 if len(result) >= limit:
                     break
             return result
+
+        if only_archived:
+            return []
 
         # 2. 兜底：language_server 未运行时从本地 SQLite 读取（过滤子代理与无标题内部会话）
         if not DB_PATH.exists():
@@ -1032,7 +1042,11 @@ class RemoteController:
             return {"success": False, "message": "未提供要更新的字段"}
         resp = cls._call_ls_conversation_service("UpdateConversation", {"conversationId": cid, "annotations": ann})
         if isinstance(resp, dict):
-            return {"success": True, "message": "已归档对话" if archived else "对话已更新"}
+            if archived is True:
+                return {"success": True, "message": "已归档对话"}
+            if archived is False:
+                return {"success": True, "message": "已恢复归档对话"}
+            return {"success": True, "message": "对话已更新"}
         return {"success": False, "message": "更新对话失败：未能连接到本机 Antigravity 服务"}
 
     @classmethod

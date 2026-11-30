@@ -6,6 +6,10 @@
 
   const state = {
     conversations: [],
+    archivedConversations: [],
+    archivedExpanded: false,
+    archivedLoading: false,
+    archivedLoaded: false,
     projects: [],
     models: [],
     promptTemplates: [],
@@ -438,13 +442,25 @@
     } catch (_) {}
   }
 
+  async function loadArchivedConversations() {
+    if (state.archivedLoading) return;
+    state.archivedLoading = true;
+    renderConvList();
+    try {
+      const res = await api('/api/remote/conversations?archived=1');
+      if (res && res.success) {
+        state.archivedConversations = res.conversations || [];
+        state.archivedLoaded = true;
+      }
+    } catch (_) {
+    } finally {
+      state.archivedLoading = false;
+      renderConvList();
+    }
+  }
+
   function renderConvList() {
     const box = $('conv-list');
-    if (!state.conversations.length) {
-      box.innerHTML = '<div class="empty-hint">暂无进行中的对话</div>';
-      return;
-    }
-
     const q = (state.convSearchQuery || '').trim().toLowerCase();
     const filtered = q
       ? state.conversations.filter(c =>
@@ -453,49 +469,96 @@
         )
       : state.conversations;
 
-    if (!filtered.length) {
-      box.innerHTML = `<div class="empty-hint">${q ? '未找到匹配的对话' : '暂无进行中的对话'}</div>`;
-      return;
-    }
-
-    const groupMap = new Map();
-    for (const c of filtered) {
-      const proj = (c.project_name || '默认工程').trim();
-      if (!groupMap.has(proj)) groupMap.set(proj, []);
-      groupMap.get(proj).push(c);
-    }
-
     const parts = [];
-    for (const [projName, items] of groupMap.entries()) {
-      const collapsed = !q && state.collapsedProjects.has(projName);
-      parts.push(`
-        <div class="project-group ${collapsed ? 'collapsed' : ''}">
-          <button type="button" class="project-group-header" data-toggle-proj="${esc(projName)}">
-            <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
-            <svg class="project-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-            <span class="project-name" title="${esc(projName)}">${esc(projName)}</span>
-          </button>
-          <div class="project-group-items">
-            ${items.map(c => {
-              const isAct = (!state.isNewChatMode && c.id === state.activeConvId);
-              const lastRead = Number(readMtimes[c.id] || 0);
-              const isUnreadDone = !c.is_running && !isAct && Number(c.mtime || 0) > lastRead;
-              const dotCls = c.is_running ? 'running' : (isUnreadDone ? 'unread' : '');
-              const relTime = formatRelTime(c.mtime, c.updated_at);
-              return `
-                <div class="conv-item ${isAct ? 'active' : ''}" data-id="${esc(c.id)}" role="button" tabindex="0">
-                  <span class="conv-dot ${dotCls}"></span>
-                  <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
-                  ${relTime ? `<span class="conv-time">${esc(relTime)}</span>` : ''}
-                  <button type="button" class="conv-more-btn" data-more-id="${esc(c.id)}" title="更多操作" aria-label="更多操作">···</button>
-                </div>
-              `;
-            }).join('')}
+    if (!filtered.length) {
+      parts.push(`<div class="empty-hint">${q ? '未找到匹配的对话' : '暂无进行中的对话'}</div>`);
+    } else {
+      const groupMap = new Map();
+      for (const c of filtered) {
+        const proj = (c.project_name || '默认工程').trim();
+        if (!groupMap.has(proj)) groupMap.set(proj, []);
+        groupMap.get(proj).push(c);
+      }
+
+      for (const [projName, items] of groupMap.entries()) {
+        const collapsed = !q && state.collapsedProjects.has(projName);
+        parts.push(`
+          <div class="project-group ${collapsed ? 'collapsed' : ''}">
+            <button type="button" class="project-group-header" data-toggle-proj="${esc(projName)}">
+              <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+              <svg class="project-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span class="project-name" title="${esc(projName)}">${esc(projName)}</span>
+            </button>
+            <div class="project-group-items">
+              ${items.map(c => {
+                const isAct = (!state.isNewChatMode && c.id === state.activeConvId);
+                const lastRead = Number(readMtimes[c.id] || 0);
+                const isUnreadDone = !c.is_running && !isAct && Number(c.mtime || 0) > lastRead;
+                const dotCls = c.is_running ? 'running' : (isUnreadDone ? 'unread' : '');
+                const relTime = formatRelTime(c.mtime, c.updated_at);
+                return `
+                  <div class="conv-item ${isAct ? 'active' : ''}" data-id="${esc(c.id)}" role="button" tabindex="0">
+                    <span class="conv-dot ${dotCls}"></span>
+                    <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+                    ${relTime ? `<span class="conv-time">${esc(relTime)}</span>` : ''}
+                    <button type="button" class="conv-more-btn" data-more-id="${esc(c.id)}" title="更多操作" aria-label="更多操作">···</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>
           </div>
-        </div>
-      `);
+        `);
+      }
     }
+
+    // 底部极简「已归档对话」折叠入口（支持查看与一键恢复）
+    const archFiltered = q
+      ? state.archivedConversations.filter(c =>
+          String(c.title || '').toLowerCase().includes(q)
+          || String(c.project_name || '').toLowerCase().includes(q)
+        )
+      : state.archivedConversations;
+    const archCountStr = state.archivedLoaded ? ` (${archFiltered.length})` : '';
+    let archInner = '';
+    if (state.archivedExpanded) {
+      if (state.archivedLoading && !state.archivedLoaded) {
+        archInner = '<div class="archived-empty">加载中...</div>';
+      } else if (!archFiltered.length) {
+        archInner = '<div class="archived-empty">暂无已归档对话</div>';
+      } else {
+        archInner = archFiltered.map(c => {
+          const isAct = (!state.isNewChatMode && c.id === state.activeConvId);
+          const relTime = formatRelTime(c.mtime, c.updated_at);
+          return `
+            <div class="conv-item is-archived ${isAct ? 'active' : ''}" data-id="${esc(c.id)}" data-archived="1" role="button" tabindex="0">
+              <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+              ${relTime ? `<span class="conv-time">${esc(relTime)}</span>` : ''}
+              <button type="button" class="conv-more-btn" data-more-id="${esc(c.id)}" data-more-archived="1" title="更多操作" aria-label="更多操作">···</button>
+            </div>
+          `;
+        }).join('');
+      }
+    }
+    parts.push(`
+      <div class="archived-section ${state.archivedExpanded ? '' : 'collapsed'}">
+        <button type="button" class="archived-toggle" id="btn-toggle-archived">
+          <svg class="project-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          <span>已归档对话${archCountStr}</span>
+        </button>
+        <div class="archived-items">${archInner}</div>
+      </div>
+    `);
+
     box.innerHTML = parts.join('');
+
+    const btnArch = $('btn-toggle-archived');
+    if (btnArch) {
+      btnArch.addEventListener('click', () => {
+        state.archivedExpanded = !state.archivedExpanded;
+        if (state.archivedExpanded) loadArchivedConversations();
+        else renderConvList();
+      });
+    }
 
     box.querySelectorAll('[data-toggle-proj]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -509,7 +572,8 @@
     box.querySelectorAll('.conv-item').forEach(btn => {
       btn.addEventListener('click', (e) => {
         if (e.target && e.target.closest('.conv-more-btn')) return;
-        const found = state.conversations.find(x => x.id === btn.dataset.id);
+        const cid = btn.dataset.id;
+        const found = state.conversations.find(x => x.id === cid) || state.archivedConversations.find(x => x.id === cid);
         if (found) selectConversation(found);
         closeDrawer();
       });
@@ -519,9 +583,15 @@
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const cid = btn.getAttribute('data-more-id');
+        const isArchItem = btn.getAttribute('data-more-archived') === '1';
         const menu = $('conv-context-menu');
         if (!menu || !cid) return;
         state.contextConvId = cid;
+        const archItemBtn = menu.querySelector('[data-ctx="archive"]');
+        if (archItemBtn) {
+          archItemBtn.textContent = isArchItem ? '恢复对话' : '归档对话';
+          archItemBtn.dataset.isArchived = isArchItem ? '1' : '0';
+        }
         const r = btn.getBoundingClientRect();
         menu.style.top = `${Math.min(window.innerHeight - 130, r.bottom + 4)}px`;
         menu.style.left = `${Math.min(window.innerWidth - 150, Math.max(8, r.left - 80))}px`;
@@ -784,14 +854,15 @@
     });
   }
 
-  async function handleFileSelect(ev) {
-    const files = Array.from((ev.target && ev.target.files) || []);
-    if (!files.length) return;
+  async function uploadFilesList(files) {
+    if (!files || !files.length) return;
     for (const file of files) {
       if (file.size > 15 * 1024 * 1024) {
-        toast(`${file.name} 超过 15MB 限制`, 'err');
+        toast(`${file.name || '文件'} 超过 15MB 限制`, 'err');
         continue;
       }
+      const ext = (file.type && file.type.includes('/')) ? file.type.split('/')[1].replace('jpeg', 'jpg') : 'png';
+      const fileName = (file.name && file.name.trim()) ? file.name : `screenshot-${Date.now()}.${ext}`;
       try {
         const b64 = await new Promise((resolve, reject) => {
           const reader = new FileReader();
@@ -802,7 +873,7 @@
         const res = await api('/api/remote/upload', {
           method: 'POST',
           body: JSON.stringify({
-            filename: file.name,
+            filename: fileName,
             content_b64: b64,
             mime_type: file.type || '',
           }),
@@ -812,12 +883,18 @@
           renderAttachments();
           toast(`已上传 ${res.name}`);
         } else {
-          toast((res && res.message) || `上传 ${file.name} 失败`, 'err');
+          toast((res && res.message) || `上传 ${fileName} 失败`, 'err');
         }
       } catch (_) {
-        toast(`上传 ${file.name} 异常`, 'err');
+        toast(`上传 ${fileName} 异常`, 'err');
       }
     }
+  }
+
+  async function handleFileSelect(ev) {
+    const files = Array.from((ev.target && ev.target.files) || []);
+    if (!files.length) return;
+    await uploadFilesList(files);
     ev.target.value = '';
   }
 
@@ -987,8 +1064,39 @@
       if (menu) menu.style.display = 'none';
     }
   });
+  // 支持在输入框直接粘贴剪贴板截图/文件自动上传为附件
+  composerInput.addEventListener('paste', (e) => {
+    const cd = e.clipboardData;
+    if (!cd || !cd.items) return;
+    const files = [];
+    for (const item of Array.from(cd.items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      if (!cd.getData('text/plain')) e.preventDefault();
+      uploadFilesList(files);
+    }
+  });
+  // 支持拖拽图片或文件到输入框直接上传
+  const composerCard = $('composer-form');
+  if (composerCard) {
+    composerCard.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      composerCard.classList.add('drag-over');
+    });
+    composerCard.addEventListener('dragleave', () => composerCard.classList.remove('drag-over'));
+    composerCard.addEventListener('drop', (e) => {
+      e.preventDefault();
+      composerCard.classList.remove('drag-over');
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (files.length) uploadFilesList(files);
+    });
+  }
 
-  // 会话上下文菜单（重命名 / 归档 / 删除）
+  // 会话上下文菜单（重命名 / 归档 / 恢复 / 删除）
   const ctxMenu = $('conv-context-menu');
   if (ctxMenu) {
     ctxMenu.querySelectorAll('.ctx-item').forEach(btn => {
@@ -997,7 +1105,7 @@
         const cid = state.contextConvId;
         ctxMenu.style.display = 'none';
         if (!cid) return;
-        const found = state.conversations.find(x => x.id === cid);
+        const found = state.conversations.find(x => x.id === cid) || state.archivedConversations.find(x => x.id === cid);
         if (act === 'rename') {
           const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
           if (!newTitle || !newTitle.trim()) return;
@@ -1010,17 +1118,20 @@
             $('active-conv-title').textContent = newTitle.trim();
           }
           refreshConversations(false);
+          if (state.archivedLoaded) loadArchivedConversations();
         } else if (act === 'archive') {
+          const isCurrentlyArchived = btn.dataset.isArchived === '1';
           const res = await api('/api/remote/update_conversation', {
             method: 'POST',
-            body: JSON.stringify({ conv_id: cid, archived: true }),
+            body: JSON.stringify({ conv_id: cid, archived: !isCurrentlyArchived }),
           });
-          toast((res && res.message) || '已归档', res && res.success ? 'ok' : 'err');
-          if (cid === state.activeConvId) {
+          toast((res && res.message) || (isCurrentlyArchived ? '已恢复对话' : '已归档'), res && res.success ? 'ok' : 'err');
+          if (!isCurrentlyArchived && cid === state.activeConvId) {
             state.activeConvId = '';
             enterNewChatMode();
           }
           refreshConversations(false);
+          if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
         } else if (act === 'delete') {
           if (!confirm(`确定要永久删除对话「${found ? found.title : cid}」吗？此操作不可恢复。`)) return;
           const res = await api('/api/remote/delete_conversation', {
@@ -1033,6 +1144,7 @@
             enterNewChatMode();
           }
           refreshConversations(false);
+          if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
         }
       });
     });

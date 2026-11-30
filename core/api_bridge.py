@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.config import (
+    APP_VERSION,
     CONFIG_FILE,
     LOG_FILE,
     BASE_DIR,
@@ -678,6 +679,139 @@ class OrbitApi:
             return {"success": False, "message": "备份文件 JSON 解析失败，请检查文件是否完整"}
         except Exception as e:
             return {"success": False, "message": f"导入配置备份失败: {e}"}
+
+    # ------------------------------------------------------------------
+    # 在线检查更新与一键升级 API
+    # ------------------------------------------------------------------
+    def check_orbit_update(self) -> dict:
+        """检查 GitHub 仓库是否有新提交可供更新"""
+        repo_dir = Path(__file__).resolve().parent.parent
+        local_commit = ""
+        try:
+            r_loc = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if r_loc.returncode == 0:
+                local_commit = r_loc.stdout.strip()
+        except Exception:
+            pass
+
+        remote_commit = ""
+        remote_message = ""
+        remote_date = ""
+        try:
+            import requests
+            proxy_url = self._account_mgr._get_proxy_url()
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            resp = requests.get(
+                "https://api.github.com/repos/akasls/Antigravity-Orbit/commits/main",
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "Antigravity-Orbit"},
+                proxies=proxies,
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                sha = str(data.get("sha") or "")
+                remote_commit = sha[:7]
+                commit_obj = data.get("commit") or {}
+                remote_message = str(commit_obj.get("message") or "").splitlines()[0].strip()
+                remote_date = str((commit_obj.get("committer") or {}).get("date") or "")[:10]
+        except Exception:
+            pass
+
+        # 兜底：若 GitHub REST API 受限，回退 git ls-remote
+        if not remote_commit:
+            try:
+                r_ls = subprocess.run(
+                    ["git", "ls-remote", "origin", "refs/heads/main"],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if r_ls.returncode == 0 and r_ls.stdout.strip():
+                    remote_commit = r_ls.stdout.strip().split()[0][:7]
+            except Exception:
+                pass
+
+        if not remote_commit:
+            return {
+                "success": False,
+                "has_update": False,
+                "app_version": APP_VERSION,
+                "local_commit": local_commit,
+                "message": "无法连接 GitHub 检查更新，请检查网络或代理设置",
+            }
+
+        has_update = bool(local_commit and remote_commit and not remote_commit.startswith(local_commit) and not local_commit.startswith(remote_commit))
+        return {
+            "success": True,
+            "has_update": has_update,
+            "app_version": APP_VERSION,
+            "local_commit": local_commit or "unknown",
+            "remote_commit": remote_commit,
+            "remote_message": remote_message,
+            "remote_date": remote_date,
+            "message": f"发现新版本提交 ({remote_commit})：{remote_message}" if has_update else f"当前已是最新版本 (v{APP_VERSION} · {local_commit or remote_commit})",
+        }
+
+    def apply_orbit_update(self) -> dict:
+        """一键 git pull 拉取最新代码并平滑重启 Orbit 无头后台服务"""
+        repo_dir = Path(__file__).resolve().parent.parent
+        if not (repo_dir / ".git").exists():
+            return {"success": False, "updated": False, "message": "当前目录非 Git 源码仓库，请前往 GitHub 下载最新版"}
+        try:
+            env = os.environ.copy()
+            proxy_url = self._account_mgr._get_proxy_url()
+            if proxy_url:
+                env.setdefault("HTTPS_PROXY", proxy_url)
+                env.setdefault("HTTP_PROXY", proxy_url)
+            res = subprocess.run(
+                ["git", "pull", "--ff-only", "origin", "main"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            out = (res.stdout or "").strip()
+            err = (res.stderr or "").strip()
+            if res.returncode != 0:
+                return {"success": False, "updated": False, "message": f"拉取更新失败：{(err or out)[:240]}"}
+
+            already = "Already up to date" in out or "已经是最新的" in out
+            if not already:
+                # 延迟 1.2 秒在独立子进程中平滑重启守护服务，确保当前 HTTP 响应先安全送达前端
+                py_exe = sys.executable
+                restart_script = (
+                    "import time, subprocess, sys; time.sleep(1.2); "
+                    f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}); "
+                    "time.sleep(0.8); "
+                    f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
+                )
+                popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+                if os.name == "nt":
+                    popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                else:
+                    popen_kw["start_new_session"] = True
+                subprocess.Popen([py_exe, "-c", restart_script], **popen_kw)
+                return {
+                    "success": True,
+                    "updated": True,
+                    "message": "最新代码已拉取完成，后台服务正在平滑重启生效（约 2 秒后自动恢复）",
+                }
+            return {"success": True, "updated": False, "message": "当前代码已是最新，无需更新"}
+        except Exception as e:
+            return {"success": False, "updated": False, "message": f"在线更新异常: {e}"}
 
     # ------------------------------------------------------------------
     # 远程网页控制与 Cloudflare 公网隧道管理 API

@@ -1770,6 +1770,55 @@ function setupEvents() {
       btnDomainGuide.textContent = shown ? '配置教程' : '收起教程';
     });
   }
+  const btnCheckUpd = document.getElementById('btn-check-orbit-update');
+  const btnApplyUpd = document.getElementById('btn-apply-orbit-update');
+  if (btnCheckUpd) btnCheckUpd.addEventListener('click', handleCheckOrbitUpdate);
+  if (btnApplyUpd) btnApplyUpd.addEventListener('click', handleApplyOrbitUpdate);
+}
+
+async function handleCheckOrbitUpdate() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.check_orbit_update) return;
+  const btn = document.getElementById('btn-check-orbit-update');
+  const btnApply = document.getElementById('btn-apply-orbit-update');
+  const descEl = document.getElementById('orbit-update-status-desc');
+  if (btn) { btn.disabled = true; btn.textContent = '检查中...'; }
+  try {
+    const res = await window.pywebview.api.check_orbit_update();
+    if (res && res.success) {
+      if (descEl) descEl.textContent = res.message || '检查完成';
+      if (btnApply) btnApply.style.display = res.has_update ? 'inline-flex' : 'none';
+      showToast(res.message || '检查更新完成', res.has_update ? 'info' : 'success');
+    } else {
+      const errMsg = (res && res.message) || '检查更新失败';
+      if (descEl) descEl.textContent = errMsg;
+      showToast(errMsg, 'error');
+    }
+  } catch (e) {
+    showToast('检查更新异常: ' + e, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '检查更新'; }
+  }
+}
+
+async function handleApplyOrbitUpdate() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.apply_orbit_update) return;
+  const btnApply = document.getElementById('btn-apply-orbit-update');
+  const descEl = document.getElementById('orbit-update-status-desc');
+  if (btnApply) { btnApply.disabled = true; btnApply.textContent = '正在拉取更新...'; }
+  try {
+    const res = await window.pywebview.api.apply_orbit_update();
+    if (res && res.success) {
+      if (descEl) descEl.textContent = res.message || '更新完成';
+      showToast(res.message || '更新完成', 'success');
+      if (res.updated && btnApply) btnApply.style.display = 'none';
+    } else {
+      showToast((res && res.message) || '在线更新失败', 'error');
+    }
+  } catch (e) {
+    showToast('在线更新异常: ' + e, 'error');
+  } finally {
+    if (btnApply) { btnApply.disabled = false; btnApply.textContent = '立即在线更新'; }
+  }
 }
 
 async function refreshRemoteTunnelStatusUI() {
