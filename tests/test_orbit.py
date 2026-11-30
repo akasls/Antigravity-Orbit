@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.4.0")
+        self.assertEqual(APP_VERSION, "3.5.0")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("auto_switch_on_low_quota"))

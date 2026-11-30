@@ -157,14 +157,15 @@
     </main>
   </div>
 
-  <!-- 账号池选择面板（点击任意账号立即无感切换，无需二次确认） -->
+  <!-- 切换账号弹窗（支持选择指定账号或自动切至最优备用账号，需点击确认切换） -->
   <div id="modal-confirm-switch" class="modal-backdrop">
     <div class="confirm-card account-picker-card">
-      <h3>选择账号</h3>
-      <p id="confirm-switch-desc">点击目标账号即可立即无感热切换。</p>
+      <h3>切换账号</h3>
+      <p id="confirm-switch-desc">选择目标账号，或自动无感热切至最优健康备用账号。</p>
       <div id="remote-account-picker-list" class="account-picker-list"></div>
       <div class="confirm-actions">
-        <button type="button" class="btn-secondary" id="btn-cancel-switch">关闭</button>
+        <button type="button" class="btn-secondary" id="btn-cancel-switch">取消</button>
+        <button type="button" class="btn-primary" id="btn-confirm-switch">确认切换</button>
       </div>
     </div>
   </div>

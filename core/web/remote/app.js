@@ -1162,10 +1162,8 @@
     listEl.innerHTML = parts.join('');
     listEl.querySelectorAll('.picker-item:not(:disabled)').forEach(btn => {
       btn.addEventListener('click', () => {
-        const pickedId = btn.getAttribute('data-pick-acc') || '';
-        const modal = $('modal-confirm-switch');
-        if (modal) modal.classList.remove('active');
-        executeAccountSwitch(pickedId);
+        state.selectedSwitchAccountId = btn.getAttribute('data-pick-acc') || '';
+        renderAccountPicker();
       });
     });
   }
@@ -1173,7 +1171,7 @@
   async function openAccountSwitchModal() {
     const modal = $('modal-confirm-switch');
     if (!modal) {
-      executeAccountSwitch('');
+      if (confirm('确定要无感热切换至下一个健康备用账号吗？')) executeAccountSwitch('');
       return;
     }
     state.selectedSwitchAccountId = '';
@@ -1210,8 +1208,8 @@
     }
   }
 
-  // 点击左下角切号图标直接无感切换至最优健康备用账号（不弹窗确认），点击右上角额度胶囊可展开账号池指定切换
-  $('btn-switch-acc').addEventListener('click', () => executeAccountSwitch(''));
+  // 点击左下角切号图标或右上角额度胶囊均打开账号选择确认弹窗，经确认后执行无感热切号
+  $('btn-switch-acc').addEventListener('click', openAccountSwitchModal);
   if ($('topbar-quota-pill')) {
     $('topbar-quota-pill').addEventListener('click', openAccountSwitchModal);
     $('topbar-quota-pill').addEventListener('keydown', (e) => {
@@ -1225,6 +1223,12 @@
   }
   if ($('btn-cancel-switch')) {
     $('btn-cancel-switch').addEventListener('click', () => $('modal-confirm-switch').classList.remove('active'));
+  }
+  if ($('btn-confirm-switch')) {
+    $('btn-confirm-switch').addEventListener('click', () => {
+      $('modal-confirm-switch').classList.remove('active');
+      executeAccountSwitch(state.selectedSwitchAccountId);
+    });
   }
 
   $('btn-logout').addEventListener('click', async () => {

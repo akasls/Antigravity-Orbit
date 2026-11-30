@@ -843,7 +843,7 @@ class LocalizationManager:
             with opener.open(f"http://127.0.0.1:{cdp_port}/json", timeout=2.0) as resp:
                 targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
-            js_sync = """
+            js_sync = r"""
             (async () => {
                 let updatedEmail = null;
                 try {
@@ -905,6 +905,39 @@ class LocalizationManager:
                         }
                     } catch (e) {}
                 }
+
+                // 切号后 6 秒内自动静默处理反重力客户端可能弹出的账号变更/继续/确认提示弹窗，避免打断用户
+                try {
+                    const ACC_DIALOG_RE = /(?:account|different\s+account|signed?\s*(?:in|out)|session|switched|reload|refresh|账号|账户|登录|会话|切换|重新加载|继续使用)/i;
+                    const ACTION_BTN_RE = /^(?:continue(?:\s+with\s+different\s+account)?|confirm|ok|got\s+it|reload|refresh|switch|yes|accept|dismiss|继续|使用其他账号继续|确认|确定|知道了|重新加载|刷新|切换|好的)$/i;
+                    const tryAutoDismissSwitchDialog = () => {
+                        const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, [data-radix-dialog-content]');
+                        for (const dlg of dialogs) {
+                            if (!dlg || dlg.querySelector('#orbit-embedded-iframe') || (dlg.textContent || '').includes('Antigravity Orbit')) continue;
+                            const txt = (dlg.innerText || dlg.textContent || '').trim();
+                            if (!txt || txt.length > 600 || !ACC_DIALOG_RE.test(txt)) continue;
+                            // 严禁误触删除项目/删除对话等危险确认框
+                            if (/(?:permanently\s+delete|永久删除|不可撤销|cannot\s+be\s+undone|terminal\s+command)/i.test(txt)) continue;
+                            const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(b => !b.disabled);
+                            const hit = btns.find(b => ACTION_BTN_RE.test((b.innerText || b.textContent || '').trim()));
+                            if (hit) {
+                                hit.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (!tryAutoDismissSwitchDialog()) {
+                        let attempts = 0;
+                        const guardTimer = setInterval(() => {
+                            attempts++;
+                            if (tryAutoDismissSwitchDialog() || attempts >= 20) {
+                                clearInterval(guardTimer);
+                            }
+                        }, 300);
+                    }
+                } catch (e) {}
+
                 return updatedEmail;
             })()
             """
