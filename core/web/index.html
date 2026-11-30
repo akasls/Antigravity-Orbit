@@ -152,6 +152,16 @@
           </div>
         </div>
 
+        <!-- 账号搜索栏 -->
+        <div class="account-search-bar">
+          <div class="account-search-input-wrap">
+            <svg class="account-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" class="account-search-input" id="account-search-input" placeholder="搜索账号邮箱、名称、套餐 (Pro/Free) 或状态 (正常/受限/耗尽)..." autocomplete="off">
+            <button type="button" class="account-search-clear" id="btn-clear-account-search" style="display: none;" title="清空搜索">&times;</button>
+          </div>
+          <span class="account-search-count" id="account-search-count"></span>
+        </div>
+
         <!-- 多账号列表卡片流 (支持 Claude 与 Gemini 5H/周限 双列矩阵展示) -->
         <div class="account-cards-grid" id="account-cards-container">
           <div class="account-card skeleton-card" style="opacity: 0.7;">

@@ -520,9 +520,45 @@ function renderAccountPool() {
   if (healthyEl) healthyEl.textContent = healthyCount;
   if (lowEl) lowEl.textContent = lowCount;
 
-  // 2. 渲染多账号卡片流 (按 Claude 与 Gemini 5H/周限 双列矩阵展示)
+  // 2. 渲染多账号卡片流 (支持搜索过滤 + 按 Claude 与 Gemini 5H/周限 双列矩阵展示)
   const container = document.getElementById('account-cards-container');
   if (!container) return;
+
+  const searchInput = document.getElementById('account-search-input');
+  const searchClearBtn = document.getElementById('btn-clear-account-search');
+  const searchCountEl = document.getElementById('account-search-count');
+  const searchQuery = (searchInput ? searchInput.value : '').trim().toLowerCase();
+  if (searchClearBtn) searchClearBtn.style.display = searchQuery ? 'inline-block' : 'none';
+
+  const statusLabelMap = {
+    HEALTHY: '正常 健康',
+    LOW: '紧张 低额度',
+    EXHAUSTED: '耗尽 429',
+    FORBIDDEN: '受限 403 封禁 异常',
+    EXPIRED: '已失效 401 过期 异常',
+    ERROR: '异常 未同步',
+  };
+
+  const filteredAccounts = searchQuery ? accounts.filter(acc => {
+    const q = acc.quota || {};
+    const st = String(q.status || 'HEALTHY').toUpperCase();
+    const hay = [
+      acc.email || '',
+      acc.name || '',
+      q.tier_display || q.tier || '',
+      st,
+      statusLabelMap[st] || '',
+      acc.is_active ? '使用中 当前 活跃' : '',
+      q.error || '',
+    ].join(' ').toLowerCase();
+    return hay.includes(searchQuery);
+  }) : accounts;
+
+  if (searchCountEl) {
+    searchCountEl.textContent = searchQuery
+      ? `匹配 ${filteredAccounts.length} / ${accounts.length} 个账号`
+      : '';
+  }
 
   if (accounts.length === 0) {
     container.innerHTML = `
@@ -535,7 +571,18 @@ function renderAccountPool() {
     return;
   }
 
-  container.innerHTML = accounts.map(acc => {
+  if (filteredAccounts.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-title">未找到匹配「${escapeHtml(searchInput ? searchInput.value.trim() : '')}」的账号</div>
+        <div class="empty-desc">尝试按邮箱前缀、Pro/Free 套餐或 正常/受限/耗尽 状态搜索</div>
+        <button type="button" class="btn btn-secondary btn-sm" style="margin-top: 10px;" onclick="clearAccountSearch()">清空搜索</button>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = filteredAccounts.map(acc => {
     const q = acc.quota || {};
 
     // 解析 Claude 限额与重置倒计时
@@ -1437,7 +1484,15 @@ function setupEvents() {
     btnSaveProxy.addEventListener('click', handleSaveProxy);
   }
 
-  // 4. 账号池工具栏按钮：登录、导入、导出、刷新
+  // 4. 账号池工具栏按钮：搜索、登录、导入、导出、刷新
+  const accSearchInput = document.getElementById('account-search-input');
+  const accSearchClear = document.getElementById('btn-clear-account-search');
+  if (accSearchInput) {
+    accSearchInput.addEventListener('input', () => renderAccountPool());
+  }
+  if (accSearchClear) {
+    accSearchClear.addEventListener('click', () => clearAccountSearch());
+  }
   const btnOpenOAuthModal = document.getElementById('btn-open-oauth-modal');
   if (btnOpenOAuthModal) {
     btnOpenOAuthModal.addEventListener('click', handleOpenOAuthModal);
@@ -1972,10 +2027,27 @@ async function handleStartOAuthBrowser() {
   }
 }
 
+let isCheckingOAuth = false;
+
+window.clearAccountSearch = function() {
+  const input = document.getElementById('account-search-input');
+  if (input) input.value = '';
+  renderAccountPool();
+};
+
 async function pollOAuthStatus() {
-  if (!window.pywebview || !window.pywebview.api) return;
+  if (!window.pywebview || !window.pywebview.api || isCheckingOAuth) return;
+  isCheckingOAuth = true;
   try {
     const res = await window.pywebview.api.check_oauth_status();
+    if (res && res.status === 'processing') {
+      const statusBox = document.getElementById('oauth-status-text');
+      if (statusBox) {
+        statusBox.className = 'oauth-status-box active';
+        statusBox.innerHTML = '<span class="status-dot-pulse"></span> ' + escapeHtml(res.message || '已收到授权回调，正在换取凭据...');
+      }
+      return;
+    }
     if (res && res.status === 'completed') {
       if (oauthPollTimer) {
         clearInterval(oauthPollTimer);
@@ -2011,6 +2083,8 @@ async function pollOAuthStatus() {
     }
   } catch (e) {
     // 轮询异常静默
+  } finally {
+    isCheckingOAuth = false;
   }
 }
 

@@ -448,6 +448,10 @@ class AccountPoolManager:
         self.db_path = self.data_dir / "orbit_accounts.json"
         self._pool_cache: Dict[str, Any] = {"accounts": [], "active_account_id": None}
         self._oauth_server: Optional[OAuthCallbackServer] = None
+        self._oauth_lock = threading.Lock()
+        self._oauth_state: str = "idle"
+        self._oauth_last_result: Optional[Dict[str, Any]] = None
+        self._consumed_oauth_codes: set = set()
         self._is_refreshing_all = False
         self.load_pool()
         if self._is_default_data_dir:
@@ -2150,10 +2154,25 @@ class AccountPoolManager:
 
     @staticmethod
     def exchange_code_for_token(code_or_url: str, redirect_uri: str = "http://localhost:51121/oauth-callback") -> Tuple[bool, Optional[Dict[str, Any]], str]:
-        """使用授权码 (code) 向 Google 换取 Token 凭据"""
-        code = extract_oauth_code(code_or_url)
+        """使用授权码 (code) 向 Google 换取 Token 凭据（自动对齐 URL 中的 redirect_uri 并处理双重编码）"""
+        raw_input = str(code_or_url or "").strip()
+        # 若用户粘贴了完整的回调 URL，自动提取真实的 redirect_uri（避免 localhost vs 127.0.0.1 或端口不一致引发 HTTP 400）
+        if raw_input.startswith(("http://", "https://")) and "code=" in raw_input:
+            try:
+                p = urllib.parse.urlparse(raw_input)
+                if p.scheme and p.netloc and p.path:
+                    redirect_uri = f"{p.scheme}://{p.netloc}{p.path}"
+            except Exception:
+                pass
+
+        code = extract_oauth_code(raw_input)
         if not code:
             return False, None, "未解析到有效的授权码 (code)"
+        if "%" in code:
+            try:
+                code = urllib.parse.unquote(code)
+            except Exception:
+                pass
 
         form_data = {
             "client_id": GOOGLE_CLIENT_ID,
@@ -2172,10 +2191,11 @@ class AccountPoolManager:
             )
             if status == 200 and isinstance(result, dict):
                 return True, result, "成功换取 OAuth Token"
-            err_desc = ""
-            if isinstance(result, dict):
-                err_desc = result.get("error_description") or result.get("error") or ""
-            return False, None, f"换取 Token 失败 (HTTP {status}): {err_desc or raw_resp}"
+            err_code = result.get("error", "") if isinstance(result, dict) else ""
+            err_desc = result.get("error_description", "") if isinstance(result, dict) else ""
+            if err_code == "invalid_grant":
+                return False, None, "授权码已过期或已被使用，请点击「刷新链接」重新授权登录"
+            return False, None, f"换取 Token 失败 (HTTP {status}): {err_desc or err_code or raw_resp}"
         except Exception as e:
             return False, None, f"请求 Token 异常: {e}"
 
@@ -2245,12 +2265,17 @@ class AccountPoolManager:
 
     def start_oauth_login(self, port: int = 51121) -> Dict[str, Any]:
         """开启本地监听并生成授权 URL"""
-        if self._oauth_server:
-            self._oauth_server.stop()
-
-        self._oauth_server = OAuthCallbackServer(port=port)
-        server_ok = self._oauth_server.start()
-        auth_url = self.generate_oauth_url(port=port)
+        with self._oauth_lock:
+            if self._oauth_server:
+                try:
+                    self._oauth_server.stop()
+                except Exception:
+                    pass
+            self._oauth_state = "waiting"
+            self._oauth_last_result = None
+            self._oauth_server = OAuthCallbackServer(port=port)
+            server_ok = self._oauth_server.start()
+            auth_url = self.generate_oauth_url(port=port)
 
         return {
             "success": True,
@@ -2260,40 +2285,101 @@ class AccountPoolManager:
             "message": "已生成授权链接并就绪本地回调监听" if server_ok else "授权链接已生成（注意：本地回调端口占用，可手动粘贴重定向链接）"
         }
 
-    def check_oauth_status(self) -> Dict[str, Any]:
-        """轮询检查本地回调是否已收到授权码"""
-        if not self._oauth_server or not self._oauth_server.is_running:
-            return {"status": "idle", "message": "监听服务未运行"}
-
-        if self._oauth_server.error_msg:
-            err = self._oauth_server.error_msg
-            self.cancel_oauth_login()
-            return {"status": "error", "message": f"授权失败: {err}"}
-
-        code = self._oauth_server.received_code
-        if code:
-            self.cancel_oauth_login()
-            # 换取 Token 并添加账号
-            ok, token_data, msg = self.exchange_code_for_token(code)
+    def _run_oauth_code_exchange_bg(self, code: str, port: int):
+        """后台单次消费 OAuth 授权码换取 Token，彻底防止前端并发轮询重复消费导致 HTTP 400 Bad Request"""
+        try:
+            redirect_uri = f"http://localhost:{port}/oauth-callback"
+            ok, token_data, msg = self.exchange_code_for_token(code, redirect_uri=redirect_uri)
             if not ok or not token_data:
-                return {"status": "error", "message": msg}
+                with self._oauth_lock:
+                    self._oauth_state = "error"
+                    self._oauth_last_result = {"status": "error", "message": msg}
+                return
 
             add_ok, info, add_msg = self.add_account_by_token_data(token_data)
             if not add_ok:
-                return {"status": "error", "message": add_msg}
+                with self._oauth_lock:
+                    self._oauth_state = "error"
+                    self._oauth_last_result = {"status": "error", "message": add_msg}
+                return
 
-            return {
-                "status": "completed",
-                "success": True,
-                "message": add_msg,
-                "account": info,
-                "data": self.get_accounts_summary()
-            }
+            summary = self.get_accounts_summary()
+            with self._oauth_lock:
+                self._oauth_state = "completed"
+                self._oauth_last_result = {
+                    "status": "completed",
+                    "success": True,
+                    "message": add_msg,
+                    "account": info,
+                    "data": summary,
+                }
+        except Exception as e:
+            with self._oauth_lock:
+                self._oauth_state = "error"
+                self._oauth_last_result = {"status": "error", "message": f"授权处理异常: {e}"}
+
+    def check_oauth_status(self) -> Dict[str, Any]:
+        """轮询检查本地回调是否已收到授权码（并发安全：严格单次消费 code，绝不重复换取触发 HTTP 400）"""
+        with self._oauth_lock:
+            if self._oauth_state == "processing":
+                return {"status": "processing", "message": "已收到授权回调，正在换取凭据并同步账号信息..."}
+            if self._oauth_state in ("completed", "error") and self._oauth_last_result:
+                res = dict(self._oauth_last_result)
+                self._oauth_state = "idle"
+                return res
+
+            srv = self._oauth_server
+            if not srv or not srv.is_running:
+                return {"status": "idle", "message": "监听服务未运行"}
+
+            if srv.error_msg:
+                err = srv.error_msg
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+                self._oauth_server = None
+                self._oauth_state = "idle"
+                return {"status": "error", "message": f"授权失败: {err}"}
+
+            code = srv.received_code
+            if code:
+                srv.received_code = None
+                port = srv.port
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+                self._oauth_server = None
+
+                if code in self._consumed_oauth_codes:
+                    return {"status": "processing", "message": "正在处理授权..."}
+                self._consumed_oauth_codes.add(code)
+                self._oauth_state = "processing"
+                threading.Thread(
+                    target=self._run_oauth_code_exchange_bg,
+                    args=(code, port),
+                    name="OrbitOAuthExchange",
+                    daemon=True,
+                ).start()
+                return {"status": "processing", "message": "已收到授权回调，正在换取凭据并同步账号信息..."}
 
         return {"status": "waiting", "message": "正在等待网页端授权回调..."}
 
     def submit_oauth_code(self, code_or_url: str, custom_name: Optional[str] = None) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-        """手动提交授权码或重定向完整 URL"""
+        """手动提交授权码或重定向完整 URL（若回调已自动消费同一 code，直接复用成功结果绝不报错）"""
+        code = extract_oauth_code(code_or_url)
+        with self._oauth_lock:
+            if code and code in self._consumed_oauth_codes:
+                if self._oauth_state == "completed" and self._oauth_last_result:
+                    acc = self._oauth_last_result.get("account")
+                    msg = self._oauth_last_result.get("message") or "该账号已通过自动回调绑定成功"
+                    return True, acc, msg
+                if self._oauth_state == "processing":
+                    return True, None, "自动回调已在处理该授权码，请稍候片刻即可完成绑定"
+            if code:
+                self._consumed_oauth_codes.add(code)
+
         self.cancel_oauth_login()
         ok, token_data, msg = self.exchange_code_for_token(code_or_url)
         if not ok or not token_data:
@@ -2303,10 +2389,13 @@ class AccountPoolManager:
 
     def cancel_oauth_login(self):
         """关闭授权回调监听"""
-        if self._oauth_server:
-            try:
-                self._oauth_server.stop()
-            except Exception:
-                pass
-            self._oauth_server = None
+        with self._oauth_lock:
+            if self._oauth_server:
+                try:
+                    self._oauth_server.stop()
+                except Exception:
+                    pass
+                self._oauth_server = None
+            if self._oauth_state == "waiting":
+                self._oauth_state = "idle"
 

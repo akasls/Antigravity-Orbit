@@ -2291,6 +2291,43 @@ console.log('OK_EMBED');
         self.assertIn("[本轮统计] 耗时 12s", sent_payloads[0][2])
         self.assertIn("/remote/?conv=conv-xyz-789", sent_payloads[0][2])
 
+    def test_oauth_single_consumption_and_redirect_uri_extraction(self):
+        """测试 OAuth 授权码严格单次消费（防并发轮询重复换取触发 HTTP 400 Bad Request）及 URL redirect_uri 自动提取"""
+        import tempfile
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        # 1. 验证从粘贴的回调 URL 自动提取真实 redirect_uri
+        captured = []
+        def fake_req(method, url, form_data=None, **kwargs):
+            captured.append(form_data)
+            return 200, {"access_token": "at_1", "refresh_token": "rt_1", "expires_in": 3599}, "{}"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=fake_req):
+            ok, data, _ = AccountPoolManager.exchange_code_for_token(
+                "http://127.0.0.1:51121/oauth-callback?code=4%2F0AfJohX_TEST_CODE&scope=email"
+            )
+            self.assertTrue(ok)
+            self.assertEqual(captured[0]["redirect_uri"], "http://127.0.0.1:51121/oauth-callback")
+            self.assertEqual(captured[0]["code"], "4/0AfJohX_TEST_CODE")
+
+        # 2. 验证回调收到 code 后并发/重复提交绝不二次请求 Google
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._consumed_oauth_codes.add("USED_CODE_999")
+            mgr._oauth_state = "completed"
+            mgr._oauth_last_result = {
+                "status": "completed",
+                "success": True,
+                "account": {"id": "acc1", "email": "done@gmail.com"},
+                "message": "成功绑定 Google 账号: done@gmail.com",
+            }
+            with patch.object(AccountPoolManager, "exchange_code_for_token") as mock_ex:
+                ok_sub, acc_sub, msg_sub = mgr.submit_oauth_code("http://localhost:51121/oauth-callback?code=USED_CODE_999")
+                self.assertTrue(ok_sub)
+                self.assertEqual(acc_sub["email"], "done@gmail.com")
+                mock_ex.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
