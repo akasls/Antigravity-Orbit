@@ -1,5 +1,6 @@
 (() => {
   const READ_KEY = 'orbit_remote_read_mtimes_v1';
+  const THEME_KEY = 'orbit_remote_theme';
   let readMtimes = {};
   try { readMtimes = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch (_) {}
 
@@ -8,6 +9,8 @@
     projects: [],
     models: [],
     promptTemplates: [],
+    poolAccounts: [],
+    selectedSwitchAccountId: '',
     selectedModel: '',
     selectedModelLabel: '',
     selectedProjectId: '',
@@ -1050,13 +1053,114 @@
   $('btn-new-chat').addEventListener('click', enterNewChatMode);
   if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
 
-  // 切换账号：弹出确认弹窗，经用户确认后再执行无感热切号
-  async function executeAccountSwitch() {
+  // 主题切换（默认亮色，持久化至 localStorage）
+  function applyTheme(theme) {
+    const t = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', t);
+    try { localStorage.setItem(THEME_KEY, t); } catch (_) {}
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t === 'dark' ? '#0f1117' : '#ffffff');
+    const moon = $('icon-theme-moon');
+    const sun = $('icon-theme-sun');
+    if (moon) moon.style.display = t === 'dark' ? 'none' : 'block';
+    if (sun) sun.style.display = t === 'dark' ? 'block' : 'none';
+  }
+  (function initTheme() {
+    let saved = 'light';
+    try { saved = localStorage.getItem(THEME_KEY) || 'light'; } catch (_) {}
+    applyTheme(saved);
+  })();
+  if ($('btn-toggle-theme')) {
+    $('btn-toggle-theme').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  // 切换账号弹窗：拉取账号池，支持选择指定账号或自动切至最优备用账号
+  function getAccountStatusLabel(acc) {
+    if (acc.is_active) return { text: '当前', cls: 'active' };
+    if (acc.error) return { text: '受限', cls: 'err' };
+    const st = String(acc.status || '').toLowerCase();
+    if (st === 'exhausted' || (acc.claude_5h_percent === 0 && acc.gemini_5h_percent === 0)) {
+      return { text: '耗尽', cls: 'err' };
+    }
+    if (st === 'warning') return { text: '紧张', cls: '' };
+    return { text: '可用', cls: 'ok' };
+  }
+
+  function renderAccountPicker() {
+    const listEl = $('remote-account-picker-list');
+    if (!listEl) return;
+    const autoSelected = !state.selectedSwitchAccountId;
+    const parts = [
+      `
+        <button type="button" class="picker-item ${autoSelected ? 'selected' : ''}" data-pick-acc="">
+          <div class="picker-main">
+            <div class="picker-title-row">
+              <span class="picker-email">自动选择最优备用账号</span>
+            </div>
+            <div class="picker-meta">按账号池剩余额度与健康状态自动热切换</div>
+          </div>
+          <span class="picker-badge ok">推荐</span>
+        </button>
+      `
+    ];
+    for (const acc of state.poolAccounts) {
+      const st = getAccountStatusLabel(acc);
+      const isSelected = state.selectedSwitchAccountId === acc.id;
+      const disabledAttr = acc.is_active ? 'disabled' : '';
+      const metaText = acc.error
+        ? `${acc.tier || 'Free'} · ${acc.error}`
+        : `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% · G ${acc.gemini_5h_percent}%`;
+      parts.push(`
+        <button type="button" class="picker-item ${isSelected ? 'selected' : ''}" data-pick-acc="${esc(acc.id)}" ${disabledAttr}>
+          <div class="picker-main">
+            <div class="picker-title-row">
+              <span class="picker-email" title="${esc(acc.email)}">${esc(acc.email)}</span>
+            </div>
+            <div class="picker-meta">${esc(metaText)}</div>
+          </div>
+          <span class="picker-badge ${st.cls}">${esc(st.text)}</span>
+        </button>
+      `);
+    }
+    listEl.innerHTML = parts.join('');
+    listEl.querySelectorAll('.picker-item:not(:disabled)').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.selectedSwitchAccountId = btn.getAttribute('data-pick-acc') || '';
+        renderAccountPicker();
+      });
+    });
+  }
+
+  async function openAccountSwitchModal() {
+    const modal = $('modal-confirm-switch');
+    if (!modal) {
+      if (confirm('确定要无感热切换至下一个健康备用账号吗？')) executeAccountSwitch('');
+      return;
+    }
+    state.selectedSwitchAccountId = '';
+    const listEl = $('remote-account-picker-list');
+    if (listEl) listEl.innerHTML = '<div class="picker-empty">正在读取账号池...</div>';
+    modal.classList.add('active');
+    try {
+      const res = await api('/api/remote/accounts');
+      state.poolAccounts = (res && res.success && Array.isArray(res.accounts)) ? res.accounts : [];
+    } catch (_) {
+      state.poolAccounts = [];
+    }
+    renderAccountPicker();
+  }
+
+  async function executeAccountSwitch(targetAccountId) {
     const btn = $('btn-switch-acc');
     if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
-    toast('正在无感热切换至健康备用账号...', 'ok');
+    const targetAcc = targetAccountId ? state.poolAccounts.find(a => a.id === targetAccountId) : null;
+    toast(targetAcc ? `正在切换至 ${targetAcc.email}...` : '正在无感热切换至健康备用账号...', 'ok');
     try {
-      const res = await api('/api/remote/switch_account', { method: 'POST', body: '{}' });
+      const payload = targetAccountId ? { account_id: targetAccountId } : {};
+      const res = await api('/api/remote/switch_account', { method: 'POST', body: JSON.stringify(payload) });
       if (res && res.success) {
         toast(res.email ? `切换成功：已切换至 ${res.email}` : (res.message || '账号切换成功'), 'ok');
         await refreshOverview();
@@ -1070,21 +1174,25 @@
     }
   }
 
-  $('btn-switch-acc').addEventListener('click', () => {
-    const modal = $('modal-confirm-switch');
-    if (modal) {
-      modal.classList.add('active');
-    } else if (confirm('确定要无感热切换至下一个健康备用账号吗？')) {
-      executeAccountSwitch();
-    }
-  });
+  $('btn-switch-acc').addEventListener('click', openAccountSwitchModal);
+  if ($('topbar-quota-pill')) {
+    $('topbar-quota-pill').addEventListener('click', openAccountSwitchModal);
+    $('topbar-quota-pill').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openAccountSwitchModal(); }
+    });
+  }
+  if ($('modal-confirm-switch')) {
+    $('modal-confirm-switch').addEventListener('click', (e) => {
+      if (e.target === $('modal-confirm-switch')) $('modal-confirm-switch').classList.remove('active');
+    });
+  }
   if ($('btn-cancel-switch')) {
     $('btn-cancel-switch').addEventListener('click', () => $('modal-confirm-switch').classList.remove('active'));
   }
   if ($('btn-confirm-switch')) {
     $('btn-confirm-switch').addEventListener('click', () => {
       $('modal-confirm-switch').classList.remove('active');
-      executeAccountSwitch();
+      executeAccountSwitch(state.selectedSwitchAccountId);
     });
   }
 

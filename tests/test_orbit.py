@@ -2231,7 +2231,7 @@ console.log('OK_EMBED');
             self.assertTrue(conv_res.get("success"))
             self.assertIsInstance(conv_res.get("conversations"), list)
 
-            # 3e. 模型列表与附件上传接口验证
+            # 3e. 模型列表、账号池列表、本地二维码与附件上传接口验证
             mod_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/remote/models",
                 headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
@@ -2239,6 +2239,19 @@ console.log('OK_EMBED');
             mod_res = json.loads(urllib.request.urlopen(mod_req, timeout=8).read().decode("utf-8"))
             self.assertTrue(mod_res.get("success"))
             self.assertGreaterEqual(len(mod_res.get("models", [])), 3)
+
+            acc_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/accounts",
+                headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
+            )
+            acc_res = json.loads(urllib.request.urlopen(acc_req, timeout=8).read().decode("utf-8"))
+            self.assertTrue(acc_res.get("success"))
+            self.assertIsInstance(acc_res.get("accounts"), list)
+
+            from core.remote_control import generate_qr_svg
+            qr_svg = generate_qr_svg("https://demo.trycloudflare.com/remote/")
+            self.assertIn("<svg", qr_svg)
+            self.assertIn("</svg>", qr_svg)
 
             import base64
             up_req = urllib.request.Request(

@@ -197,6 +197,9 @@ class SingleInstanceLock:
                                 from core.prompt_manager import PromptManager
                                 self._send_json(200, {"success": True, "templates": PromptManager.get_custom_templates()})
                                 return
+                            if req_path == "/api/remote/accounts":
+                                self._send_json(200, RemoteController.list_accounts())
+                                return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]
@@ -355,12 +358,24 @@ class SingleInstanceLock:
                                     return
                                 if req_path == "/api/remote/switch_account":
                                     from core.account_pool import AccountPoolManager
-                                    ok_sw, new_acc, desc = AccountPoolManager().auto_switch_on_low_quota(force=True)
-                                    self._send_json(200, {
-                                        "success": ok_sw,
-                                        "email": (new_acc or {}).get("email", ""),
-                                        "message": desc,
-                                    })
+                                    mgr = AccountPoolManager()
+                                    target_id = str(req_json.get("account_id") or "").strip()
+                                    if target_id:
+                                        ok_sw, desc = mgr.switch_account(target_id)
+                                        summary = mgr.get_accounts_summary()
+                                        picked = next((a for a in summary.get("accounts", []) if a.get("id") == target_id), None)
+                                        self._send_json(200, {
+                                            "success": ok_sw,
+                                            "email": (picked or {}).get("email", ""),
+                                            "message": desc,
+                                        })
+                                    else:
+                                        ok_sw, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+                                        self._send_json(200, {
+                                            "success": ok_sw,
+                                            "email": (new_acc or {}).get("email", ""),
+                                            "message": desc,
+                                        })
                                     return
                                 if req_path == "/api/remote/update_conversation":
                                     res = RemoteController.update_conversation(

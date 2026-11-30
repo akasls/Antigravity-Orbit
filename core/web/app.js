@@ -529,6 +529,7 @@ function renderAccountPool() {
   const searchCountEl = document.getElementById('account-search-count');
   const searchQuery = (searchInput ? searchInput.value : '').trim().toLowerCase();
   if (searchClearBtn) searchClearBtn.style.display = searchQuery ? 'inline-block' : 'none';
+  const activeFilter = appState.accountStatusFilter || 'all';
 
   const statusLabelMap = {
     HEALTHY: '正常 健康',
@@ -539,9 +540,15 @@ function renderAccountPool() {
     ERROR: '异常 未同步',
   };
 
-  const filteredAccounts = searchQuery ? accounts.filter(acc => {
+  const filteredAccounts = accounts.filter(acc => {
     const q = acc.quota || {};
     const st = String(q.status || 'HEALTHY').toUpperCase();
+    if (activeFilter === 'usable') {
+      if (st === 'FORBIDDEN' || st === 'EXPIRED' || st === 'ERROR' || st === 'EXHAUSTED') return false;
+    } else if (activeFilter === 'abnormal') {
+      if (st !== 'FORBIDDEN' && st !== 'EXPIRED' && st !== 'ERROR' && st !== 'EXHAUSTED') return false;
+    }
+    if (!searchQuery) return true;
     const hay = [
       acc.email || '',
       acc.name || '',
@@ -552,11 +559,11 @@ function renderAccountPool() {
       q.error || '',
     ].join(' ').toLowerCase();
     return hay.includes(searchQuery);
-  }) : accounts;
+  });
 
   if (searchCountEl) {
-    searchCountEl.textContent = searchQuery
-      ? `匹配 ${filteredAccounts.length} / ${accounts.length} 个账号`
+    searchCountEl.textContent = (searchQuery || activeFilter !== 'all')
+      ? `显示 ${filteredAccounts.length} / ${accounts.length}`
       : '';
   }
 
@@ -1493,6 +1500,17 @@ function setupEvents() {
   if (accSearchClear) {
     accSearchClear.addEventListener('click', () => clearAccountSearch());
   }
+  const filterPillsWrap = document.getElementById('account-filter-pills');
+  if (filterPillsWrap) {
+    filterPillsWrap.querySelectorAll('.filter-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        appState.accountStatusFilter = btn.getAttribute('data-filter') || 'all';
+        filterPillsWrap.querySelectorAll('.filter-pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderAccountPool();
+      });
+    });
+  }
   const btnOpenOAuthModal = document.getElementById('btn-open-oauth-modal');
   if (btnOpenOAuthModal) {
     btnOpenOAuthModal.addEventListener('click', handleOpenOAuthModal);
@@ -1746,9 +1764,12 @@ async function refreshRemoteTunnelStatusUI() {
     const urlInput = document.getElementById('remote-tunnel-url-input');
     const btnStart = document.getElementById('btn-start-remote-tunnel');
     const btnStop = document.getElementById('btn-stop-remote-tunnel');
+    const qrWrap = document.getElementById('remote-tunnel-qr-wrap');
+    const qrSvgBox = document.getElementById('remote-tunnel-qr-svg');
+    const qrHint = document.getElementById('remote-tunnel-qr-hint');
 
     if (res.running && res.remote_url) {
-      if (descEl) descEl.textContent = '公网 HTTPS 隧道运行中（手机浏览器打开下方链接并输入密码即可远程控机）';
+      if (descEl) descEl.textContent = '公网 HTTPS 隧道运行中（手机浏览器打开下方链接或扫码并输入密码即可远程控机）';
       if (urlRow) urlRow.style.display = 'flex';
       if (urlInput) urlInput.value = res.remote_url;
       if (btnStart) btnStart.style.display = 'none';
@@ -1759,6 +1780,19 @@ async function refreshRemoteTunnelStatusUI() {
       if (urlRow) urlRow.style.display = 'none';
       if (btnStart) btnStart.style.display = 'inline-flex';
       if (btnStop) btnStop.style.display = 'none';
+    }
+
+    if (qrWrap && qrSvgBox) {
+      if (res.qr_svg) {
+        qrSvgBox.innerHTML = res.qr_svg;
+        qrWrap.style.display = 'flex';
+        if (qrHint && res.qr_target_url) {
+          qrHint.textContent = `扫码直达：${res.qr_target_url}`;
+        }
+      } else {
+        qrWrap.style.display = 'none';
+        qrSvgBox.innerHTML = '';
+      }
     }
   } catch (_) {}
 }
@@ -2032,6 +2066,11 @@ let isCheckingOAuth = false;
 window.clearAccountSearch = function() {
   const input = document.getElementById('account-search-input');
   if (input) input.value = '';
+  appState.accountStatusFilter = 'all';
+  const wrap = document.getElementById('account-filter-pills');
+  if (wrap) {
+    wrap.querySelectorAll('.filter-pill').forEach(b => b.classList.toggle('active', b.getAttribute('data-filter') === 'all'));
+  }
   renderAccountPool();
 };
 

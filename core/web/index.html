@@ -152,12 +152,17 @@
           </div>
         </div>
 
-        <!-- 账号搜索栏 -->
+        <!-- 账号搜索与状态快捷筛选栏 -->
         <div class="account-search-bar">
           <div class="account-search-input-wrap">
             <svg class="account-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="text" class="account-search-input" id="account-search-input" placeholder="搜索账号邮箱、名称、套餐 (Pro/Free) 或状态 (正常/受限/耗尽)..." autocomplete="off">
+            <input type="text" class="account-search-input" id="account-search-input" placeholder="搜索账号邮箱、名称、套餐 (Pro/Free) 或状态..." autocomplete="off">
             <button type="button" class="account-search-clear" id="btn-clear-account-search" style="display: none;" title="清空搜索">&times;</button>
+          </div>
+          <div class="account-filter-pills" id="account-filter-pills">
+            <button type="button" class="filter-pill active" data-filter="all">全部</button>
+            <button type="button" class="filter-pill" data-filter="usable">可用</button>
+            <button type="button" class="filter-pill" data-filter="abnormal">受限 / 异常</button>
           </div>
           <span class="account-search-count" id="account-search-count"></span>
         </div>
@@ -991,6 +996,13 @@
                 <div id="remote-tunnel-url-row" style="display: none; margin-top: 8px; gap: 6px; align-items: center;">
                   <input type="text" class="input-clean" id="remote-tunnel-url-input" readonly style="width: 320px; font-size: 12px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-remote-url">复制链接</button>
+                </div>
+                <div id="remote-tunnel-qr-wrap" style="display: none; margin-top: 10px; align-items: center; gap: 12px;">
+                  <div id="remote-tunnel-qr-svg" style="width: 112px; height: 112px; border: 1px solid var(--border-card); border-radius: 8px; overflow: hidden; background: #fff; flex-shrink: 0;"></div>
+                  <div style="font-size: 12px; color: var(--text-dim); line-height: 1.55;">
+                    <div style="font-weight: 600; color: var(--text-main); margin-bottom: 2px;">手机扫码直连</div>
+                    <div id="remote-tunnel-qr-hint">使用手机相机或微信扫描左侧二维码，输入远程访问密码即可控制反重力。</div>
+                  </div>
                 </div>
               </div>
               <div class="row-ctrl" style="display: flex; gap: 8px;">

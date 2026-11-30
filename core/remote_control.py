@@ -309,15 +309,56 @@ class CloudflareTunnelManager:
             url = self._public_url if running else ""
             err = self._last_error if not url else ""
         lan_ip = RemoteController.get_lan_ip()
+        remote_url = f"{url}/remote" if url else ""
+        lan_url = f"http://{lan_ip}:{port}/remote" if lan_ip else ""
+        cfg_custom = load_config().get("customization", {})
+        qr_target = remote_url or (lan_url if (cfg_custom.get("remote_access_enabled") and cfg_custom.get("remote_allow_lan")) else "")
+        qr_svg = generate_qr_svg(qr_target) if qr_target else ""
         return {
             "running": running,
             "installed": self.find_cloudflared() is not None,
             "url": url,
-            "remote_url": f"{url}/remote" if url else "",
+            "remote_url": remote_url,
             "local_url": f"http://127.0.0.1:{port}/remote",
-            "lan_url": f"http://{lan_ip}:{port}/remote" if lan_ip else "",
+            "lan_url": lan_url,
+            "qr_target_url": qr_target,
+            "qr_svg": qr_svg,
             "error": err,
         }
+
+
+def generate_qr_svg(text: str) -> str:
+    """使用本机 qrcode 库纯本地生成高清内联 SVG 二维码（零外网请求、零临时文件）"""
+    val = str(text or "").strip()
+    if not val:
+        return ""
+    try:
+        import qrcode
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=1,
+            border=2,
+        )
+        qr.add_data(val)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+        size = len(matrix)
+        rects = []
+        for r_idx, row in enumerate(matrix):
+            for c_idx, cell in enumerate(row):
+                if cell:
+                    rects.append(f"M{c_idx},{r_idx}h1v1h-1z")
+        path_d = "".join(rects)
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+            f'width="140" height="140" shape-rendering="crispEdges">'
+            f'<rect width="{size}" height="{size}" fill="#ffffff"/>'
+            f'<path d="{path_d}" fill="#18181b"/>'
+            f'</svg>'
+        )
+    except Exception:
+        return ""
 
 
 _TUNNEL_MANAGER = CloudflareTunnelManager()
@@ -1244,6 +1285,28 @@ class RemoteController:
                 ws.close()
         except Exception as e:
             return {"success": False, "message": f"截图失败: {e}"}
+
+    @classmethod
+    def list_accounts(cls) -> Dict[str, Any]:
+        """列出账号池内全部账号摘要（供远程网页端指定切换任意账号）"""
+        from core.account_pool import AccountPoolManager
+        mgr = AccountPoolManager()
+        summary = mgr.get_accounts_summary()
+        items = []
+        for a in summary.get("accounts", []):
+            q = a.get("quota") or {}
+            items.append({
+                "id": a.get("id", ""),
+                "email": a.get("email", ""),
+                "name": a.get("name", ""),
+                "is_active": bool(a.get("is_active")),
+                "tier": q.get("tier_display") or q.get("tier") or "Free",
+                "status": str(q.get("status") or "HEALTHY").upper(),
+                "claude_5h_percent": q.get("claude_5h_percent", q.get("five_hour_percent", 0)),
+                "gemini_5h_percent": q.get("gemini_5h_percent", q.get("five_hour_percent", 0)),
+                "error": str(q.get("error") or ""),
+            })
+        return {"success": True, "accounts": items}
 
     @classmethod
     def get_overview(cls, port: int = 49222) -> Dict[str, Any]:
