@@ -41,6 +41,7 @@ class RemoteAuthManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._failed_attempts: Dict[str, List[float]] = {}
+        self._audit_events: List[Dict[str, Any]] = []
         self._server_salt = self._load_or_create_salt()
 
     @staticmethod
@@ -57,6 +58,42 @@ class RemoteAuthManager:
             return val
         except Exception:
             return secrets.token_hex(32)
+
+    def rotate_salt(self) -> str:
+        """轮换签名密钥，立即使所有已登录远程设备会话失效"""
+        new_salt = secrets.token_hex(32)
+        with self._lock:
+            self._server_salt = new_salt
+            self._audit_events.append({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "client": "localhost",
+                "event": "revoke_all",
+                "detail": "已手动下线全部远程设备",
+            })
+            self._audit_events = self._audit_events[-20:]
+        try:
+            salt_file = get_canonical_config_file().parent / ".remote_salt"
+            salt_file.parent.mkdir(parents=True, exist_ok=True)
+            salt_file.write_text(new_salt, encoding="utf-8")
+        except Exception:
+            pass
+        Logger.log("[RemoteAuth] 已轮换远程会话密钥，全部旧设备已下线")
+        return new_salt
+
+    def _record_audit(self, client_key: str, event: str, detail: str):
+        with self._lock:
+            self._audit_events.append({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "client": str(client_key or "unknown"),
+                "event": event,
+                "detail": detail,
+            })
+            self._audit_events = self._audit_events[-20:]
+
+    def get_security_status(self) -> Dict[str, Any]:
+        with self._lock:
+            events = list(reversed(self._audit_events))
+        return {"success": True, "events": events[:8]}
 
     def _get_signing_key(self, password: str) -> bytes:
         return hashlib.sha256(f"{self._server_salt}:{password}".encode("utf-8")).digest()
@@ -97,6 +134,7 @@ class RemoteAuthManager:
         if hmac.compare_digest(str(input_password or ""), str(configured_password)):
             with self._lock:
                 self._failed_attempts.pop(client_key, None)
+            self._record_audit(client_key, "login_ok", "密码校验通过")
             return True, "登录成功"
 
         with self._lock:
@@ -104,6 +142,16 @@ class RemoteAuthManager:
             hist.append(now)
             self._failed_attempts[client_key] = hist
             remain = max(0, self.MAX_FAILED_ATTEMPTS - len(hist))
+        self._record_audit(client_key, "login_fail", f"密码错误（剩余 {remain} 次）")
+        if remain == 0:
+            Logger.log(f"[RemoteAuth] 安全告警：来源 {client_key} 连续输错密码 {self.MAX_FAILED_ATTEMPTS} 次，已触发 60 秒锁定")
+            try:
+                from core.localization import LocalizationManager
+                LocalizationManager.show_desktop_floating_toast(
+                    f"远程安全提醒：{client_key} 连续输错访问密码，已临时锁定 60 秒"
+                )
+            except Exception:
+                pass
         return False, f"访问密码错误（剩余尝试次数：{remain}）"
 
     @classmethod
@@ -927,6 +975,62 @@ class RemoteController:
             "has_more": has_more,
             "is_running": is_running,
             "pending_prompt": pending_prompt,
+        }
+
+    @classmethod
+    def export_conversation_markdown(cls, conv_id: str) -> Dict[str, Any]:
+        """将指定对话导出为干净可读的 Markdown 文本"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return {"success": False, "message": "无效的会话 ID"}
+
+        title = f"Conversation {cid[:8]}"
+        proj_name = "默认工程"
+        try:
+            if DB_PATH.exists():
+                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
+                cur = con.cursor()
+                cur.execute("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
+                row = cur.fetchone()
+                con.close()
+                if row:
+                    if row[0] and str(row[0]).strip():
+                        title = str(row[0]).strip()
+                    p_name, _ = cls._decode_workspace_project(row[1])
+                    if p_name:
+                        proj_name = p_name
+        except Exception:
+            pass
+
+        msg_res = cls.get_conversation_messages(cid, after_step=-1, max_messages=500)
+        if not msg_res.get("success"):
+            return {"success": False, "message": msg_res.get("message") or "读取会话记录失败"}
+
+        lines = [
+            f"# {title}",
+            "",
+            f"- **Project**: {proj_name}",
+            f"- **Conversation ID**: `{cid}`",
+            f"- **Exported At**: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            "",
+            "---",
+            "",
+        ]
+        for m in msg_res.get("messages", []):
+            role = m.get("role")
+            label = "User" if role == "user" else ("Error" if role == "error" else "Assistant")
+            ts = str(m.get("created_at") or "").strip()
+            header = f"## {label}" + (f" ({ts})" if ts else "")
+            lines.append(header)
+            lines.append("")
+            lines.append(str(m.get("text") or "").strip())
+            lines.append("")
+
+        safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", title).strip(". ")[:60] or cid[:8]
+        return {
+            "success": True,
+            "filename": f"{safe_title}.md",
+            "markdown": "\n".join(lines),
         }
 
     @classmethod

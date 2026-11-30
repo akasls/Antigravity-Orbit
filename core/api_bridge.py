@@ -790,6 +790,28 @@ class OrbitApi:
 
             already = "Already up to date" in out or "已经是最新的" in out
             if not already:
+                # 若客户端此前已注入补丁，尝试同步热注入或后台暂存更新 app.asar
+                patch_note = ""
+                try:
+                    cfg = load_config()
+                    st_loc = LocalizationManager.get_status(fast=True)
+                    if st_loc.get("installed") and st_loc.get("is_localized"):
+                        custom = cfg.get("customization", {})
+                        lang = custom.get("language", "zh-CN")
+                        is_tw = (lang == "zh-TW")
+                        is_en = (lang == "en")
+                        if LocalizationManager.is_cdp_alive():
+                            LocalizationManager.hot_inject_runtime_via_cdp(cfg)
+                        st_ok, _ = LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
+                        if st_ok:
+                            if not LocalizationManager.is_running():
+                                LocalizationManager.commit_staged_asar()
+                                patch_note = "，客户端补丁已同步写入"
+                            else:
+                                patch_note = "，新版客户端补丁已后台暂存（下次重启反重力自动生效）"
+                except Exception:
+                    pass
+
                 # 延迟 1.2 秒在独立子进程中平滑重启守护服务，确保当前 HTTP 响应先安全送达前端
                 py_exe = sys.executable
                 restart_script = (
@@ -807,11 +829,37 @@ class OrbitApi:
                 return {
                     "success": True,
                     "updated": True,
-                    "message": "最新代码已拉取完成，后台服务正在平滑重启生效（约 2 秒后自动恢复）",
+                    "message": f"最新代码已拉取完成{patch_note}，后台服务正在平滑重启生效（约 2 秒后自动恢复）",
                 }
             return {"success": True, "updated": False, "message": "当前代码已是最新，无需更新"}
         except Exception as e:
             return {"success": False, "updated": False, "message": f"在线更新异常: {e}"}
+
+    def revoke_remote_sessions(self) -> dict:
+        """轮换远程鉴权密钥，一键下线所有已登录远程设备"""
+        try:
+            from core.remote_control import get_auth_manager
+            get_auth_manager().rotate_salt()
+            return {"success": True, "message": "已下线全部远程设备，旧登录会话已全部作废"}
+        except Exception as e:
+            return {"success": False, "message": f"操作失败: {e}"}
+
+    def get_remote_security_status(self) -> dict:
+        """读取远程控制台登录与试探安全审计记录"""
+        try:
+            from core.remote_control import get_auth_manager
+            return get_auth_manager().get_security_status()
+        except Exception as e:
+            return {"success": False, "events": [], "message": str(e)}
+
+    def get_usage_stats(self, days: int = 7) -> dict:
+        """获取本地 Token 消耗与完成效率统计"""
+        try:
+            from core.monitor import AntigravityMonitor
+            data = AntigravityMonitor.compute_usage_stats(days=int(days))
+            return {"success": True, **data}
+        except Exception as e:
+            return {"success": False, "message": str(e)}
 
     # ------------------------------------------------------------------
     # 远程网页控制与 Cloudflare 公网隧道管理 API
@@ -876,6 +924,30 @@ class OrbitApi:
                 n = WeComNotifier({"webhook_url": url})
                 ok, detail = n.test()
                 return {"success": ok, "message": "企业微信测试通知已送达！" if ok else f"发送失败: {detail}"}
+
+            elif channel == "bark":
+                from notifiers import BarkNotifier
+                n = BarkNotifier(params)
+                ok, detail = n.test()
+                return {"success": ok, "message": "Bark 测试通知已送达！" if ok else f"发送失败: {detail}"}
+
+            elif channel == "dingtalk":
+                from notifiers import DingTalkNotifier
+                url = (params.get("webhook_url") or "").strip()
+                if not url:
+                    return {"success": False, "message": "请先填写钉钉 Webhook 地址"}
+                n = DingTalkNotifier(params)
+                ok, detail = n.test()
+                return {"success": ok, "message": "钉钉测试通知已送达！" if ok else f"发送失败: {detail}"}
+
+            elif channel == "webhook":
+                from notifiers import WebhookNotifier
+                url = (params.get("webhook_url") or "").strip()
+                if not url:
+                    return {"success": False, "message": "请先填写自定义 Webhook 地址"}
+                n = WebhookNotifier(params)
+                ok, detail = n.test()
+                return {"success": ok, "message": f"自定义 Webhook 测试成功！({detail})" if ok else f"发送失败: {detail}"}
 
             return {"success": False, "message": f"未知通知渠道: {channel}"}
         except Exception as e:

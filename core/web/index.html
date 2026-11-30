@@ -846,6 +846,113 @@
                 <input type="text" class="input-clean input-wide" id="wecom-webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxx">
               </div>
             </div>
+
+            <div class="divider"></div>
+
+            <!-- Bark (iOS) -->
+            <div class="push-channel-block">
+              <div class="push-header">
+                <div class="push-title-wrap">
+                  <span class="push-badge bg-blue-subtle">Bark (iOS)</span>
+                  <span class="push-desc">iPhone 原生锁屏推送（支持点击直达远程对话）</span>
+                </div>
+                <div class="push-header-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-test-bark">测试</button>
+                  <label class="switch">
+                    <input type="checkbox" id="bark-enabled">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="push-form push-grid">
+                <div class="form-item">
+                  <label>推送地址 (含 Key 或自建域名)</label>
+                  <input type="text" class="input-clean" id="bark-server-url" placeholder="https://api.day.app/你的Key">
+                </div>
+                <div class="form-item">
+                  <label>Device Key (可选，填在上方可留空)</label>
+                  <input type="text" class="input-clean" id="bark-device-key" placeholder="可选单独填写设备 Key">
+                </div>
+                <div class="form-item">
+                  <label>推送铃声 (可选)</label>
+                  <input type="text" class="input-clean" id="bark-sound" placeholder="例如 bell / bird / glass">
+                </div>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <!-- 钉钉机器人 -->
+            <div class="push-channel-block">
+              <div class="push-header">
+                <div class="push-title-wrap">
+                  <span class="push-badge bg-cyan-subtle">钉钉机器人</span>
+                  <span class="push-desc">群自定义机器人 Webhook（支持可选加签）</span>
+                </div>
+                <div class="push-header-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-test-dingtalk">测试</button>
+                  <label class="switch">
+                    <input type="checkbox" id="dingtalk-enabled">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="push-form push-grid">
+                <div class="form-item" style="grid-column: span 2;">
+                  <label>Webhook 地址</label>
+                  <input type="text" class="input-clean" id="dingtalk-webhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=xxxxxx">
+                </div>
+                <div class="form-item">
+                  <label>加签 Secret (可选)</label>
+                  <input type="password" class="input-clean" id="dingtalk-secret" placeholder="SECxxxxxx (未开启加签可留空)">
+                </div>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <!-- 自定义 Webhook -->
+            <div class="push-channel-block">
+              <div class="push-header">
+                <div class="push-title-wrap">
+                  <span class="push-badge bg-green-subtle">自定义 Webhook</span>
+                  <span class="push-desc">通用 JSON POST 回调（兼容 n8n / PushDeer / 自建接口）</span>
+                </div>
+                <div class="push-header-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-test-webhook">测试</button>
+                  <label class="switch">
+                    <input type="checkbox" id="webhook-enabled">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="push-form push-grid">
+                <div class="form-item" style="grid-column: span 2;">
+                  <label>请求地址 (POST JSON)</label>
+                  <input type="text" class="input-clean" id="webhook-url" placeholder="https://example.com/hook">
+                </div>
+                <div class="form-item">
+                  <label>自定义请求头 JSON (可选)</label>
+                  <input type="text" class="input-clean" id="webhook-headers-json" placeholder='{"Authorization":"Bearer xxx"}'>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 本地 Token 消耗与效率日报 -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">本地 Token 消耗与效率日报</div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-usage-stats">刷新统计</button>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="row-info" style="width: 100%;">
+                <div class="row-title" id="usage-stats-today-line">今日完成：加载中...</div>
+                <div class="row-desc" id="usage-stats-period-line">近 7 天累计：完全基于本机会话日志零外网统计</div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -1039,6 +1146,16 @@
               <div class="row-ctrl" style="display: flex; gap: 8px;">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-start-remote-tunnel">启动公网隧道</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-stop-remote-tunnel" style="display: none;">停止隧道</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">远程会话安全与下线管理</div>
+                <div class="row-desc" id="remote-security-summary">暂无近期远程登录审计记录（连续输错 5 次密码将触发 60 秒锁定与桌面提醒）</div>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-revoke-remote-sessions">一键下线全部远程设备</button>
               </div>
             </div>
           </div>

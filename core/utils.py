@@ -201,6 +201,10 @@ class SingleInstanceLock:
                             if req_path == "/api/remote/accounts":
                                 self._send_json(200, RemoteController.list_accounts())
                                 return
+                            if req_path == "/api/remote/export_markdown":
+                                cid = (qs.get("conv_id") or [""])[0]
+                                self._send_json(200, RemoteController.export_conversation_markdown(cid))
+                                return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]

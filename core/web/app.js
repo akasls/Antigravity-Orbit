@@ -844,6 +844,22 @@ function renderConfigForm() {
   setCheckbox('wecom-enabled', Boolean(wc.enabled));
   setInput('wecom-webhook', wc.webhook || wc.webhook_url || '');
 
+  const bark = ch.bark || {};
+  setCheckbox('bark-enabled', Boolean(bark.enabled));
+  setInput('bark-server-url', bark.server_url || '');
+  setInput('bark-device-key', bark.device_key || '');
+  setInput('bark-sound', bark.sound || '');
+
+  const dt = ch.dingtalk || {};
+  setCheckbox('dingtalk-enabled', Boolean(dt.enabled));
+  setInput('dingtalk-webhook', dt.webhook_url || dt.webhook || '');
+  setInput('dingtalk-secret', dt.secret || '');
+
+  const wh = ch.webhook || {};
+  setCheckbox('webhook-enabled', Boolean(wh.enabled));
+  setInput('webhook-url', wh.webhook_url || '');
+  setInput('webhook-headers-json', wh.headers_json || '');
+
   // 4. 系统设置
   setCheckbox('custom-close-tray', Boolean(cfg.close_to_tray));
   const activeInterval = custom.quota_refresh_active_interval !== undefined 
@@ -861,6 +877,8 @@ function renderConfigForm() {
   setCheckbox('remote-allow-lan', Boolean(custom.remote_allow_lan));
   setInput('remote-custom-public-url', custom.remote_custom_public_url || '');
   refreshRemoteTunnelStatusUI();
+  loadRemoteSecurityStatus();
+  loadUsageStats();
 }
 
 /**
@@ -1351,6 +1369,34 @@ function gatherCurrentConfig(isExplicitPerf = false) {
         webhook_url: wcUrl
       };
     }
+
+    const barkEl = document.getElementById('bark-enabled');
+    if (barkEl) {
+      cfg.channels.bark = {
+        enabled: barkEl.checked,
+        server_url: getInput('bark-server-url').trim(),
+        device_key: getInput('bark-device-key').trim(),
+        sound: getInput('bark-sound').trim(),
+      };
+    }
+
+    const dtEl = document.getElementById('dingtalk-enabled');
+    if (dtEl) {
+      cfg.channels.dingtalk = {
+        enabled: dtEl.checked,
+        webhook_url: getInput('dingtalk-webhook').trim(),
+        secret: getInput('dingtalk-secret').trim(),
+      };
+    }
+
+    const whEl = document.getElementById('webhook-enabled');
+    if (whEl) {
+      cfg.channels.webhook = {
+        enabled: whEl.checked,
+        webhook_url: getInput('webhook-url').trim(),
+        headers_json: getInput('webhook-headers-json').trim(),
+      };
+    }
   }
 
   // 4. 系统设置
@@ -1423,7 +1469,7 @@ function setupEvents() {
     'custom-proxy-enabled', 'custom-proxy-type',
     'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground', 'custom-notify-hide-content',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
-    'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled',
+    'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled', 'bark-enabled', 'dingtalk-enabled', 'webhook-enabled',
     'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
     'remote-access-enabled', 'remote-allow-lan'
   ];
@@ -1454,6 +1500,7 @@ function setupEvents() {
   const autoSaveTexts = [
     'custom-proxy-host', 'custom-proxy-port', 'custom-proxy-bypass', 'custom-max-retries', 'custom-notify-max-chars',
     'tg-bot-token', 'tg-chat-id', 'tg-proxy', 'feishu-webhook', 'wecom-webhook',
+    'bark-server-url', 'bark-device-key', 'bark-sound', 'dingtalk-webhook', 'dingtalk-secret', 'webhook-url', 'webhook-headers-json',
     'remote-access-password'
   ];
   autoSaveTexts.forEach(id => {
@@ -1592,6 +1639,21 @@ function setupEvents() {
 
   const btnTestWecom = document.getElementById('btn-test-wecom');
   if (btnTestWecom) btnTestWecom.addEventListener('click', () => handleTestPush('wecom'));
+
+  const btnTestBark = document.getElementById('btn-test-bark');
+  if (btnTestBark) btnTestBark.addEventListener('click', () => handleTestPush('bark'));
+
+  const btnTestDingtalk = document.getElementById('btn-test-dingtalk');
+  if (btnTestDingtalk) btnTestDingtalk.addEventListener('click', () => handleTestPush('dingtalk'));
+
+  const btnTestWebhook = document.getElementById('btn-test-webhook');
+  if (btnTestWebhook) btnTestWebhook.addEventListener('click', () => handleTestPush('webhook'));
+
+  const btnRefreshUsage = document.getElementById('btn-refresh-usage-stats');
+  if (btnRefreshUsage) btnRefreshUsage.addEventListener('click', loadUsageStats);
+
+  const btnRevokeSessions = document.getElementById('btn-revoke-remote-sessions');
+  if (btnRevokeSessions) btnRevokeSessions.addEventListener('click', handleRevokeRemoteSessions);
 
   // 8. 磁盘深度瘦身
   const btnClean = document.getElementById('btn-clean-storage');
@@ -1774,6 +1836,51 @@ function setupEvents() {
   const btnApplyUpd = document.getElementById('btn-apply-orbit-update');
   if (btnCheckUpd) btnCheckUpd.addEventListener('click', handleCheckOrbitUpdate);
   if (btnApplyUpd) btnApplyUpd.addEventListener('click', handleApplyOrbitUpdate);
+}
+
+async function loadUsageStats() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_usage_stats) return;
+  try {
+    const res = await window.pywebview.api.get_usage_stats(7);
+    if (!res || !res.success) return;
+    const t = res.today || {};
+    const p = res.period || {};
+    const tEl = document.getElementById('usage-stats-today-line');
+    const pEl = document.getElementById('usage-stats-period-line');
+    if (tEl) {
+      tEl.textContent = `今日完成 ${t.turns || 0} 轮 · 耗时 ${t.duration_str || '0s'} · 输入 ${t.input_str || '0'} (缓存命中 ${t.cache_hit_pct || 0}%) · 输出 ${t.output_str || '0'}`;
+    }
+    if (pEl) {
+      pEl.textContent = `近 ${res.days || 7} 天累计 ${p.turns || 0} 轮 · 耗时 ${p.duration_str || '0s'} · 输入 ${p.input_str || '0'} (缓存命中 ${p.cache_hit_pct || 0}%) · 输出 ${p.output_str || '0'}`;
+    }
+  } catch (_) {}
+}
+
+async function loadRemoteSecurityStatus() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_remote_security_status) return;
+  try {
+    const res = await window.pywebview.api.get_remote_security_status();
+    const el = document.getElementById('remote-security-summary');
+    if (!el || !res || !res.success) return;
+    const events = Array.isArray(res.events) ? res.events : [];
+    if (!events.length) {
+      el.textContent = '暂无近期远程登录审计记录（连续输错 5 次密码将触发 60 秒锁定与桌面提醒）';
+      return;
+    }
+    const latest = events[0];
+    el.textContent = `最近记录：[${latest.time}] ${latest.client} - ${latest.detail}（共 ${events.length} 条近期记录）`;
+  } catch (_) {}
+}
+
+async function handleRevokeRemoteSessions() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.revoke_remote_sessions) return;
+  try {
+    const res = await window.pywebview.api.revoke_remote_sessions();
+    showToast((res && res.message) || '操作完成', res && res.success ? 'success' : 'error');
+    loadRemoteSecurityStatus();
+  } catch (e) {
+    showToast('下线操作异常: ' + e, 'error');
+  }
 }
 
 async function handleCheckOrbitUpdate() {
@@ -2042,6 +2149,22 @@ async function handleTestPush(channel) {
     params = { webhook_url: getInput('feishu-webhook') };
   } else if (channel === 'wecom') {
     params = { webhook_url: getInput('wecom-webhook') };
+  } else if (channel === 'bark') {
+    params = {
+      server_url: getInput('bark-server-url'),
+      device_key: getInput('bark-device-key'),
+      sound: getInput('bark-sound'),
+    };
+  } else if (channel === 'dingtalk') {
+    params = {
+      webhook_url: getInput('dingtalk-webhook'),
+      secret: getInput('dingtalk-secret'),
+    };
+  } else if (channel === 'webhook') {
+    params = {
+      webhook_url: getInput('webhook-url'),
+      headers_json: getInput('webhook-headers-json'),
+    };
   }
 
   showToast(`正在发送 ${channel} 测试通知...`, 'info');

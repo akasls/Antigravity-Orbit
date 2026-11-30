@@ -1,12 +1,13 @@
 import os
 import sys
+import time
 import shutil
 import sqlite3
 import platform
 from pathlib import Path
 from typing import Dict, Any, Tuple, List
 
-from core.config import GEMINI_DIR, BRAIN_DIR, DB_PATH
+from core.config import GEMINI_DIR, BRAIN_DIR, DB_PATH, get_canonical_config_file
 
 
 def format_bytes(b: int) -> str:
@@ -100,7 +101,16 @@ class StorageManager:
             except Exception:
                 pass
 
-        # 4. 数据库体积
+        # 4. 远程网页上传临时附件目录 (remote_uploads)
+        upload_dir = get_canonical_config_file().parent / "remote_uploads"
+        remote_uploads_bytes = 0
+        if upload_dir.exists() and upload_dir.is_dir():
+            try:
+                remote_uploads_bytes += sum(f.stat().st_size for f in upload_dir.glob("*") if f.is_file())
+            except Exception:
+                pass
+
+        # 5. 数据库体积
         db_size = 0
         if DB_PATH.exists():
             try:
@@ -108,7 +118,7 @@ class StorageManager:
             except Exception:
                 pass
 
-        cleanable_bytes = chromium_cache_bytes + crashes_bytes + brain_temp_bytes
+        cleanable_bytes = chromium_cache_bytes + crashes_bytes + brain_temp_bytes + remote_uploads_bytes
 
         return {
             "chromium_cache_bytes": chromium_cache_bytes,
@@ -117,6 +127,8 @@ class StorageManager:
             "crashes_str": format_bytes(crashes_bytes),
             "brain_temp_bytes": brain_temp_bytes,
             "brain_temp_str": format_bytes(brain_temp_bytes),
+            "remote_uploads_bytes": remote_uploads_bytes,
+            "remote_uploads_str": format_bytes(remote_uploads_bytes),
             "session_count": session_count,
             "db_size": db_size,
             "db_size_str": format_bytes(db_size),
@@ -127,7 +139,30 @@ class StorageManager:
         }
 
     @classmethod
-    def clean_storage(cls, clean_cache: bool = True, clean_temp_logs: bool = True, vacuum_db: bool = True) -> Tuple[int, Dict[str, Any]]:
+    def cleanup_expired_remote_uploads(cls, max_age_days: float = 7.0) -> Tuple[int, int]:
+        """自动清理超过指定天数的远程网页上传临时附件，返回 (删除文件数, 释放字节数)"""
+        upload_dir = get_canonical_config_file().parent / "remote_uploads"
+        if not upload_dir.exists() or not upload_dir.is_dir():
+            return 0, 0
+        cutoff = time.time() - max(0.0, float(max_age_days)) * 86400.0
+        removed_cnt = 0
+        freed = 0
+        for f in list(upload_dir.glob("*")):
+            if not f.is_file():
+                continue
+            try:
+                st = f.stat()
+                if max_age_days <= 0 or st.st_mtime < cutoff:
+                    sz = st.st_size
+                    f.unlink(missing_ok=True)
+                    removed_cnt += 1
+                    freed += sz
+            except Exception:
+                pass
+        return removed_cnt, freed
+
+    @classmethod
+    def clean_storage(cls, clean_cache: bool = True, clean_temp_logs: bool = True, vacuum_db: bool = True, clean_remote_uploads: bool = True) -> Tuple[int, Dict[str, Any]]:
         """
         执行安全深度清理：
         - clean_cache: 清空 Chromium 静态缓存 (重启后自动重新生成，不影响任何配置)
@@ -199,6 +234,12 @@ class StorageManager:
 
             freed_bytes += temp_freed
             details["temp_logs_freed"] = temp_freed
+
+        # 2b. 清理远程网页上传临时附件
+        if clean_remote_uploads:
+            _, up_freed = cls.cleanup_expired_remote_uploads(max_age_days=0)
+            freed_bytes += up_freed
+            details["remote_uploads_freed"] = up_freed
 
         # 3. 整理 SQLite 碎片 (VACUUM)
         if vacuum_db and DB_PATH.exists():

@@ -166,6 +166,22 @@ DEFAULT_CONFIG = {
         "wecom": {
             "enabled": False,
             "webhook_url": ""
+        },
+        "bark": {
+            "enabled": False,
+            "server_url": "",
+            "device_key": "",
+            "sound": ""
+        },
+        "dingtalk": {
+            "enabled": False,
+            "webhook_url": "",
+            "secret": ""
+        },
+        "webhook": {
+            "enabled": False,
+            "webhook_url": "",
+            "headers_json": ""
         }
     }
 }

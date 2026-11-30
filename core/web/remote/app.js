@@ -1,8 +1,11 @@
 (() => {
   const READ_KEY = 'orbit_remote_read_mtimes_v1';
   const THEME_KEY = 'orbit_remote_theme';
+  const DRAFT_KEY = 'orbit_remote_drafts_v1';
   let readMtimes = {};
+  let draftsMap = {};
   try { readMtimes = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch (_) {}
+  try { draftsMap = JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}') || {}; } catch (_) {}
 
   const state = {
     conversations: [],
@@ -13,6 +16,8 @@
     projects: [],
     models: [],
     promptTemplates: [],
+    slashFiltered: [],
+    slashActiveIdx: 0,
     poolAccounts: [],
     selectedSwitchAccountId: '',
     selectedModel: '',
@@ -149,6 +154,27 @@
     return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[parseInt(idx, 10)] || '');
   }
 
+  function copyPlainText(txt, onDone) {
+    if (!txt) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(onDone).catch(() => {
+        const ta = document.createElement('textarea');
+        ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        onDone();
+      });
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (_) {}
+      document.body.removeChild(ta);
+      onDone();
+    }
+  }
+
   function bindCodeCopyButtons(container) {
     if (!container) return;
     container.querySelectorAll('.code-copy-btn').forEach(btn => {
@@ -158,30 +184,32 @@
         const pre = btn.closest('pre');
         const codeEl = pre ? pre.querySelector('code') : null;
         const txt = codeEl ? codeEl.textContent : '';
-        if (!txt) return;
-        const done = () => {
+        copyPlainText(txt, () => {
           btn.textContent = '已复制';
           setTimeout(() => { btn.textContent = '复制'; }, 1600);
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(done).catch(() => {
-            const ta = document.createElement('textarea');
-            ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
-            document.body.appendChild(ta); ta.select();
-            try { document.execCommand('copy'); } catch (_) {}
-            document.body.removeChild(ta);
-            done();
-          });
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
-          document.body.appendChild(ta); ta.select();
-          try { document.execCommand('copy'); } catch (_) {}
-          document.body.removeChild(ta);
-          done();
-        }
+        });
       });
     });
+  }
+
+  function getDraftKey() {
+    return (state.isNewChatMode || !state.activeConvId) ? '__new__' : state.activeConvId;
+  }
+
+  function saveDraft(text) {
+    const k = getDraftKey();
+    const val = String(text || '');
+    if (val) draftsMap[k] = val;
+    else delete draftsMap[k];
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draftsMap)); } catch (_) {}
+  }
+
+  function restoreDraftForActive() {
+    const input = $('composer-input');
+    if (!input) return;
+    const saved = draftsMap[getDraftKey()] || '';
+    input.value = saved;
+    autoResizeComposer();
   }
 
   function toast(msg, type = 'ok') {
@@ -643,6 +671,8 @@
     $('active-conv-title').textContent = '新建对话';
     const projWrap = $('project-dropdown');
     if (projWrap) projWrap.style.display = 'inline-block';
+    const expBtn = $('btn-export-conv-md');
+    if (expBtn) expBtn.style.display = 'none';
 
     $('messages-inner').innerHTML = `
       <div class="new-chat-welcome">
@@ -653,6 +683,7 @@
     renderHistoryRail();
     syncComposerButtons(false);
     renderConvList();
+    restoreDraftForActive();
     closeDrawer();
     $('composer-input').focus();
   }
@@ -690,6 +721,24 @@
       bubble.textContent = m.text || '';
     }
     row.appendChild(bubble);
+    if (m.role === 'assistant' && m.text) {
+      const actions = document.createElement('div');
+      actions.className = 'msg-actions';
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'msg-copy-btn';
+      copyBtn.title = '复制整段回复';
+      copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>复制</span>';
+      copyBtn.addEventListener('click', () => {
+        copyPlainText(m.text, () => {
+          const span = copyBtn.querySelector('span');
+          if (span) span.textContent = '已复制';
+          setTimeout(() => { if (span) span.textContent = '复制'; }, 1600);
+        });
+      });
+      actions.appendChild(copyBtn);
+      row.appendChild(actions);
+    }
     return row;
   }
 
@@ -734,10 +783,13 @@
     $('active-conv-title').textContent = conv.title;
     const projWrap = $('project-dropdown');
     if (projWrap) projWrap.style.display = 'none';
+    const expBtn = $('btn-export-conv-md');
+    if (expBtn) expBtn.style.display = 'inline-flex';
 
     $('messages-inner').innerHTML = '<div class="empty-hint">加载中...</div>';
     renderHistoryRail();
     renderConvList();
+    restoreDraftForActive();
     fetchMessages(conv.id, 'reset');
   }
 
@@ -920,7 +972,9 @@
           }),
         });
         if (res && res.success && res.conversation_id) {
+          saveDraft('');
           input.value = '';
+          autoResizeComposer();
           state.pendingAttachments = [];
           renderAttachments();
           toast('已发起新对话');
@@ -948,7 +1002,9 @@
           }),
         });
         if (res && res.success) {
+          saveDraft('');
           input.value = '';
+          autoResizeComposer();
           state.pendingAttachments = [];
           renderAttachments();
           state.isRunning = true;
@@ -1016,25 +1072,15 @@
     composerInput.style.height = 'auto';
     composerInput.style.height = `${Math.min(160, Math.max(36, composerInput.scrollHeight))}px`;
   }
-  function updateSlashMenu() {
+  function renderSlashMenuItems() {
     const menu = $('slash-menu');
-    if (!menu || !composerInput) return;
-    const val = composerInput.value || '';
-    if (!val.startsWith('/') || val.includes('\n')) {
+    if (!menu) return;
+    if (!state.slashFiltered.length) {
       menu.style.display = 'none';
       return;
     }
-    const q = val.slice(1).trim().toLowerCase();
-    const list = (state.promptTemplates || []).filter(t => {
-      if (!t || !t.title) return false;
-      return !q || t.title.toLowerCase().includes(q) || (t.content || '').toLowerCase().includes(q);
-    }).slice(0, 8);
-    if (!list.length) {
-      menu.style.display = 'none';
-      return;
-    }
-    menu.innerHTML = list.map(t => `
-      <button type="button" class="slash-item" data-tpl-id="${esc(t.id)}">
+    menu.innerHTML = state.slashFiltered.map((t, idx) => `
+      <button type="button" class="slash-item ${idx === state.slashActiveIdx ? 'active' : ''}" data-tpl-id="${esc(t.id)}" data-idx="${idx}">
         <span class="slash-item-title">${esc(t.title)}</span>
         <span class="slash-item-desc">${esc((t.content || '').replace(/\s+/g, ' ').slice(0, 60))}</span>
       </button>
@@ -1042,25 +1088,83 @@
     menu.style.display = 'block';
     menu.querySelectorAll('.slash-item').forEach(btn => {
       btn.addEventListener('click', () => {
-        const tid = btn.getAttribute('data-tpl-id');
-        const found = state.promptTemplates.find(x => x.id === tid);
-        if (found) {
-          composerInput.value = found.content || found.title;
-          autoResizeComposer();
-          composerInput.focus();
-        }
-        menu.style.display = 'none';
+        const idx = parseInt(btn.getAttribute('data-idx') || '0', 10);
+        applySlashTemplate(state.slashFiltered[idx]);
       });
     });
   }
+
+  function applySlashTemplate(tpl) {
+    const menu = $('slash-menu');
+    if (tpl && composerInput) {
+      composerInput.value = tpl.content || tpl.title;
+      saveDraft(composerInput.value);
+      autoResizeComposer();
+      composerInput.focus();
+    }
+    state.slashFiltered = [];
+    if (menu) menu.style.display = 'none';
+  }
+
+  function updateSlashMenu() {
+    const menu = $('slash-menu');
+    if (!menu || !composerInput) return;
+    const val = composerInput.value || '';
+    if (!val.startsWith('/') || val.includes('\n')) {
+      state.slashFiltered = [];
+      menu.style.display = 'none';
+      return;
+    }
+    const q = val.slice(1).trim().toLowerCase();
+    state.slashFiltered = (state.promptTemplates || []).filter(t => {
+      if (!t || !t.title) return false;
+      return !q || t.title.toLowerCase().includes(q) || (t.content || '').toLowerCase().includes(q);
+    }).slice(0, 8);
+    state.slashActiveIdx = 0;
+    renderSlashMenuItems();
+  }
+
   composerInput.addEventListener('input', () => {
+    saveDraft(composerInput.value);
     autoResizeComposer();
     updateSlashMenu();
   });
+
   composerInput.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendPrompt(e);
+    const menu = $('slash-menu');
+    const menuOpen = menu && menu.style.display === 'block' && state.slashFiltered.length > 0;
+    if (menuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.slashActiveIdx = (state.slashActiveIdx + 1) % state.slashFiltered.length;
+        renderSlashMenuItems();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.slashActiveIdx = (state.slashActiveIdx - 1 + state.slashFiltered.length) % state.slashFiltered.length;
+        renderSlashMenuItems();
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing)) {
+        e.preventDefault();
+        applySlashTemplate(state.slashFiltered[state.slashActiveIdx]);
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      sendPrompt(e);
+      return;
+    }
+    // 桌面端 Enter 直接发送，Shift+Enter 换行（移动端保持 Enter 换行避免误触）
+    const isDesktop = window.innerWidth > 768;
+    if (isDesktop && e.key === 'Enter' && !e.shiftKey && !e.isComposing && !menuOpen) {
+      e.preventDefault();
+      sendPrompt(e);
+      return;
+    }
     if (e.key === 'Escape') {
-      const menu = $('slash-menu');
+      state.slashFiltered = [];
       if (menu) menu.style.display = 'none';
     }
   });
@@ -1096,7 +1200,33 @@
     });
   }
 
-  // 会话上下文菜单（重命名 / 归档 / 恢复 / 删除）
+  async function exportConvMarkdown(cid) {
+    if (!cid) return;
+    try {
+      const res = await api(`/api/remote/export_markdown?conv_id=${encodeURIComponent(cid)}`);
+      if (!res || !res.success || !res.markdown) {
+        toast((res && res.message) || '导出失败', 'err');
+        return;
+      }
+      const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename || 'conversation.md';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已导出 ${a.download}`);
+    } catch (e) {
+      toast('导出异常: ' + e.message, 'err');
+    }
+  }
+  if ($('btn-export-conv-md')) {
+    $('btn-export-conv-md').addEventListener('click', () => exportConvMarkdown(state.activeConvId));
+  }
+
+  // 会话上下文菜单（重命名 / 导出 Markdown / 归档 / 恢复 / 删除）
   const ctxMenu = $('conv-context-menu');
   if (ctxMenu) {
     ctxMenu.querySelectorAll('.ctx-item').forEach(btn => {
@@ -1106,6 +1236,10 @@
         ctxMenu.style.display = 'none';
         if (!cid) return;
         const found = state.conversations.find(x => x.id === cid) || state.archivedConversations.find(x => x.id === cid);
+        if (act === 'export') {
+          exportConvMarkdown(cid);
+          return;
+        }
         if (act === 'rename') {
           const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
           if (!newTitle || !newTitle.trim()) return;

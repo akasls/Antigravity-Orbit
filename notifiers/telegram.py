@@ -308,11 +308,25 @@ class TelegramCommandPoller:
             return f"【切号成功】已切换至：{new_acc.get('email', '未知')}\n{desc}"
         return f"【切号未执行】{desc}"
 
+    def _format_stats(self) -> str:
+        from core.monitor import AntigravityMonitor
+        st = AntigravityMonitor.compute_usage_stats(days=7)
+        t = st.get("today", {})
+        w = st.get("period", {})
+        return (
+            "【Antigravity 本地用量统计】\n"
+            f"• 今日完成轮次：{t.get('turns', 0)} 轮 | 耗时 {t.get('duration_str', '0s')}\n"
+            f"• 今日 Token：输入 {t.get('input_str', '0')} (缓存命中 {t.get('cache_hit_pct', 0)}%) | 输出 {t.get('output_str', '0')}\n"
+            f"• 近 7 天完成：{w.get('turns', 0)} 轮 | 耗时 {w.get('duration_str', '0s')}\n"
+            f"• 近 7 天 Token：输入 {w.get('input_str', '0')} (缓存命中 {w.get('cache_hit_pct', 0)}%) | 输出 {w.get('output_str', '0')}"
+        )
+
     def _format_help(self) -> str:
         return (
             "【Antigravity Orbit 远程指令】\n"
             "/status - 查看客户端、任务与当前账号配额\n"
             "/accounts - 查看账号池列表与各账号状态\n"
+            "/stats - 查看今日与近 7 天本地 Token 与耗时统计\n"
             "/switch - 立即无感热切换至健康备用账号\n"
             "/help - 显示本帮助信息"
         )
@@ -327,6 +341,8 @@ class TelegramCommandPoller:
                 return self._format_status()
             if cmd == "/accounts":
                 return self._format_accounts()
+            if cmd == "/stats":
+                return self._format_stats()
             if cmd == "/switch":
                 return self._handle_switch()
             if cmd in ("/help", "/start"):

@@ -2500,6 +2500,109 @@ console.log('OK_EMBED');
                 self.assertEqual(acc_sub["email"], "done@gmail.com")
                 mock_ex.assert_not_called()
 
+    def test_v35_plus_notifiers_security_storage_export_and_stats(self):
+        """测试 Bark/钉钉/自定义Webhook、远程设备下线/审计、过期上传清理、对话MD导出与本地用量统计"""
+        import time as _time
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from core.remote_control import RemoteAuthManager, RemoteController
+        from core.storage import StorageManager
+        from core.monitor import AntigravityMonitor
+        from notifiers import BarkNotifier, DingTalkNotifier, WebhookNotifier, TelegramNotifier, get_active_notifiers
+
+        # 1. 验证 Bark / DingTalk / Webhook 推送结构与调度注册
+        bark = BarkNotifier({"server_url": "https://api.day.app/MyTestKey"})
+        bark_calls = []
+        with patch.object(bark, "_send_payload", side_effect=lambda t, b, url="": (bark_calls.append((t, b, url)), (True, "ok"))[1]):
+            self.assertTrue(bark.send("ProjA", "正常完成", "功能完成\n\n远程查看: https://demo.example.com/remote/?conv=c1"))
+        self.assertEqual(bark_calls[0][2], "https://demo.example.com/remote/?conv=c1")
+        self.assertNotIn("远程查看:", bark_calls[0][1])
+
+        dt = DingTalkNotifier({"webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=t", "secret": "SEC_TEST"})
+        self.assertIn("&sign=", dt._signed_url())
+        dt_calls = []
+        with patch.object(dt, "_post_body", side_effect=lambda p: (dt_calls.append(p), (True, "ok"))[1]):
+            self.assertTrue(dt.send("ProjA", "正常完成", "已完成\n\n远程查看: https://demo.example.com/remote/?conv=c1"))
+        self.assertEqual(dt_calls[0]["msgtype"], "markdown")
+        self.assertIn("https://demo.example.com/remote/?conv=c1", dt_calls[0]["markdown"]["text"])
+
+        wh = WebhookNotifier({"webhook_url": "https://hook.example.com/notify", "headers_json": '{"X-Auth":"k1"}'})
+        self.assertEqual(wh._build_headers().get("X-Auth"), "k1")
+        wh_calls = []
+        with patch.object(wh, "_post_payload", side_effect=lambda p: (wh_calls.append(p), (True, "ok"))[1]):
+            self.assertTrue(wh.send("ProjA", "正常完成", "已完成\n\n远程查看: https://demo.example.com/remote/?conv=c1"))
+        self.assertEqual(wh_calls[0]["remote_url"], "https://demo.example.com/remote/?conv=c1")
+
+        active = get_active_notifiers({
+            "channels": {
+                "bark": {"enabled": True, "server_url": "https://api.day.app/k"},
+                "dingtalk": {"enabled": True, "webhook_url": "https://oapi.dingtalk.com/x"},
+                "webhook": {"enabled": True, "webhook_url": "https://hook.example.com/x"},
+            }
+        })
+        self.assertEqual({n.name for n in active}, {"bark", "dingtalk", "webhook"})
+
+        # 2. 验证远程密钥轮换下线全部设备 & 连续失败审计
+        auth = RemoteAuthManager()
+        tok1 = auth.issue_session_token("pw123")
+        self.assertTrue(auth.verify_session_token(tok1, "pw123"))
+        auth.rotate_salt()
+        self.assertFalse(auth.verify_session_token(tok1, "pw123"))
+        sec = auth.get_security_status()
+        self.assertTrue(sec["success"])
+        self.assertEqual(sec["events"][0]["event"], "revoke_all")
+
+        # 3. 验证过期远程上传附件清理 & 纳入存储分析
+        with tempfile.TemporaryDirectory() as td:
+            up_dir = Path(td) / "remote_uploads"
+            up_dir.mkdir(parents=True, exist_ok=True)
+            old_f = up_dir / "old.png"
+            new_f = up_dir / "new.png"
+            old_f.write_bytes(b"123456")
+            new_f.write_bytes(b"abc")
+            old_ts = _time.time() - 10 * 86400
+            import os as _os
+            _os.utime(old_f, (old_ts, old_ts))
+            with patch("core.storage.get_canonical_config_file", return_value=Path(td) / "config.json"):
+                bd = StorageManager.get_storage_breakdown()
+                self.assertEqual(bd["remote_uploads_bytes"], 9)
+                rm_cnt, freed = StorageManager.cleanup_expired_remote_uploads(max_age_days=7.0)
+                self.assertEqual(rm_cnt, 1)
+                self.assertEqual(freed, 6)
+                self.assertFalse(old_f.exists())
+                self.assertTrue(new_f.exists())
+
+        # 4. 验证对话导出 Markdown 与本地 Token 用量统计 & Telegram /stats 指令
+        with tempfile.TemporaryDirectory() as td_b:
+            conv_dir = Path(td_b) / "conv-md-1" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            now_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+            entries = [
+                {"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "<USER_REQUEST>\n实现导出功能\n</USER_REQUEST>", "created_at": now_iso, "input_tokens": 500, "cache_read_tokens": 1500, "output_tokens": 0},
+                {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "已完成 Markdown 导出。", "created_at": now_iso, "input_tokens": 200, "cache_read_tokens": 1800, "output_tokens": 300},
+            ]
+            (conv_dir / "transcript.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in entries), encoding="utf-8")
+            with patch("core.remote_control.BRAIN_DIR", Path(td_b)), \
+                 patch("core.monitor.BRAIN_DIR", Path(td_b)):
+                md_res = RemoteController.export_conversation_markdown("conv-md-1")
+                self.assertTrue(md_res["success"])
+                self.assertIn("## User", md_res["markdown"])
+                self.assertIn("实现导出功能", md_res["markdown"])
+                self.assertIn("已完成 Markdown 导出。", md_res["markdown"])
+
+                stats = AntigravityMonitor.compute_usage_stats(days=7)
+                self.assertEqual(stats["today"]["turns"], 1)
+                self.assertEqual(stats["today"]["input_tokens"], 4000)
+                self.assertEqual(stats["today"]["output_tokens"], 300)
+                self.assertGreater(stats["today"]["cache_hit_pct"], 70)
+
+                poller = TelegramNotifier({"bot_token": "t", "chat_id": "1"})
+                from notifiers.telegram import TelegramCommandPoller
+                tp = TelegramCommandPoller("t", "1")
+                stat_msg = tp.handle_command("/stats")
+                self.assertIn("Antigravity 本地用量统计", stat_msg)
+                self.assertIn("1 轮", stat_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -276,6 +276,109 @@ class AntigravityMonitor:
             return ""
         return "[本轮统计] " + " | ".join(parts)
 
+    @classmethod
+    def compute_usage_stats(cls, days: int = 7) -> dict:
+        """零外网开销汇总本地近 N 天与今日的真实任务完成轮次、Token 消耗、缓存命中率与累计耗时"""
+        now_ts = time.time()
+        local_tm = time.localtime(now_ts)
+        today_start_ts = time.mktime((local_tm.tm_year, local_tm.tm_mon, local_tm.tm_mday, 0, 0, 0, 0, 0, -1))
+        period_start_ts = now_ts - max(1, int(days)) * 86400
+
+        def _empty_bucket():
+            return {"turns": 0, "input": 0, "cache": 0, "output": 0, "duration": 0.0}
+
+        today_b = _empty_bucket()
+        period_b = _empty_bucket()
+
+        pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
+        for p in glob.glob(pattern):
+            try:
+                if os.path.getmtime(p) < period_start_ts:
+                    continue
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    raw_lines = f.readlines()
+                entries = []
+                for raw in raw_lines:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        entries.append(json.loads(raw))
+                    except Exception:
+                        continue
+                if not entries:
+                    continue
+
+                # 按 USER_INPUT / USER 切分轮次
+                turns = []
+                cur = []
+                for e in entries:
+                    if (e.get("type") == "USER_INPUT" or e.get("source") == "USER") and cur:
+                        turns.append(cur)
+                        cur = [e]
+                    else:
+                        cur.append(e)
+                if cur:
+                    turns.append(cur)
+
+                for t_entries in turns:
+                    ts_list = [cls._parse_iso_ts(e.get("created_at")) for e in t_entries]
+                    valid_ts = [t for t in ts_list if t is not None]
+                    if not valid_ts:
+                        continue
+                    end_ts = max(valid_ts)
+                    if end_ts < period_start_ts:
+                        continue
+                    dur = max(0.0, max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else 0.0
+                    t_in = 0
+                    t_cache = 0
+                    t_out = 0
+                    for e in t_entries:
+                        try:
+                            t_in += int(e.get("input_tokens") or 0)
+                            t_cache += int(e.get("cache_read_tokens") or 0)
+                            t_out += int(e.get("output_tokens") or 0)
+                        except Exception:
+                            pass
+                    if t_in == 0 and t_cache == 0 and t_out == 0:
+                        continue
+
+                    period_b["turns"] += 1
+                    period_b["input"] += t_in
+                    period_b["cache"] += t_cache
+                    period_b["output"] += t_out
+                    period_b["duration"] += dur
+
+                    if end_ts >= today_start_ts:
+                        today_b["turns"] += 1
+                        today_b["input"] += t_in
+                        today_b["cache"] += t_cache
+                        today_b["output"] += t_out
+                        today_b["duration"] += dur
+            except Exception:
+                continue
+
+        def _finalize(b):
+            in_total = b["input"] + b["cache"]
+            hit_pct = int(round(b["cache"] * 100.0 / in_total)) if in_total > 0 else 0
+            return {
+                "turns": b["turns"],
+                "input_tokens": in_total,
+                "cache_read_tokens": b["cache"],
+                "output_tokens": b["output"],
+                "cache_hit_pct": hit_pct,
+                "duration_sec": int(round(b["duration"])),
+                "input_str": cls._format_tokens_compact(in_total),
+                "output_str": cls._format_tokens_compact(b["output"]),
+                "duration_str": cls._format_duration_compact(b["duration"]),
+            }
+
+        return {
+            "days": max(1, int(days)),
+            "today": _finalize(today_b),
+            "period": _finalize(period_b),
+        }
+
     def _sync_telegram_poller(self):
         """根据配置热启停 Telegram 双向远程指令轮询器"""
         try:
@@ -603,6 +706,17 @@ class AntigravityMonitor:
                             Logger.log(f"【补丁无感自愈】{heal_msg}")
                     except Exception as h_err:
                         Logger.log(f"补丁自愈巡检异常: {h_err}", echo=False)
+
+                # 1c. 每小时自动清理超过 7 天的远程网页上传临时附件
+                if now_ts - getattr(self, "_last_upload_clean_ts", 0) >= 3600.0:
+                    self._last_upload_clean_ts = now_ts
+                    try:
+                        from core.storage import StorageManager
+                        cnt_rm, _ = StorageManager.cleanup_expired_remote_uploads(max_age_days=7.0)
+                        if cnt_rm > 0:
+                            Logger.log(f"[Storage] 已自动清理 {cnt_rm} 个过期远程上传附件", echo=False)
+                    except Exception:
+                        pass
 
                 # 2. 定期活跃账号额度巡检与低额度自动无感切号
                 custom = self.config.get("customization", {})

@@ -613,6 +613,32 @@ html, body {
   white-space: pre-wrap;
 }
 .msg-row.assistant .msg-bubble { width: 100%; color: var(--text); }
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
+}
+.msg-row.assistant:hover .msg-actions { opacity: 1; }
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.msg-copy-btn:hover {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
 .msg-row.error .msg-bubble {
   width: 100%;
   background: #fef2f2;
@@ -759,7 +785,7 @@ html, body {
   flex-direction: column;
   gap: 2px;
 }
-.slash-item:hover { background: var(--sidebar-bg); }
+.slash-item:hover, .slash-item.active { background: var(--hover); }
 .slash-item-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .slash-item-desc { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
