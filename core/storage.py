@@ -119,6 +119,7 @@ class StorageManager:
                 pass
 
         cleanable_bytes = chromium_cache_bytes + crashes_bytes + brain_temp_bytes + remote_uploads_bytes
+        aux_temp_bytes = crashes_bytes + brain_temp_bytes + remote_uploads_bytes
 
         return {
             "chromium_cache_bytes": chromium_cache_bytes,
@@ -129,6 +130,8 @@ class StorageManager:
             "brain_temp_str": format_bytes(brain_temp_bytes),
             "remote_uploads_bytes": remote_uploads_bytes,
             "remote_uploads_str": format_bytes(remote_uploads_bytes),
+            "aux_temp_bytes": aux_temp_bytes,
+            "aux_temp_str": format_bytes(aux_temp_bytes),
             "session_count": session_count,
             "db_size": db_size,
             "db_size_str": format_bytes(db_size),

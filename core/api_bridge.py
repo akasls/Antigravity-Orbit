@@ -813,19 +813,7 @@ class OrbitApi:
                     pass
 
                 # 延迟 1.2 秒在独立子进程中平滑重启守护服务，确保当前 HTTP 响应先安全送达前端
-                py_exe = sys.executable
-                restart_script = (
-                    "import time, subprocess, sys; time.sleep(1.2); "
-                    f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}); "
-                    "time.sleep(0.8); "
-                    f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
-                )
-                popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
-                if os.name == "nt":
-                    popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                else:
-                    popen_kw["start_new_session"] = True
-                subprocess.Popen([py_exe, "-c", restart_script], **popen_kw)
+                self._spawn_daemon_restart(delay_sec=1.2)
                 return {
                     "success": True,
                     "updated": True,
@@ -834,6 +822,32 @@ class OrbitApi:
             return {"success": True, "updated": False, "message": "当前代码已是最新，无需更新"}
         except Exception as e:
             return {"success": False, "updated": False, "message": f"在线更新异常: {e}"}
+
+    @staticmethod
+    def _spawn_daemon_restart(delay_sec: float = 0.8):
+        """在独立脱离进程中平滑重启 Orbit 后台守护服务（供在线更新与局域网绑定切换复用）"""
+        repo_dir = Path(__file__).resolve().parent.parent
+        py_exe = sys.executable
+        restart_script = (
+            f"import time, subprocess; time.sleep({float(delay_sec):.2f}); "
+            f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}); "
+            "time.sleep(0.7); "
+            f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
+        )
+        popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+        if os.name == "nt":
+            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        else:
+            popen_kw["start_new_session"] = True
+        subprocess.Popen([py_exe, "-c", restart_script], **popen_kw)
+
+    def restart_orbit_daemon(self) -> dict:
+        """重启 Orbit 后台守护服务以立即生效端口/网卡绑定等底层配置"""
+        try:
+            self._spawn_daemon_restart(delay_sec=0.8)
+            return {"success": True, "message": "正在平滑重启 Orbit 后台服务（约 2 秒后恢复）..."}
+        except Exception as e:
+            return {"success": False, "message": f"重启后台服务异常: {e}"}
 
     def revoke_remote_sessions(self) -> dict:
         """轮换远程鉴权密钥，一键下线所有已登录远程设备"""

@@ -2566,6 +2566,8 @@ console.log('OK_EMBED');
             with patch("core.storage.get_canonical_config_file", return_value=Path(td) / "config.json"):
                 bd = StorageManager.get_storage_breakdown()
                 self.assertEqual(bd["remote_uploads_bytes"], 9)
+                self.assertEqual(bd["aux_temp_bytes"], bd["crashes_bytes"] + bd["brain_temp_bytes"] + bd["remote_uploads_bytes"])
+                self.assertEqual(bd["chromium_cache_bytes"] + bd["aux_temp_bytes"], bd["cleanable_bytes"])
                 rm_cnt, freed = StorageManager.cleanup_expired_remote_uploads(max_age_days=7.0)
                 self.assertEqual(rm_cnt, 1)
                 self.assertEqual(freed, 6)

@@ -927,7 +927,7 @@ async function loadStorageAnalysis() {
     if (res && res.success && res.data) {
       const d = res.data;
       if (cacheEl) cacheEl.textContent = d.chromium_cache_str || "0 MB";
-      if (logsEl) logsEl.textContent = d.brain_temp_str || "0 MB";
+      if (logsEl) logsEl.textContent = d.aux_temp_str || d.brain_temp_str || "0 MB";
       if (totalEl) totalEl.textContent = d.cleanable_total_str || "0 MB";
     }
   } catch (e) {
@@ -1655,6 +1655,9 @@ function setupEvents() {
   const btnRevokeSessions = document.getElementById('btn-revoke-remote-sessions');
   if (btnRevokeSessions) btnRevokeSessions.addEventListener('click', handleRevokeRemoteSessions);
 
+  const btnRestartDaemon = document.getElementById('btn-restart-orbit-daemon');
+  if (btnRestartDaemon) btnRestartDaemon.addEventListener('click', handleRestartOrbitDaemon);
+
   // 8. 磁盘深度瘦身
   const btnClean = document.getElementById('btn-clean-storage');
   if (btnClean) btnClean.addEventListener('click', handleCleanStorage);
@@ -1880,6 +1883,24 @@ async function handleRevokeRemoteSessions() {
     loadRemoteSecurityStatus();
   } catch (e) {
     showToast('下线操作异常: ' + e, 'error');
+  }
+}
+
+async function handleRestartOrbitDaemon() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.restart_orbit_daemon) return;
+  const btn = document.getElementById('btn-restart-orbit-daemon');
+  if (btn) { btn.disabled = true; btn.textContent = '重启中...'; }
+  try {
+    await handleAutoSaveConfig();
+    const res = await window.pywebview.api.restart_orbit_daemon();
+    showToast((res && res.message) || '正在重启服务...', res && res.success ? 'success' : 'error');
+    setTimeout(() => {
+      refreshRemoteTunnelStatusUI();
+      if (btn) { btn.disabled = false; btn.textContent = '重启服务'; }
+    }, 2600);
+  } catch (e) {
+    showToast('重启服务异常: ' + e, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = '重启服务'; }
   }
 }
 
@@ -3106,7 +3127,7 @@ async function handleCleanStorage() {
     const logsEl = document.getElementById('storage-logs-val');
     const totalEl = document.getElementById('storage-total-val');
     if (cacheEl) cacheEl.textContent = d.chromium_cache_str || "0 MB";
-    if (logsEl) logsEl.textContent = d.brain_temp_str || "0 MB";
+    if (logsEl) logsEl.textContent = d.aux_temp_str || d.brain_temp_str || "0 MB";
     if (totalEl) totalEl.textContent = d.cleanable_total_str || "0 MB";
   } else {
     loadStorageAnalysis();

@@ -368,7 +368,7 @@
                 <div class="storage-item-val" id="storage-cache-val">待分析</div>
               </div>
               <div class="storage-item">
-                <div class="storage-item-title">Language Server / 临时日志</div>
+                <div class="storage-item-title">临时日志 / 远程附件</div>
                 <div class="storage-item-val" id="storage-logs-val">待分析</div>
               </div>
               <div class="storage-item">
@@ -1088,7 +1088,8 @@
                 <div class="row-title">允许局域网 / Tailscale 直接访问</div>
                 <div class="row-desc">开启并重启 Orbit 服务后监听 0.0.0.0:49222，方便同一局域网或 Tailscale 设备直连；仅用 Cloudflare 公网隧道时无需开启</div>
               </div>
-              <div class="row-ctrl">
+              <div class="row-ctrl" style="display: flex; align-items: center; gap: 10px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-restart-orbit-daemon" title="重启 Orbit 后台服务使局域网监听切换立即生效">重启服务</button>
                 <label class="switch">
                   <input type="checkbox" id="remote-allow-lan">
                   <span class="slider"></span>
