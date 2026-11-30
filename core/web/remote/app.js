@@ -1,19 +1,31 @@
 (() => {
+  const READ_KEY = 'orbit_remote_read_mtimes_v1';
+  let readMtimes = {};
+  try { readMtimes = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch (_) {}
+
   const state = {
     conversations: [],
     projects: [],
     models: [],
     selectedModel: '',
     selectedModelLabel: '',
+    selectedProjectId: '',
+    selectedProjectName: '默认项目',
     pendingAttachments: [],
     collapsedProjects: new Set(),
     isNewChatMode: false,
     activeConvId: '',
     activeConvTitle: '',
-    activeConvProj: '',
     maxStep: -1,
+    earliestStep: null,
+    hasMore: false,
     isRunning: false,
-    pollTimer: null,
+    loadedMessages: [],
+    pollConvTimer: null,
+    pollMsgTimer: null,
+    pollOverviewTimer: null,
+    deferredPwaPrompt: null,
+    lanChecked: false,
   };
 
   function $(id) { return document.getElementById(id); }
@@ -24,6 +36,32 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function saveReadMtimes() {
+    try { localStorage.setItem(READ_KEY, JSON.stringify(readMtimes)); } catch (_) {}
+  }
+
+  function markConvRead(convId, mtime) {
+    if (!convId) return;
+    const val = Math.max(Number(mtime || 0), Math.floor(Date.now() / 1000));
+    readMtimes[convId] = val;
+    saveReadMtimes();
+  }
+
+  function formatRelTime(mtimeSec, updatedIso) {
+    let ts = Number(mtimeSec || 0);
+    if (!ts && updatedIso) {
+      const parsed = Date.parse(updatedIso);
+      if (!isNaN(parsed)) ts = Math.floor(parsed / 1000);
+    }
+    if (!ts) return '';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}d`;
+    return `${Math.floor(diff / (86400 * 30))}mo`;
   }
 
   function renderMarkdown(raw) {
@@ -74,7 +112,7 @@
     el.className = `toast-item ${type}`;
     el.textContent = msg;
     box.appendChild(el);
-    setTimeout(() => el.remove(), 2800);
+    setTimeout(() => el.remove(), 3000);
   }
 
   async function api(url, opts = {}) {
@@ -90,8 +128,15 @@
     return resp.json();
   }
 
+  function clearTimers() {
+    if (state.pollConvTimer) clearInterval(state.pollConvTimer);
+    if (state.pollMsgTimer) clearInterval(state.pollMsgTimer);
+    if (state.pollOverviewTimer) clearInterval(state.pollOverviewTimer);
+    state.pollConvTimer = state.pollMsgTimer = state.pollOverviewTimer = null;
+  }
+
   function showLogin(subMsg) {
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    clearTimers();
     $('app-view').style.display = 'none';
     $('login-view').style.display = 'flex';
     if (subMsg) $('login-subtitle').textContent = subMsg;
@@ -105,19 +150,27 @@
     loadModels();
     loadProjects();
     refreshConversations(true);
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(() => {
-      refreshOverview();
-      refreshConversations(false);
+    clearTimers();
+    state.pollMsgTimer = setInterval(() => {
       if (!state.isNewChatMode && state.activeConvId) {
-        fetchMessages(state.activeConvId, false);
+        fetchMessages(state.activeConvId, 'incremental');
       }
-    }, 3000);
+    }, 2200);
+    state.pollConvTimer = setInterval(() => refreshConversations(false), 5000);
+    state.pollOverviewTimer = setInterval(() => refreshOverview(), 15000);
   }
 
   function closeDrawer() {
     $('sidebar').classList.remove('open');
     $('drawer-backdrop').classList.remove('open');
+  }
+
+  function closeAllDropdowns() {
+    document.querySelectorAll('.custom-dropdown.open').forEach(d => {
+      d.classList.remove('open');
+      const btn = d.querySelector('.dropdown-trigger');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    });
   }
 
   function syncComposerButtons(isRunning) {
@@ -140,27 +193,81 @@
     }
   }
 
+  // 自定义模型下拉渲染
+  function renderModelDropdown() {
+    const menu = $('model-dropdown-menu');
+    const lbl = $('model-dropdown-label');
+    if (lbl) lbl.textContent = state.selectedModelLabel || '选择模型';
+    if (!menu) return;
+    menu.innerHTML = state.models.map(m => {
+      const sel = m.id === state.selectedModel;
+      return `
+        <button type="button" class="dropdown-item ${sel ? 'selected' : ''}" data-model-id="${esc(m.id)}">
+          <span>${esc(m.label)}</span>
+          ${sel ? '<span class="dropdown-check">✓</span>' : ''}
+        </button>
+      `;
+    }).join('');
+    menu.querySelectorAll('.dropdown-item').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const mid = btn.getAttribute('data-model-id');
+        const found = state.models.find(x => x.id === mid);
+        state.selectedModel = mid;
+        state.selectedModelLabel = found ? found.label : mid;
+        renderModelDropdown();
+        closeAllDropdowns();
+        try {
+          const res = await api('/api/remote/switch_model', {
+            method: 'POST',
+            body: JSON.stringify({ id: state.selectedModel, label: state.selectedModelLabel }),
+          });
+          toast((res && res.message) || `已切换模型：${state.selectedModelLabel}`);
+        } catch (_) {}
+      });
+    });
+  }
+
+  function renderProjectDropdown() {
+    const menu = $('project-dropdown-menu');
+    const lbl = $('project-dropdown-label');
+    if (lbl) lbl.textContent = state.selectedProjectName || '默认项目';
+    if (!menu) return;
+    const list = [{ id: '', name: '默认项目' }, ...state.projects];
+    menu.innerHTML = list.map(p => {
+      const sel = p.id === state.selectedProjectId;
+      return `
+        <button type="button" class="dropdown-item ${sel ? 'selected' : ''}" data-proj-id="${esc(p.id)}" data-proj-name="${esc(p.name)}">
+          <span>${esc(p.name)}</span>
+          ${sel ? '<span class="dropdown-check">✓</span>' : ''}
+        </button>
+      `;
+    }).join('');
+    menu.querySelectorAll('.dropdown-item').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.selectedProjectId = btn.getAttribute('data-proj-id') || '';
+        state.selectedProjectName = btn.getAttribute('data-proj-name') || '默认项目';
+        renderProjectDropdown();
+        closeAllDropdowns();
+      });
+    });
+  }
+
   async function loadModels() {
     try {
       const res = await api('/api/remote/models');
       if (!res || !res.success || !Array.isArray(res.models)) return;
       state.models = res.models;
-      const sel = $('remote-model-select');
-      if (!sel) return;
-      sel.innerHTML = state.models.map(m => {
-        return `<option value="${esc(m.id)}">${esc(m.label)}</option>`;
-      }).join('');
       const preferred = (state.selectedModel && state.models.some(m => m.id === state.selectedModel))
         ? state.selectedModel
         : (res.default_model_id && state.models.some(m => m.id === res.default_model_id)
           ? res.default_model_id
           : (state.models[0] ? state.models[0].id : ''));
       if (preferred) {
-        sel.value = preferred;
         state.selectedModel = preferred;
         const found = state.models.find(m => m.id === preferred);
         state.selectedModelLabel = found ? found.label : preferred;
       }
+      renderModelDropdown();
     } catch (_) {}
   }
 
@@ -169,14 +276,35 @@
       const res = await api('/api/remote/projects');
       if (!res || !res.success || !Array.isArray(res.projects)) return;
       state.projects = res.projects;
-      const sel = $('new-chat-project-select');
-      if (!sel) return;
-      const opts = ['<option value="">默认项目</option>'];
-      state.projects.forEach(p => {
-        opts.push(`<option value="${esc(p.id)}">${esc(p.name)}</option>`);
-      });
-      sel.innerHTML = opts.join('');
+      renderProjectDropdown();
     } catch (_) {}
+  }
+
+  // 公网访问时自动探测同局域网是否直连可达
+  function maybeProbeLan(tunnelInfo) {
+    if (state.lanChecked || !tunnelInfo || !tunnelInfo.lan_url) return;
+    state.lanChecked = true;
+    const host = window.location.hostname;
+    if (host === '127.0.0.1' || host === 'localhost' || host.startsWith('192.168.') || host.startsWith('10.') || host.startsWith('100.')) {
+      return;
+    }
+    const lanBase = tunnelInfo.lan_url.replace(/\/remote\/?$/, '');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    fetch(`${lanBase}/api/remote/auth_status`, { mode: 'no-cors', signal: ctrl.signal })
+      .then(() => {
+        clearTimeout(timer);
+        const banner = $('lan-switch-banner');
+        const btn = $('btn-switch-lan');
+        if (banner && btn) {
+          banner.style.display = 'flex';
+          btn.onclick = () => {
+            const q = state.activeConvId ? `?conv=${encodeURIComponent(state.activeConvId)}` : '';
+            window.location.href = `${tunnelInfo.lan_url.replace(/\/$/, '')}/${q}`;
+          };
+        }
+      })
+      .catch(() => clearTimeout(timer));
   }
 
   async function refreshOverview() {
@@ -191,6 +319,7 @@
         $('acc-email').textContent = '无活跃账号';
         $('acc-quota-text').textContent = `账号池 ${ov.total_accounts}`;
       }
+      maybeProbeLan(ov.tunnel);
     } catch (_) {}
   }
 
@@ -199,9 +328,21 @@
       const res = await api('/api/remote/conversations');
       if (!res || !res.success) return;
       state.conversations = res.conversations || [];
+
+      // 若当前正打开某会话，刷新其已读时间戳
+      if (state.activeConvId) {
+        const cur = state.conversations.find(c => c.id === state.activeConvId);
+        if (cur && !cur.is_running && cur.mtime) {
+          markConvRead(cur.id, cur.mtime);
+        }
+      }
+
       renderConvList();
       if (autoSelect && !state.isNewChatMode && !state.activeConvId && state.conversations.length > 0) {
-        selectConversation(state.conversations[0]);
+        const params = new URLSearchParams(window.location.search);
+        const deepConvId = params.get('conv');
+        const target = (deepConvId && state.conversations.find(c => c.id === deepConvId)) || state.conversations[0];
+        selectConversation(target);
       }
     } catch (_) {}
   }
@@ -231,12 +372,20 @@
             <span class="project-name" title="${esc(projName)}">${esc(projName)}</span>
           </button>
           <div class="project-group-items">
-            ${items.map(c => `
-              <button type="button" class="conv-item ${(!state.isNewChatMode && c.id === state.activeConvId) ? 'active' : ''}" data-id="${esc(c.id)}">
-                <span class="conv-dot ${c.is_running ? 'running' : ''}"></span>
-                <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
-              </button>
-            `).join('')}
+            ${items.map(c => {
+              const isAct = (!state.isNewChatMode && c.id === state.activeConvId);
+              const lastRead = Number(readMtimes[c.id] || 0);
+              const isUnreadDone = !c.is_running && !isAct && Number(c.mtime || 0) > lastRead;
+              const dotCls = c.is_running ? 'running' : (isUnreadDone ? 'unread' : '');
+              const relTime = formatRelTime(c.mtime, c.updated_at);
+              return `
+                <button type="button" class="conv-item ${isAct ? 'active' : ''}" data-id="${esc(c.id)}">
+                  <span class="conv-dot ${dotCls}"></span>
+                  <span class="conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+                  ${relTime ? `<span class="conv-time">${esc(relTime)}</span>` : ''}
+                </button>
+              `;
+            }).join('')}
           </div>
         </div>
       `);
@@ -261,23 +410,57 @@
     });
   }
 
+  // 渲染对话左侧快速历史跳转条
+  function renderHistoryRail() {
+    const rail = $('history-rail');
+    if (!rail) return;
+    if (state.isNewChatMode) {
+      rail.innerHTML = '';
+      return;
+    }
+    const userMsgs = state.loadedMessages.filter(m => m.role === 'user');
+    if (userMsgs.length <= 1) {
+      rail.innerHTML = '';
+      return;
+    }
+    rail.innerHTML = userMsgs.map((m, idx) => {
+      const preview = (m.text || '').replace(/\s+/g, ' ').slice(0, 42);
+      return `
+        <button type="button" class="rail-node" data-jump-step="${m.step}" aria-label="跳转到第 ${idx + 1} 条提问">
+          <span class="rail-tooltip">${esc(preview)}</span>
+        </button>
+      `;
+    }).join('');
+    rail.querySelectorAll('.rail-node').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const step = btn.getAttribute('data-jump-step');
+        const target = document.getElementById(`msg-step-${step}`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          rail.querySelectorAll('.rail-node').forEach(n => n.classList.remove('active'));
+          btn.classList.add('active');
+        }
+      });
+    });
+  }
+
   function enterNewChatMode() {
     state.isNewChatMode = true;
     state.activeConvId = '';
     state.activeConvTitle = '';
     state.isRunning = false;
+    state.loadedMessages = [];
     $('active-conv-title').textContent = '新建对话';
-    const projEl = $('active-conv-proj');
-    if (projEl) projEl.style.display = 'none';
-    const projSel = $('new-chat-project-select');
-    if (projSel) projSel.style.display = 'inline-block';
+    const projWrap = $('project-dropdown');
+    if (projWrap) projWrap.style.display = 'inline-block';
 
     $('messages-inner').innerHTML = `
       <div class="new-chat-welcome">
         <h2>有什么可以帮你的？</h2>
-        <p>选择模型与项目，输入指令或上传附件即可直接发起新对话</p>
+        <p>选择模型与项目，输入指令或上传附件即可发起新对话</p>
       </div>
     `;
+    renderHistoryRail();
     syncComposerButtons(false);
     renderConvList();
     closeDrawer();
@@ -304,71 +487,125 @@
     syncComposerButtons(isRunning);
   }
 
+  function createMessageNode(m) {
+    const row = document.createElement('div');
+    row.className = `msg-row ${m.role}`;
+    row.id = `msg-step-${m.step}`;
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-bubble';
+    if (m.role === 'assistant') {
+      bubble.innerHTML = renderMarkdown(m.text);
+    } else {
+      bubble.textContent = m.text || '';
+    }
+    row.appendChild(bubble);
+    return row;
+  }
+
   function selectConversation(conv) {
     state.isNewChatMode = false;
     state.activeConvId = conv.id;
     state.activeConvTitle = conv.title;
-    state.activeConvProj = conv.project_name || '';
     state.maxStep = -1;
+    state.earliestStep = null;
+    state.hasMore = false;
+    state.loadedMessages = [];
     state.isRunning = Boolean(conv.is_running);
 
+    markConvRead(conv.id, conv.mtime);
     $('active-conv-title').textContent = conv.title;
-    const projEl = $('active-conv-proj');
-    if (projEl) {
-      projEl.textContent = state.activeConvProj;
-      projEl.style.display = state.activeConvProj ? 'inline-block' : 'none';
-    }
-    const projSel = $('new-chat-project-select');
-    if (projSel) projSel.style.display = 'none';
+    const projWrap = $('project-dropdown');
+    if (projWrap) projWrap.style.display = 'none';
 
     $('messages-inner').innerHTML = '<div class="empty-hint">加载中...</div>';
+    renderHistoryRail();
     renderConvList();
-    fetchMessages(conv.id, true);
+    fetchMessages(conv.id, 'reset');
   }
 
-  async function fetchMessages(convId, reset) {
+  function renderLoadMoreButton() {
+    const inner = $('messages-inner');
+    if (!inner) return;
+    const old = document.getElementById('btn-load-more-msgs');
+    if (old) old.remove();
+    if (state.hasMore && state.earliestStep !== null) {
+      const btn = document.createElement('button');
+      btn.id = 'btn-load-more-msgs';
+      btn.type = 'button';
+      btn.className = 'load-more-btn';
+      btn.textContent = '加载更早的消息';
+      btn.addEventListener('click', () => fetchMessages(state.activeConvId, 'older'));
+      inner.insertBefore(btn, inner.firstChild);
+    }
+  }
+
+  async function fetchMessages(convId, mode = 'incremental') {
     try {
-      const after = reset ? -1 : state.maxStep;
-      const res = await api(`/api/remote/messages?conv_id=${encodeURIComponent(convId)}&after_step=${after}`);
+      let url = `/api/remote/messages?conv_id=${encodeURIComponent(convId)}&limit=24`;
+      if (mode === 'incremental') {
+        url += `&after_step=${state.maxStep}`;
+      } else if (mode === 'older' && state.earliestStep !== null) {
+        url += `&after_step=-1&before_step=${state.earliestStep}`;
+      } else {
+        url += `&after_step=-1`;
+      }
+
+      const res = await api(url);
       if (!res || !res.success || state.isNewChatMode || convId !== state.activeConvId) return;
+
       const pane = $('messages-pane');
       const inner = $('messages-inner');
       const msgs = (res.messages || []).filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'error');
       const atBottom = (pane.scrollHeight - pane.scrollTop - pane.clientHeight) < 90;
 
-      if (reset) {
+      if (mode === 'reset') {
         inner.innerHTML = '';
+        state.loadedMessages = msgs;
+        state.hasMore = Boolean(res.has_more);
+        state.earliestStep = res.earliest_step ?? (msgs.length ? msgs[0].step : null);
         if (!msgs.length && !res.is_running) {
           inner.innerHTML = '<div class="empty-hint">暂无消息</div>';
+        } else {
+          renderLoadMoreButton();
+          msgs.forEach(m => inner.appendChild(createMessageNode(m)));
         }
-      }
-
-      if (msgs.length) {
+      } else if (mode === 'older') {
+        const prevHeight = pane.scrollHeight;
+        state.hasMore = Boolean(res.has_more);
+        if (msgs.length) {
+          state.earliestStep = res.earliest_step ?? msgs[0].step;
+          state.loadedMessages = [...msgs, ...state.loadedMessages];
+          const oldBtn = document.getElementById('btn-load-more-msgs');
+          if (oldBtn) oldBtn.remove();
+          const firstChild = inner.firstChild;
+          msgs.forEach(m => inner.insertBefore(createMessageNode(m), firstChild));
+        }
+        renderLoadMoreButton();
+        pane.scrollTop = pane.scrollHeight - prevHeight;
+      } else if (msgs.length) {
         const emptyEl = inner.querySelector('.empty-hint');
         if (emptyEl) emptyEl.remove();
         msgs.forEach(m => {
-          const row = document.createElement('div');
-          row.className = `msg-row ${m.role}`;
-          const bubble = document.createElement('div');
-          bubble.className = 'msg-bubble';
-          if (m.role === 'assistant') {
-            bubble.innerHTML = renderMarkdown(m.text);
-          } else {
-            bubble.textContent = m.text || '';
+          if (!state.loadedMessages.some(x => x.step === m.step)) {
+            state.loadedMessages.push(m);
+            inner.appendChild(createMessageNode(m));
           }
-          row.appendChild(bubble);
-          inner.appendChild(row);
         });
       }
 
       state.isRunning = Boolean(res.is_running);
       updateRunningIndicator(state.isRunning);
-      if (reset || (msgs.length && atBottom)) {
+      renderHistoryRail();
+
+      if (mode === 'reset' || (mode === 'incremental' && msgs.length && atBottom)) {
         pane.scrollTop = pane.scrollHeight;
       }
 
       if (typeof res.max_step === 'number' && res.max_step > state.maxStep) {
         state.maxStep = res.max_step;
+      }
+      if (!state.isRunning) {
+        markConvRead(convId, Math.floor(Date.now() / 1000));
       }
     } catch (_) {}
   }
@@ -427,7 +664,7 @@
         } else {
           toast((res && res.message) || `上传 ${file.name} 失败`, 'err');
         }
-      } catch (e) {
+      } catch (_) {
         toast(`上传 ${file.name} 异常`, 'err');
       }
     }
@@ -446,13 +683,11 @@
 
     try {
       if (state.isNewChatMode || !state.activeConvId) {
-        const projSel = $('new-chat-project-select');
-        const projectId = projSel ? projSel.value : '';
         const res = await api('/api/remote/new_chat', {
           method: 'POST',
           body: JSON.stringify({
             prompt: text,
-            project_id: projectId,
+            project_id: state.selectedProjectId,
             model: state.selectedModel,
             attachments: atts,
           }),
@@ -466,8 +701,9 @@
           const created = state.conversations.find(c => c.id === res.conversation_id) || {
             id: res.conversation_id,
             title: res.title || '新对话',
-            project_name: projSel && projSel.selectedIndex > 0 ? projSel.options[projSel.selectedIndex].text : '默认工程',
+            project_name: state.selectedProjectName || '默认工程',
             is_running: true,
+            mtime: Math.floor(Date.now() / 1000),
           };
           selectConversation(created);
         } else {
@@ -478,7 +714,9 @@
           method: 'POST',
           body: JSON.stringify({
             text,
+            conv_id: state.activeConvId,
             conv_title: state.activeConvTitle,
+            model: state.selectedModel,
             attachments: atts,
           }),
         });
@@ -486,10 +724,12 @@
           input.value = '';
           state.pendingAttachments = [];
           renderAttachments();
+          state.isRunning = true;
+          updateRunningIndicator(true);
           toast('已发送');
           setTimeout(() => {
-            if (state.activeConvId) fetchMessages(state.activeConvId, false);
-          }, 1200);
+            if (state.activeConvId) fetchMessages(state.activeConvId, 'incremental');
+          }, 900);
         } else {
           toast((res && res.message) || '发送失败', 'err');
         }
@@ -501,18 +741,18 @@
     }
   }
 
-  async function triggerAction(action) {
+  async function triggerStop() {
     try {
       const res = await api('/api/remote/action', {
         method: 'POST',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action: 'stop', conv_id: state.activeConvId }),
       });
-      toast((res && res.message) || (res.success ? '已执行' : '操作失败'), res && res.success ? 'ok' : 'err');
+      toast((res && res.message) || (res.success ? '已停止' : '停止失败'), res && res.success ? 'ok' : 'err');
       setTimeout(() => {
-        if (state.activeConvId) fetchMessages(state.activeConvId, false);
-      }, 900);
+        if (state.activeConvId) fetchMessages(state.activeConvId, 'incremental');
+      }, 700);
     } catch (_) {
-      toast('操作异常', 'err');
+      toast('停止操作异常', 'err');
     }
   }
 
@@ -550,46 +790,85 @@
   $('btn-upload-file').addEventListener('click', () => $('input-remote-file').click());
   $('input-remote-file').addEventListener('change', handleFileSelect);
 
-  $('remote-model-select').addEventListener('change', async (e) => {
-    const sel = e.target;
-    state.selectedModel = sel.value;
-    state.selectedModelLabel = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : sel.value;
-    try {
-      const res = await api('/api/remote/switch_model', {
-        method: 'POST',
-        body: JSON.stringify({ id: state.selectedModel, label: state.selectedModelLabel }),
-      });
-      toast((res && res.message) || `已切换模型：${state.selectedModelLabel}`);
-    } catch (_) {}
-  });
-
-  $('btn-stop').addEventListener('click', () => triggerAction('stop'));
-  $('btn-new-chat').addEventListener('click', enterNewChatMode);
-  if ($('btn-new-chat-mobile')) {
-    $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
+  // 自定义下拉开关
+  function bindDropdown(wrapperId, btnId) {
+    const wrap = $(wrapperId);
+    const btn = $(btnId);
+    if (!wrap || !btn) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const wasOpen = wrap.classList.contains('open');
+      closeAllDropdowns();
+      if (!wasOpen) {
+        wrap.classList.add('open');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+    });
   }
-  $('btn-manual-refresh').addEventListener('click', () => {
-    refreshOverview();
-    refreshConversations(false);
-    if (!state.isNewChatMode && state.activeConvId) fetchMessages(state.activeConvId, false);
-    toast('已刷新');
-  });
+  bindDropdown('model-dropdown', 'model-dropdown-btn');
+  bindDropdown('project-dropdown', 'project-dropdown-btn');
+  document.addEventListener('click', closeAllDropdowns);
+
+  $('btn-stop').addEventListener('click', triggerStop);
+  $('btn-new-chat').addEventListener('click', enterNewChatMode);
+  if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
+
+  // 切换账号：清晰展示切换中状态与结果反馈
   $('btn-switch-acc').addEventListener('click', async () => {
+    const btn = $('btn-switch-acc');
+    const lbl = $('switch-acc-label');
+    if (btn) btn.disabled = true;
+    if (lbl) lbl.textContent = '切换中...';
+    toast('正在无感热切换至健康备用账号...', 'ok');
     try {
       const res = await api('/api/remote/switch_account', { method: 'POST', body: '{}' });
-      toast((res && res.message) || '切号完成', res && res.success ? 'ok' : 'err');
-      refreshOverview();
-    } catch (_) {}
+      if (res && res.success) {
+        toast(res.email ? `切换成功：已切换至 ${res.email}` : (res.message || '账号切换成功'), 'ok');
+        await refreshOverview();
+      } else {
+        toast((res && res.message) || '切换账号失败：无可用健康备用账号', 'err');
+      }
+    } catch (e) {
+      toast('切换账号异常: ' + e.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+      if (lbl) lbl.textContent = '切号';
+    }
   });
+
   $('btn-logout').addEventListener('click', async () => {
     await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin' });
-    showLogin('已退出登录');
+    showLogin('已退出 Antigravity Orbit 远程控制台');
   });
+
   $('btn-open-drawer').addEventListener('click', () => {
     $('sidebar').classList.add('open');
     $('drawer-backdrop').classList.add('open');
   });
   $('drawer-backdrop').addEventListener('click', closeDrawer);
+  if ($('btn-dismiss-lan')) {
+    $('btn-dismiss-lan').addEventListener('click', () => { $('lan-switch-banner').style.display = 'none'; });
+  }
+
+  // PWA Service Worker 注册与桌面安装引导
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/remote/sw.js', { scope: '/remote/' }).catch(() => {});
+  }
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    state.deferredPwaPrompt = e;
+    const btn = $('btn-install-pwa');
+    if (btn) btn.style.display = 'flex';
+  });
+  if ($('btn-install-pwa')) {
+    $('btn-install-pwa').addEventListener('click', async () => {
+      if (!state.deferredPwaPrompt) return;
+      state.deferredPwaPrompt.prompt();
+      await state.deferredPwaPrompt.userChoice;
+      state.deferredPwaPrompt = null;
+      $('btn-install-pwa').style.display = 'none';
+    });
+  }
 
   checkAuth();
 })();

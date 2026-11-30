@@ -196,11 +196,21 @@ class SingleInstanceLock:
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]
+                                before_s = (qs.get("before_step") or [""])[0]
+                                limit_s = (qs.get("limit") or ["24"])[0]
                                 try:
                                     after_step = int(after_s)
                                 except Exception:
                                     after_step = -1
-                                self._send_json(200, RemoteController.get_conversation_messages(cid, after_step=after_step))
+                                try:
+                                    before_step = int(before_s) if before_s.strip() else None
+                                except Exception:
+                                    before_step = None
+                                try:
+                                    limit_n = int(limit_s)
+                                except Exception:
+                                    limit_n = 24
+                                self._send_json(200, RemoteController.get_conversation_messages(cid, after_step=after_step, max_messages=limit_n, before_step=before_step))
                                 return
                             if req_path == "/api/remote/screenshot":
                                 self._send_json(200, RemoteController.capture_screenshot_via_cdp())
@@ -300,9 +310,11 @@ class SingleInstanceLock:
                                 req_json = json.loads(raw_body) if raw_body.strip() else {}
                                 from core.remote_control import RemoteController
                                 if req_path == "/api/remote/send":
-                                    res = RemoteController.send_message_via_cdp(
+                                    res = RemoteController.send_message(
                                         req_json.get("text", ""),
+                                        conv_id=req_json.get("conv_id", ""),
                                         conv_title=req_json.get("conv_title", ""),
+                                        model=req_json.get("model", ""),
                                         attachments=req_json.get("attachments"),
                                     )
                                     self._send_json(200, res)
@@ -330,7 +342,11 @@ class SingleInstanceLock:
                                     self._send_json(200, res)
                                     return
                                 if req_path == "/api/remote/action":
-                                    res = RemoteController.trigger_action_via_cdp(req_json.get("action", ""))
+                                    act = str(req_json.get("action") or "").strip().lower()
+                                    if act == "stop":
+                                        res = RemoteController.cancel_conversation(req_json.get("conv_id", ""))
+                                    else:
+                                        res = RemoteController.trigger_action_via_cdp(act)
                                     self._send_json(200, res)
                                     return
                                 if req_path == "/api/remote/switch_account":

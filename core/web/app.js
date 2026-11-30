@@ -762,6 +762,12 @@ function renderConfigForm() {
   setInput('custom-max-retries', custom.max_retry_count || cfg.max_retry_count || 3);
   setCheckbox('custom-notify-quota', Boolean(cfg.notify_on_quota_exhausted || custom.notify_on_quota_exhausted));
   setCheckbox('custom-skip-notify-foreground', Boolean(custom.skip_notify_when_foreground));
+  setCheckbox('custom-notify-hide-content', Boolean(custom.notify_hide_content));
+  setInput('custom-notify-max-chars', custom.notify_max_summary_chars !== undefined ? custom.notify_max_summary_chars : 300);
+  const rowMaxChars = document.getElementById('row-notify-max-chars');
+  if (rowMaxChars) {
+    rowMaxChars.style.display = custom.notify_hide_content ? 'none' : 'flex';
+  }
   setCheckbox('custom-auto-switch-quota', custom.auto_switch_on_low_quota !== false);
   setSelect('custom-auto-switch-threshold', String(custom.low_quota_threshold_pct !== undefined ? custom.low_quota_threshold_pct : 10));
   const rowThresh = document.getElementById('row-auto-switch-threshold');
@@ -1253,6 +1259,9 @@ function gatherCurrentConfig(isExplicitPerf = false) {
       cfg.notify_on_quota_exhausted = notifyQuota;
       cfg.customization.notify_on_quota_exhausted = notifyQuota;
       cfg.customization.skip_notify_when_foreground = getCheckbox('custom-skip-notify-foreground');
+      cfg.customization.notify_hide_content = getCheckbox('custom-notify-hide-content');
+      const rawMaxChars = parseInt(getInput('custom-notify-max-chars'));
+      cfg.customization.notify_max_summary_chars = isNaN(rawMaxChars) ? 300 : Math.max(0, rawMaxChars);
       cfg.customization.auto_switch_on_low_quota = getCheckbox('custom-auto-switch-quota');
       cfg.customization.low_quota_threshold_pct = parseInt(getSelect('custom-auto-switch-threshold')) || cfg.customization.low_quota_threshold_pct || 10;
     }
@@ -1356,7 +1365,7 @@ function setupEvents() {
   const autoSaveChecks = [
     'custom-prune-skills',
     'custom-proxy-enabled', 'custom-proxy-type',
-    'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground',
+    'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground', 'custom-notify-hide-content',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
     'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled',
     'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
@@ -1376,12 +1385,18 @@ function setupEvents() {
             rowThresh.style.display = el.checked ? 'flex' : 'none';
           }
         }
+        if (id === 'custom-notify-hide-content') {
+          const rowMax = document.getElementById('row-notify-max-chars');
+          if (rowMax) {
+            rowMax.style.display = el.checked ? 'none' : 'flex';
+          }
+        }
       });
     }
   });
 
   const autoSaveTexts = [
-    'custom-proxy-host', 'custom-proxy-port', 'custom-proxy-bypass', 'custom-max-retries',
+    'custom-proxy-host', 'custom-proxy-port', 'custom-proxy-bypass', 'custom-max-retries', 'custom-notify-max-chars',
     'tg-bot-token', 'tg-chat-id', 'tg-proxy', 'feishu-webhook', 'wecom-webhook',
     'remote-access-password'
   ];
@@ -1625,9 +1640,43 @@ function setupEvents() {
   }
   if (btnCopyRemoteUrl) {
     btnCopyRemoteUrl.addEventListener('click', () => {
-      const val = getInput('remote-tunnel-url-input');
-      if (!val) return;
-      navigator.clipboard.writeText(val).then(() => showToast('远程访问链接已复制到剪贴板', 'success')).catch(() => {});
+      const inputEl = document.getElementById('remote-tunnel-url-input');
+      const val = (inputEl ? inputEl.value : '').trim();
+      if (!val) {
+        showToast('暂无可复制的远程链接', 'warning');
+        return;
+      }
+      const fallbackCopy = () => {
+        try {
+          if (inputEl) {
+            inputEl.focus();
+            inputEl.select();
+            inputEl.setSelectionRange(0, val.length);
+          }
+          const ok = document.execCommand('copy');
+          if (ok) {
+            showToast('远程访问链接已复制到剪贴板', 'success');
+            return true;
+          }
+        } catch (_) {}
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok2 = false;
+        try { ok2 = document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        showToast(ok2 ? '远程访问链接已复制到剪贴板' : '复制失败，请手动选中复制', ok2 ? 'success' : 'warning');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val)
+          .then(() => showToast('远程访问链接已复制到剪贴板', 'success'))
+          .catch(() => fallbackCopy());
+      } else {
+        fallbackCopy();
+      }
     });
   }
 }

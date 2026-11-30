@@ -693,6 +693,30 @@
 
             <div class="setting-row">
               <div class="row-info">
+                <div class="row-title">通知中隐藏对话内容</div>
+                <div class="row-desc">开启后推送通知仅包含工程名、状态、本轮统计与远程直达链接，不暴露具体对话正文</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="custom-notify-hide-content">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-notify-max-chars">
+              <div class="row-info">
+                <div class="row-title">通知正文最大截取字符数</div>
+                <div class="row-desc">控制推送通知中最多展示多少个对话字符，避免长文本刷屏（填 0 表示不额外截断）</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; align-items: center; gap: 8px;">
+                <input type="number" class="input-clean" id="custom-notify-max-chars" min="0" max="2000" step="50" style="width: 84px;">
+                <span style="font-size: 12px; color: var(--text-dim);">字 (默认: 300)</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
                 <div class="row-title">低额度自动免重启热切换</div>
                 <div class="row-desc">额度低于阈值或触发 429 限额时，自动无感热切换至账号池中健康账号接力，保护正在执行的任务</div>
               </div>

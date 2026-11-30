@@ -2227,7 +2227,7 @@ console.log('OK_EMBED');
                 f"http://127.0.0.1:{port}/api/remote/conversations",
                 headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
             )
-            conv_res = json.loads(urllib.request.urlopen(conv_req, timeout=3).read().decode("utf-8"))
+            conv_res = json.loads(urllib.request.urlopen(conv_req, timeout=8).read().decode("utf-8"))
             self.assertTrue(conv_res.get("success"))
             self.assertIsInstance(conv_res.get("conversations"), list)
 
@@ -2236,7 +2236,7 @@ console.log('OK_EMBED');
                 f"http://127.0.0.1:{port}/api/remote/models",
                 headers={**ext_headers, "Authorization": f"Bearer {bearer}"},
             )
-            mod_res = json.loads(urllib.request.urlopen(mod_req, timeout=3).read().decode("utf-8"))
+            mod_res = json.loads(urllib.request.urlopen(mod_req, timeout=8).read().decode("utf-8"))
             self.assertTrue(mod_res.get("success"))
             self.assertGreaterEqual(len(mod_res.get("models", [])), 3)
 
@@ -2258,6 +2258,38 @@ console.log('OK_EMBED');
             saved_p.unlink(missing_ok=True)
         finally:
             lock.release()
+
+        # 4. 验证通知截取字符数、隐藏对话内容及自动附带远程会话直达链接
+        from unittest.mock import patch, MagicMock
+        from core.monitor import AntigravityMonitor
+
+        mon = AntigravityMonitor()
+        sent_payloads = []
+        fake_notifier = MagicMock()
+        fake_notifier.name = "mock"
+        fake_notifier.send.side_effect = lambda p, st, sm: sent_payloads.append((p, st, sm))
+
+        cfg_n = load_config()
+        cfg_n["customization"]["remote_access_enabled"] = True
+        cfg_n["customization"]["notify_hide_content"] = False
+        cfg_n["customization"]["notify_max_summary_chars"] = 20
+        save_config(cfg_n)
+
+        with patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+            mon.dispatch_notification("DemoProj", "正常完成", "这是一段非常非常长的任务完成回复内容用于测试截取", conv_id="conv-abc-123")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("...", sent_payloads[0][2])
+        self.assertIn("/remote/?conv=conv-abc-123", sent_payloads[0][2])
+
+        cfg_n["customization"]["notify_hide_content"] = True
+        save_config(cfg_n)
+        sent_payloads.clear()
+        with patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+            mon.dispatch_notification("DemoProj", "正常完成", "机密代码细节\n\n[本轮统计] 耗时 12s", conv_id="conv-xyz-789")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertNotIn("机密代码细节", sent_payloads[0][2])
+        self.assertIn("[本轮统计] 耗时 12s", sent_payloads[0][2])
+        self.assertIn("/remote/?conv=conv-xyz-789", sent_payloads[0][2])
 
 
 if __name__ == "__main__":

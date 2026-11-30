@@ -325,8 +325,33 @@ class AntigravityMonitor:
             save_state(self.state)
             Logger.log(f"初始化完毕，已记录 {count} 个历史会话的基准进度。")
 
-    def dispatch_notification(self, proj_display: str, status: str, summary: str):
+    def dispatch_notification(self, proj_display: str, status: str, summary: str, conv_id: str = ""):
         self.config = load_config()
+        custom_cfg = self.config.get("customization", {})
+
+        # 按通知隐私与截断设置处理正文内容
+        hide_content = bool(custom_cfg.get("notify_hide_content", False))
+        try:
+            max_chars = int(custom_cfg.get("notify_max_summary_chars", 300))
+        except Exception:
+            max_chars = 300
+
+        if hide_content:
+            # 若末尾附带 [本轮统计]，保留统计行但不暴露对话正文
+            stats_match = re.search(r"(\[本轮统计\][^\n]*)", str(summary or ""))
+            summary = stats_match.group(1) if stats_match else "（已开启隐藏对话内容）"
+        elif max_chars > 0 and len(str(summary or "")) > max_chars:
+            summary = str(summary)[:max_chars].rstrip() + "..."
+
+        # 若开启了远程网页控制，附带该任务会话的直达链接
+        if conv_id and custom_cfg.get("remote_access_enabled", False):
+            try:
+                from core.remote_control import RemoteController
+                remote_url = RemoteController.get_remote_conv_url(conv_id=conv_id, port=int(self.config.get("lock_port", 49222)))
+                if remote_url:
+                    summary = f"{summary}\n\n🔗 远程查看: {remote_url}"
+            except Exception:
+                pass
 
         # 45 秒内容指纹去重保护：彻底杜绝 transcript 轮询与 /notify 并发或连续步进触发重复发送两次通知
         now_dedup = time.time()
@@ -573,7 +598,7 @@ class AntigravityMonitor:
                         needs_input, input_summary = self._extract_user_input_request(new_entries, is_idle=is_idle)
                         if needs_input:
                             Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                            self.dispatch_notification(proj_display, "等待您提交信息", input_summary)
+                            self.dispatch_notification(proj_display, "等待您提交信息", input_summary, conv_id=conv_id)
                             self.state["last_seen_steps"][conv_id] = max_step
                             save_state(self.state)
                             continue
@@ -605,12 +630,12 @@ class AntigravityMonitor:
 
                             if asks_user_action:
                                 Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                                self.dispatch_notification(proj_display, "等待您提交信息", target_response)
+                                self.dispatch_notification(proj_display, "等待您提交信息", target_response, conv_id=conv_id)
                             else:
                                 Logger.log(f"检测到主任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
                                 stats_line = self._compute_turn_stats(lines, max_step)
                                 final_summary = f"{target_response}\n\n{stats_line}" if stats_line else target_response
-                                self.dispatch_notification(proj_display, "正常完成", final_summary)
+                                self.dispatch_notification(proj_display, "正常完成", final_summary, conv_id=conv_id)
 
                             # 更新状态
                             self.state["last_seen_steps"][conv_id] = max_step

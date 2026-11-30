@@ -331,6 +331,24 @@ def get_tunnel_manager() -> CloudflareTunnelManager:
 # 3. 会话读取与 Electron CDP 远程操控
 # ------------------------------------------------------------------
 class RemoteController:
+    _ls_cache_lock = threading.Lock()
+    _ls_cache_ts: float = 0.0
+    _ls_cache_info: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def _get_cached_ls_info(cls, ttl_sec: float = 30.0) -> Optional[Dict[str, Any]]:
+        """缓存本机 language_server 进程与端口信息 (10s TTL)，避免每次 HTTP 请求都扫描 psutil 导致卡顿"""
+        now = time.time()
+        with cls._ls_cache_lock:
+            if cls._ls_cache_info is not None and (now - cls._ls_cache_ts) < ttl_sec:
+                return cls._ls_cache_info
+        from core.localization import LocalizationManager
+        info = LocalizationManager.get_live_language_server_info()
+        with cls._ls_cache_lock:
+            cls._ls_cache_info = info
+            cls._ls_cache_ts = time.time()
+        return info
+
     @staticmethod
     def get_lan_ip() -> str:
         try:
@@ -362,15 +380,14 @@ class RemoteController:
         return "", ""
 
     @classmethod
-    def _call_ls_conversation_service(cls, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """调用本机 language_server 的 product.v1.ConversationService (支持 HTTP/HTTPS 自动回退)"""
+    def _call_ls_rpc(cls, service_method: str, payload: Dict[str, Any], timeout: float = 2.0) -> Tuple[int, Optional[Dict[str, Any]], str]:
+        """通用调用本机 language_server ConnectRPC (支持 HTTPS/HTTP 自动回退，零 CDP 依赖)"""
         try:
             import ssl
-            from core.localization import LocalizationManager
 
-            ls_info = LocalizationManager.get_live_language_server_info()
+            ls_info = cls._get_cached_ls_info()
             if not ls_info or not ls_info.get("port") or not ls_info.get("csrf"):
-                return None
+                return 0, None, "未检测到运行中的 Antigravity language_server"
 
             port = int(ls_info["port"])
             csrf = str(ls_info["csrf"])
@@ -386,17 +403,35 @@ class RemoteController:
                 urllib.request.ProxyHandler({}),
                 urllib.request.HTTPSHandler(context=ctx),
             )
-            for scheme in ("http", "https"):
-                url = f"{scheme}://127.0.0.1:{port}/product.v1.ConversationService/{method}"
+            last_err = ""
+            for scheme in ("https", "http"):
+                url = f"{scheme}://127.0.0.1:{port}/{service_method}"
                 try:
                     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-                    with opener_no_proxy.open(req, timeout=1.0) as resp:
-                        if resp.status == 200:
-                            return json.loads(resp.read().decode("utf-8", errors="ignore"))
-                except Exception:
+                    with opener_no_proxy.open(req, timeout=timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="ignore")
+                        data = json.loads(raw) if raw.strip() else {}
+                        return resp.status, data, ""
+                except urllib.error.HTTPError as he:
+                    raw = ""
+                    try:
+                        raw = he.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
+                    return he.code, None, raw[:240]
+                except Exception as ex:
+                    last_err = str(ex)
                     continue
-        except Exception:
-            pass
+            return 0, None, last_err or "连接 language_server 失败"
+        except Exception as e:
+            return 0, None, str(e)
+
+    @classmethod
+    def _call_ls_conversation_service(cls, method: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """调用本机 language_server 的 product.v1.ConversationService"""
+        code, data, _ = cls._call_ls_rpc(f"product.v1.ConversationService/{method}", payload, timeout=1.5)
+        if code == 200 and isinstance(data, dict):
+            return data
         return None
 
     @classmethod
@@ -534,17 +569,23 @@ class RemoteController:
         return result
 
     @classmethod
-    def get_conversation_messages(cls, conv_id: str, after_step: int = -1, max_messages: int = 100) -> Dict[str, Any]:
-        """增量读取指定会话的 transcript.jsonl 步骤流"""
+    def get_conversation_messages(
+        cls,
+        conv_id: str,
+        after_step: int = -1,
+        max_messages: int = 24,
+        before_step: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """分页/增量读取指定会话的 transcript.jsonl 步骤流（首次只加载最近 24 条以极大提升响应速度）"""
         cid = str(conv_id or "").strip()
         if not cid or "/" in cid or "\\" in cid or ".." in cid:
             return {"success": False, "message": "无效的会话 ID", "messages": [], "max_step": after_step}
 
         t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
         if not t_path.exists():
-            return {"success": True, "messages": [], "max_step": after_step, "is_running": False}
+            return {"success": True, "messages": [], "max_step": after_step, "is_running": False, "has_more": False}
 
-        messages: List[Dict[str, Any]] = []
+        all_msgs: List[Dict[str, Any]] = []
         max_step = int(after_step)
         try:
             with open(t_path, "r", encoding="utf-8", errors="replace") as f:
@@ -562,18 +603,18 @@ class RemoteController:
                 if s_idx is None:
                     continue
                 s_idx = int(s_idx)
-                if s_idx <= after_step:
-                    continue
                 if s_idx > max_step:
                     max_step = s_idx
+                if after_step >= 0 and s_idx <= after_step:
+                    continue
+                if before_step is not None and s_idx >= before_step:
+                    continue
 
                 src = obj.get("source") or ""
                 mtype = obj.get("type") or ""
                 content = (obj.get("content") or "").strip()
-                tool_calls = obj.get("tool_calls") or []
                 status = obj.get("status") or ""
 
-                # 与 Antigravity 主界面一致：只展示纯净用户消息、模型正文回复与明确错误，彻底剥离系统标签与内部字符
                 role = ""
                 if src == "USER" or mtype == "USER_INPUT":
                     m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
@@ -585,7 +626,6 @@ class RemoteController:
                             "",
                             content,
                         ).strip()
-                    # 跳过纯系统自动注入消息（没有真实用户输入）
                     if not content or content.startswith("The following is a <SYSTEM_MESSAGE>"):
                         continue
                     role = "user"
@@ -595,7 +635,6 @@ class RemoteController:
                     role = "error"
                 elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
                     content = re.sub(r"<thought>[\s\S]*?</thought>", "", content).strip()
-                    # 将本地 file:/// markdown 链接简化为干净可读文件名，消除多余长路径与转义字符
                     content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content)
                     content = re.sub(r"!\[[^\]]*\]\(file:///[^)]+\)", "", content).strip()
                     if not content:
@@ -604,20 +643,23 @@ class RemoteController:
                 else:
                     continue
 
-                messages.append({
+                all_msgs.append({
                     "step": s_idx,
                     "role": role,
                     "text": content[:8000],
                     "created_at": obj.get("created_at") or "",
-                    "input_tokens": int(obj.get("input_tokens") or 0),
-                    "cache_read_tokens": int(obj.get("cache_read_tokens") or 0),
-                    "output_tokens": int(obj.get("output_tokens") or 0),
                 })
 
-            if len(messages) > max_messages:
-                messages = messages[-max_messages:]
+            has_more = False
+            limit_n = max(5, min(100, int(max_messages)))
+            if len(all_msgs) > limit_n:
+                has_more = True
+                messages = all_msgs[-limit_n:]
+            else:
+                messages = all_msgs
+            earliest_step = messages[0]["step"] if messages else None
         except Exception as e:
-            return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": max_step}
+            return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": max_step, "has_more": False}
 
         # 检查是否仍在运行
         is_running = False
@@ -638,6 +680,8 @@ class RemoteController:
             "conv_id": cid,
             "messages": messages,
             "max_step": max_step,
+            "earliest_step": earliest_step,
+            "has_more": has_more,
             "is_running": is_running,
         }
 
@@ -677,6 +721,83 @@ class RemoteController:
         except Exception:
             pass
         return None
+
+    @classmethod
+    def send_message(
+        cls,
+        text: str,
+        conv_id: str = "",
+        conv_title: str = "",
+        model: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """优先通过本机 language_server 原生 SendUserCascadeMessage RPC 发送消息（零 CDP 依赖），必要时回退 CDP"""
+        msg = str(text or "").strip()
+        att_list = attachments if isinstance(attachments, list) else []
+        if att_list:
+            att_lines = [f"- {a.get('name', 'file')}: {a['saved_path']}" for a in att_list if isinstance(a, dict) and a.get("saved_path")]
+            if att_lines:
+                att_block = "[附件文件]\n" + "\n".join(att_lines)
+                msg = f"{msg}\n\n{att_block}" if msg else att_block
+
+        if not msg:
+            return {"success": False, "message": "消息内容不能为空"}
+
+        cid = str(conv_id or "").strip()
+        if cid:
+            rpc_payload: Dict[str, Any] = {
+                "cascadeId": cid,
+                "items": [{"text": msg}],
+            }
+            if model and str(model).strip() and str(model).strip() not in ("pro", "flash", "flash_lite"):
+                rpc_payload["cascadeConfig"] = {
+                    "plannerConfig": {
+                        "requestedModel": {"model": str(model).strip()}
+                    }
+                }
+            code, _, err = cls._call_ls_rpc(
+                "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                rpc_payload,
+                timeout=6.0,
+            )
+            if code == 200:
+                return {"success": True, "message": "已发送给 Antigravity"}
+            # 如果 language_server 明确报错且不是连接失败，返回清晰错误
+            if code >= 400 and err:
+                return {"success": False, "message": f"发送失败 (HTTP {code}): {err[:140]}"}
+
+        # 兜底尝试 CDP 发送
+        return cls.send_message_via_cdp(msg, conv_title=conv_title)
+
+    @classmethod
+    def cancel_conversation(cls, conv_id: str) -> Dict[str, Any]:
+        """通过本机 language_server 原生 CancelCascadeInvocation 停止正在运行的任务（零 CDP 依赖）"""
+        cid = str(conv_id or "").strip()
+        if cid:
+            code, _, err = cls._call_ls_rpc(
+                "exa.language_server_pb.LanguageServerService/CancelCascadeInvocation",
+                {"cascadeId": cid},
+                timeout=4.0,
+            )
+            if code == 200:
+                return {"success": True, "message": "已停止当前任务"}
+        return cls.trigger_action_via_cdp("stop")
+
+    @classmethod
+    def get_remote_conv_url(cls, conv_id: str = "", port: int = 49222) -> str:
+        """生成带会话直达参数的远程网页链接（优先公网隧道，其次局域网，其次本机）"""
+        cfg = load_config()
+        custom = cfg.get("customization", {})
+        if not custom.get("remote_access_enabled", False):
+            return ""
+        st = get_tunnel_manager().get_status(port=port)
+        base = st.get("remote_url") or (st.get("lan_url") if custom.get("remote_allow_lan") else "") or st.get("local_url") or ""
+        if not base:
+            return ""
+        base = base.rstrip("/") + "/"
+        if conv_id:
+            return f"{base}?conv={urllib.parse.quote(str(conv_id))}"
+        return base
 
     @classmethod
     def send_message_via_cdp(
@@ -799,8 +920,7 @@ class RemoteController:
         default_model_id = ""
         seen = set()
         try:
-            from core.localization import LocalizationManager
-            info = LocalizationManager.get_live_language_server_info()
+            info = cls._get_cached_ls_info()
             us = (info or {}).get("user_status") or {}
             cm = us.get("cascadeModelConfigData") or {}
             def_cfg = cm.get("defaultOverrideModelConfig") or {}

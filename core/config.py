@@ -139,6 +139,8 @@ DEFAULT_CONFIG = {
         "notify_on_quota_exhausted": False,  # 额度用尽告警 (发送"任务中断：额度已耗尽")
         "notify_on_max_retry_failed": False, # 重试超限告警 (达到最大重试次数发送"任务失败")
         "skip_notify_when_foreground": False, # 反重力窗口在前台活动时免打扰，不发送通知
+        "notify_hide_content": False,        # 通知中隐藏对话正文内容（仅发送工程、状态、时间与远程链接）
+        "notify_max_summary_chars": 300,     # 通知中截取对话内容的最大字符数 (默认 300)
         "tg_bot_commands_enabled": False,    # 允许通过 Telegram 机器人发送 /status /accounts /switch 远程指令
         "remote_access_enabled": False,      # 开启远程网页控制面板 (/remote)
         "remote_access_password": "",        # 远程网页访问密码（必须设置后才允许远程登录/公网隧道）
