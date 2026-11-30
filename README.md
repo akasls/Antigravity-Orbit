@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.4.0-10B981?style=for-the-badge" alt="Version v3.4.0" />
+  <img src="https://img.shields.io/badge/Version-v3.5.0-10B981?style=for-the-badge" alt="Version v3.5.0" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -42,10 +42,10 @@ pip install -r requirements.txt
 
 ### 1. 账号池与零中断内存热切号
 - **Windows 原生凭据集成**：直接读写系统 Credential Manager（`gemini:antigravity`），完整对齐 Antigravity 2.36.0+ `StoredToken` 结构（`consumer` 认证方式、`id_token`、`id_token_email` 与 `expires_in`）。
-- **双周期额度监控与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；当前生效账号始终置顶首位，支持受限账号（403/401）原生报错诊断。
-- **多途径导入与导出**：支持一键导入当前客户端账号、Google OAuth 网页授权、**CPA 格式文件/整个文件夹批量导入 (`antigravity-*.json`)**、Cockpit Tools JSON 批量导入、多行 Refresh Token 导入；导出支持 **CPA 格式（单账号 `.json` / 多账号 `.zip` 文件包）**、Cockpit 兼容格式与完整备份格式。
-- **内存级零中断热切号 (Zero-Kill In-Memory Hot-Switch)**：通过 Go 1.20+ `pclntab` 动态符号解析（适配 2.36.0 `(*AuthClient).endSession` 与 `(*Server).AuthLogout` 5 处内存补丁），在不杀 `language_server.exe`、不关闭窗口的前提下原地切换账号并刷新前端状态。
-- **额度耗尽自动切换与无缝续跑**：后台每 15 秒通过本地回环 `GetUserStatus` 实时嗅探活跃账号额度，同时前端捕获 429 / 额度耗尽错误时立即调用 `/api/trigger_auto_switch` 自动切换至最健康备用账号并在 1.5 秒后自动点击重试续跑原任务，确保长/短任务零中断。
+- **双周期额度监控、搜索筛选与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；支持账号搜索框与 `全部` / `可用` / `受限 / 异常` 状态筛选，当前生效账号始终置顶首位，支持受限账号（403/401）真实推理检测与原生报错诊断。
+- **多途径导入与导出**：支持一键导入当前客户端账号、Google OAuth 网页授权（防重复消费 + 自动识别回调地址）、**CPA 格式文件/整个文件夹批量导入 (`antigravity-*.json`)**、Cockpit Tools JSON 批量导入、多行 Refresh Token 导入；导出支持 **CPA 格式（单账号 `.json` / 多账号 `.zip` 文件包）**、Cockpit 兼容格式与完整备份格式。
+- **内存级零中断热切号 (Zero-Kill In-Memory Hot-Switch)**：通过 Go 1.20+ `pclntab` 动态符号解析（适配 2.36.0 `(*AuthClient).endSession` 与 `(*Server).AuthLogout` 5 处内存补丁），在不杀 `language_server.exe`、不关闭窗口、不弹确认框的前提下原地切换账号，并通过非阻塞轻提示告知切换结果。
+- **额度耗尽自动切换与无缝续跑**：后台每 15 秒通过本地回环 `GetUserStatus` 实时嗅探活跃账号额度，同时前端捕获 429 / 额度耗尽错误时立即自动切换至最健康备用账号、在客户端与通知渠道发送非阻塞切号提示并在 1.5 秒后自动点击重试续跑原任务，确保长/短任务零中断。
 
 ### 2. 性能 / 精简 / 汉化
 - **深度简繁中文汉化 (2.36.0+ 全覆盖)**：内置 1,350+ 精校词条（`zh-CN` / `zh-TW`），全面覆盖 2.36.0 设置项（界面布局、权限预设、语音模式、外观对比度、快捷键、内置浏览器等），修正权限预设 `Turbo` 为「完全放行」，并具备代码/命令行隔离保护（不误译终端命令与代码输出）。
@@ -68,9 +68,12 @@ pip install -r requirements.txt
 
 ### 5. 任务重试 / 通知与远程控制
 - **任务异常自动重试自愈**：遇到网络抖动或偶发异常自动点击重试（可配置最大次数），恢复运行后自动重置计数。
-- **精准主任务通知与本轮统计**：严格过滤子代理内部完成事件，精准区分「等待您提交信息」与「主任务完成」；完成通知自动附带本轮耗时与 Token 消耗/缓存命中率统计，并支持「反重力在前台时免打扰」开关。
+- **精准主任务通知与直达按钮**：严格过滤子代理内部完成事件，精准区分「等待您提交信息」与「主任务完成」；支持自定义正文截取字符数、隐藏对话内容隐私模式与「反重力在前台时免打扰」；完成通知附带本轮耗时与 Token 消耗/缓存命中率统计，在飞书以交互式卡片、在 Telegram 以内联按钮提供「打开远程会话」直达入口。
 - **Telegram 双向远程控制**：可选开启安全远程指令监听（严格校验 `chat_id`），在手机端随时发送 `/status`、`/accounts`、`/switch`、`/help` 查看状态与一键热切号。
-- **远程网页控制台 (`/remote`) 与 Cloudflare 公网隧道**：支持手机/外网浏览器像 OpenChamber 一样远程查看会话进度、发指令、审批/停止任务、查看客户端实时画面与一键切号；内置 HMAC 密码鉴权、防爆破限速、外部请求完全隔离本机管理接口，并支持一键拉起 Cloudflare Quick Tunnel 公网 HTTPS 链接。
+- **远程网页控制台 (`/remote`) 与常驻公网访问**：
+  - 1:1 复刻 Antigravity 极简界面（支持亮色/深色主题切换、PWA 移动端自适应），直连本机 `language_server` 原生接口（零 CDP 依赖），支持查看历史对话与左侧快速跳转、对话搜索、新建对话、切换真实模型、上传附件、停止生成、`/` 快捷提示词模板、交互式审批卡片及账号池一键免确认切换；
+  - 内置 HMAC 密码鉴权、防爆破限速、外部请求完全隔离本机管理接口；
+  - 支持**自定义固定公网地址**（内置 Tailscale Funnel / Cloudflare Zero Trust / Nginx 配置教程）、**本地离线 SVG 二维码**扫码直连、同局域网自动探测高速切换，以及**独立常驻 Cloudflare 公网隧道**（Orbit 重启不换地址 + 30 秒掉线自动重连 + 地址变更自动通知）。
 - **配置一键备份与迁移**：在 Orbit 设置中支持导出脱敏/完整配置备份（含所有开关、提示词模板与全局 `AGENTS.md`）并一键导入恢复。
 
 ---
@@ -97,6 +100,21 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.5.0 (2026-11-30) — 远程网页控制台全面升级、常驻公网隧道与无感切号体验优化
+
+- **远程网页控制台 (`/remote`) 全面重构**：
+  - 复刻 Antigravity 极简风格并新增**亮色 / 深色主题切换**，完整支持 PWA 与移动端自适应。
+  - 改为直连本机 `language_server` 原生 ConnectRPC 接口（零 CDP 依赖），彻底解决无法发送任务的问题；支持真实模型列表切换、项目选择、新建对话、文件/图片上传、停止生成、分页加载、左侧对话历史快速跳转条、侧边栏对话实时搜索、`/` 快捷提示词模板与交互式确认卡片。
+  - 支持自动探测同局域网高速直连；右上角展示实时账号 5h 额度胶囊，点击可展开账号池列表指定切换任意账号。
+- **常驻公网隧道与自定义固定域名**：
+  - Cloudflare 公网隧道升级为**独立常驻进程**（持久化 PID 与地址至 `remote_tunnel.json`），Orbit 服务重启/更新不再更换公网域名；新增 30 秒掉线守护自动重连，若因重启电脑导致临时域名变更则自动推送新地址。
+  - 设置页新增**自定义固定公网地址（可选）**及折叠式配置教程（Tailscale Funnel / Cloudflare Zero Trust / Nginx 反代），并支持纯本地离线生成高清 SVG 二维码供手机扫码直连。
+- **无弹窗自动切号与清晰非阻塞提示**：
+  - 移除切号确认弹窗，点击切号或账号池目标账号立即无感热切换；切换成功及低额度自动切号时在客户端右上角、网页端与通知渠道推送非阻塞轻提示（如 `切换账号成功：xxx` / `当前账号额度不足，自动切换至账号：xxx`）。
+- **账号池与通知体验精修**：
+  - 修复 Google OAuth 网页登录因重复消费授权码导致的 `HTTP 400: Bad Request` 报错，修正回调页提示文案；账号池新增搜索框与 `全部` / `可用` / `受限 / 异常` 状态筛选胶囊。
+  - 清理通知正文与测试消息中的多余 Emoji，新增正文截取字符数与隐藏对话内容设置；飞书通知升级为交互式卡片按钮、Telegram 自动附加「打开远程会话」内联按钮。
 
 ### v3.4.0 (2026-11-28) — Antigravity 2.36.0 全面适配 & 零独立窗口原生集成
 

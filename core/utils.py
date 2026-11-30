@@ -541,6 +541,8 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
 
     if "额度" in status or "耗尽" in status:
         title = "【反重力任务中断：额度已耗尽】"
+    elif "切换" in status:
+        title = "【反重力账号已自动切换】"
     elif "失败" in status or "超限" in status or "异常" in status:
         title = "【反重力任务执行失败】"
     elif "重试" in status:

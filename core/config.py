@@ -95,7 +95,7 @@ STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
 LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 
 DEFAULT_CONFIG = {
     "enabled": True,

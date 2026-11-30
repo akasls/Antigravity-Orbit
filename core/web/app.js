@@ -2258,9 +2258,12 @@ async function handleRefreshSingleQuota(accountId) {
 
 async function handleSwitchAccount(accountId) {
   if (!window.pywebview || !window.pywebview.api) return;
-  showToast("正在执行免重启安全热切换...", "info");
+  showToast("正在无感热切换账号...", "info");
   const res = await window.pywebview.api.switch_account(accountId, false);
-  showToast(res.message, res.success ? "success" : "error");
+  const activeEmail = res && res.data && Array.isArray(res.data.accounts)
+    ? ((res.data.accounts.find(a => a.is_active) || {}).email || '')
+    : '';
+  showToast(res && res.success && activeEmail ? `切换账号成功：${activeEmail}` : (res.message || "切换完成"), res.success ? "success" : "error");
   if (res.success) {
     if (res.data) {
       appState.account_pool = res.data;
@@ -2278,10 +2281,10 @@ async function handleSwitchAccount(accountId) {
 
 async function handleAutoSwitchNow() {
   if (!window.pywebview || !window.pywebview.api) return;
-  showToast("正在根据账号健康度与剩余配额自动择优热切换...", "info");
+  showToast("正在自动切换至最优健康账号...", "info");
   const thresh = parseInt(getSelect('custom-auto-switch-threshold')) || 10;
   const res = await window.pywebview.api.auto_switch_account(thresh, true);
-  showToast(res.message, res.success ? "success" : "warning");
+  showToast(res && res.success && res.switched_account ? `切换账号成功：${res.switched_account}` : (res.message || "切换完成"), res.success ? "success" : "warning");
   if (res.success && res.data) {
     appState.account_pool = res.data;
     renderAccountPool();

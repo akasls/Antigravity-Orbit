@@ -776,6 +776,46 @@ class LocalizationManager:
             return None
 
     @classmethod
+    def show_in_app_toast_via_cdp(cls, message: str, duration_ms: int = 4200) -> bool:
+        """通过 CDP 在 Antigravity 客户端右上角展示非阻塞轻提示（自动消失，无需用户点击确认）"""
+        text = str(message or "").strip()
+        if not text:
+            return False
+        try:
+            targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            if not targets:
+                return False
+            msg_json = json.dumps(text, ensure_ascii=False)
+            dur = max(1500, int(duration_ms))
+            js = f"""
+            (() => {{
+                const ID = 'orbit-nonblocking-toast-box';
+                let box = document.getElementById(ID);
+                if (!box) {{
+                    box = document.createElement('div');
+                    box.id = ID;
+                    box.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;pointer-events:none;';
+                    (document.body || document.documentElement).appendChild(box);
+                }}
+                const el = document.createElement('div');
+                el.textContent = {msg_json};
+                el.style.cssText = 'background:rgba(24,24,27,0.92);color:#f4f4f5;border:1px solid rgba(255,255,255,0.12);border-radius:10px;padding:9px 14px;font-size:12.5px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.22);max-width:380px;word-break:break-word;opacity:0;transform:translateY(-6px);transition:opacity .18s ease,transform .18s ease;';
+                box.appendChild(el);
+                requestAnimationFrame(() => {{ el.style.opacity = '1'; el.style.transform = 'translateY(0)'; }});
+                setTimeout(() => {{
+                    el.style.opacity = '0';
+                    el.style.transform = 'translateY(-6px)';
+                    setTimeout(() => el.remove(), 220);
+                }}, {dur});
+                return true;
+            }})()
+            """
+            res = cls._cdp_eval_js(targets[0]["webSocketDebuggerUrl"], js, timeout=2.0)
+            return bool(res)
+        except Exception:
+            return False
+
+    @classmethod
     def sync_renderer_user_status_via_cdp(cls) -> Optional[str]:
         """
         通过 CDP 实时通知 Antigravity 渲染进程刷新 PollingUserStatusProvider 与顶栏额度胶囊，

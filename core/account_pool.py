@@ -1785,7 +1785,13 @@ class AccountPoolManager:
             self.save_pool()
             return True
 
-    def switch_account(self, account_id: str, reload_session: bool = True, force_reload: bool = False) -> Tuple[bool, str]:
+    def switch_account(
+        self,
+        account_id: str,
+        reload_session: bool = True,
+        force_reload: bool = False,
+        toast_message: Optional[str] = None,
+    ) -> Tuple[bool, str]:
         """一键极速切换到目标账号 (支持内存零中断热重载、失效凭据拦截与长任务保护)"""
         with self._switch_lock:
             self.load_pool()
@@ -1906,10 +1912,20 @@ class AccountPoolManager:
                         if r_ok:
                             self.set_pending_reload(False)
                             reload_msg = f"（已无感热重载生效，反重力窗口保持打开：{r_desc}）"
+                            try:
+                                tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}"
+                                LocalizationManager.show_in_app_toast_via_cdp(tip)
+                            except Exception:
+                                pass
                         elif not force_reload and LocalizationManager.is_any_task_running():
                             self.set_pending_reload(True, email=target_acc.get("email", ""))
                             self._start_pending_reload_watcher()
                             reload_msg = "（检测到长任务正在运行，已启用零中断保护：系统凭据已更新，将在任务完成后自动无感重载生效）"
+                            try:
+                                tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}（任务完成后自动生效）"
+                                LocalizationManager.show_in_app_toast_via_cdp(tip)
+                            except Exception:
+                                pass
                         else:
                             self.set_pending_reload(False)
                             reload_msg = f"（{r_desc}）"
@@ -2030,13 +2046,15 @@ class AccountPoolManager:
                     return False, curr_acc, f"账号池中备用账号额度均低于阈值 ({threshold_pct:.0f}%)，暂不切换"
 
                 target_id = best_acc.get("id")
-                ok, msg = self.switch_account(target_id)
+                target_email = best_acc.get("email", "")
+                auto_tip = f"当前账号额度不足，自动切换至账号：{target_email}"
+                ok, msg = self.switch_account(target_id, toast_message=auto_tip)
                 if ok:
                     AccountPoolManager._last_auto_switch_ts = time.time()
                     b_pct = self.get_account_quota_pct(best_acc)
                     b_pct_str = f"约 {b_pct:.0f}%"
                     pending_note = "（检测到长任务正在运行，已启用零中断保护，任务完成后自动无感重载）" if self.has_pending_reload() else ""
-                    return True, best_acc, f"已成功自动热切换至健康账号: {best_acc.get('email')} (剩余额度: {b_pct_str}){pending_note}"
+                    return True, best_acc, f"当前账号额度不足，自动切换至账号：{target_email} (剩余额度: {b_pct_str}){pending_note}"
                 last_fail_msg = msg
 
             return False, curr_acc, f"自动热切换失败（已顺延尝试 {len(ranked_candidates)} 个备用账号）: {last_fail_msg}"

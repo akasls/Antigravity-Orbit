@@ -1162,8 +1162,10 @@
     listEl.innerHTML = parts.join('');
     listEl.querySelectorAll('.picker-item:not(:disabled)').forEach(btn => {
       btn.addEventListener('click', () => {
-        state.selectedSwitchAccountId = btn.getAttribute('data-pick-acc') || '';
-        renderAccountPicker();
+        const pickedId = btn.getAttribute('data-pick-acc') || '';
+        const modal = $('modal-confirm-switch');
+        if (modal) modal.classList.remove('active');
+        executeAccountSwitch(pickedId);
       });
     });
   }
@@ -1171,7 +1173,7 @@
   async function openAccountSwitchModal() {
     const modal = $('modal-confirm-switch');
     if (!modal) {
-      if (confirm('确定要无感热切换至下一个健康备用账号吗？')) executeAccountSwitch('');
+      executeAccountSwitch('');
       return;
     }
     state.selectedSwitchAccountId = '';
@@ -1191,12 +1193,12 @@
     const btn = $('btn-switch-acc');
     if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
     const targetAcc = targetAccountId ? state.poolAccounts.find(a => a.id === targetAccountId) : null;
-    toast(targetAcc ? `正在切换至 ${targetAcc.email}...` : '正在无感热切换至健康备用账号...', 'ok');
+    toast(targetAcc ? `正在切换至 ${targetAcc.email}...` : '正在切换账号...', 'ok');
     try {
       const payload = targetAccountId ? { account_id: targetAccountId } : {};
       const res = await api('/api/remote/switch_account', { method: 'POST', body: JSON.stringify(payload) });
       if (res && res.success) {
-        toast(res.email ? `切换成功：已切换至 ${res.email}` : (res.message || '账号切换成功'), 'ok');
+        toast(res.email ? `切换账号成功：${res.email}` : (res.message || '切换账号成功'), 'ok');
         await refreshOverview();
       } else {
         toast((res && res.message) || '切换账号失败：无可用健康备用账号', 'err');
@@ -1208,7 +1210,8 @@
     }
   }
 
-  $('btn-switch-acc').addEventListener('click', openAccountSwitchModal);
+  // 点击左下角切号图标直接无感切换至最优健康备用账号（不弹窗确认），点击右上角额度胶囊可展开账号池指定切换
+  $('btn-switch-acc').addEventListener('click', () => executeAccountSwitch(''));
   if ($('topbar-quota-pill')) {
     $('topbar-quota-pill').addEventListener('click', openAccountSwitchModal);
     $('topbar-quota-pill').addEventListener('keydown', (e) => {
@@ -1222,12 +1225,6 @@
   }
   if ($('btn-cancel-switch')) {
     $('btn-cancel-switch').addEventListener('click', () => $('modal-confirm-switch').classList.remove('active'));
-  }
-  if ($('btn-confirm-switch')) {
-    $('btn-confirm-switch').addEventListener('click', () => {
-      $('modal-confirm-switch').classList.remove('active');
-      executeAccountSwitch(state.selectedSwitchAccountId);
-    });
   }
 
   $('btn-logout').addEventListener('click', async () => {
