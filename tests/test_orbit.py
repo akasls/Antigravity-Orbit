@@ -2425,6 +2425,44 @@ console.log('OK_EMBED');
             self.assertTrue(upd_res["has_update"])
             self.assertEqual(upd_res["remote_commit"], "abcdef1")
 
+        # 8. 验证切号电脑悬浮提醒、免外部通知打扰与引导弹窗/右下角推广卡片自动关闭注入逻辑
+        from core.localization import LocalizationManager
+        node_chk = (
+            "const vm = require('vm');"
+            "const { LocalizationEngine } = require('./localization/core/engine');"
+            "const eng = new LocalizationEngine();"
+            "const js = eng.generateRuntimeScript(false, { auto_switch_on_low_quota: true }, false);"
+            "new vm.Script(js);"
+            "if (!js.includes('autoDismissAntigravityPopups') || !js.includes('One last thing before getting started') || !js.includes('now available')) throw new Error('missing auto dismiss');"
+            "if (js.includes(\"sendOrbitNotification('低额度预警\")) throw new Error('should not send webhook on auto switch');"
+            "console.log('RUNTIME_POPUP_OK');"
+        )
+        r_js = subprocess.run(["node", "-e", node_chk], cwd=Path(__file__).parent.parent, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(r_js.returncode, 0, r_js.stderr)
+        self.assertIn("RUNTIME_POPUP_OK", r_js.stdout)
+
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as td_sw:
+            mgr_sw = AccountPoolManager(data_dir=Path(td_sw))
+            mgr_sw._pool_cache = {
+                "active_account_id": "a1",
+                "accounts": [
+                    {"id": "a1", "email": "old@gmail.com", "token": {"refresh_token": "1//old"}, "quota": {"status": "HEALTHY", "five_hour_percent": 80}},
+                    {"id": "a2", "email": "new@gmail.com", "token": {"refresh_token": "1//new"}, "quota": {"status": "HEALTHY", "five_hour_percent": 100}},
+                ],
+            }
+            toast_msgs = []
+            with patch.object(mgr_sw, "write_system_credential", return_value=(True, "OK")), \
+                 patch.object(mgr_sw, "refresh_google_token", return_value=(True, {"access_token": "ya29.n", "expires_in": 3599}, "OK")), \
+                 patch.object(LocalizationManager, "is_running", return_value=False), \
+                 patch.object(LocalizationManager, "show_desktop_floating_toast", side_effect=lambda m, **kw: (toast_msgs.append(m), True)[1]):
+                ok_m, _ = mgr_sw.switch_account("a2", reload_session=False)
+                self.assertTrue(ok_m)
+                ok_a, _, _ = mgr_sw.auto_switch_on_low_quota(force=True)
+                self.assertTrue(ok_a)
+            self.assertEqual(toast_msgs[0], "切换账号成功：new@gmail.com")
+            self.assertEqual(toast_msgs[1], "当前账号额度不足，自动切换至账号：old@gmail.com")
+
     def test_oauth_single_consumption_and_redirect_uri_extraction(self):
         """测试 OAuth 授权码严格单次消费（防并发轮询重复换取触发 HTTP 400 Bad Request）及 URL redirect_uri 自动提取"""
         import tempfile

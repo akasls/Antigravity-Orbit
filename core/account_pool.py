@@ -1912,20 +1912,10 @@ class AccountPoolManager:
                         if r_ok:
                             self.set_pending_reload(False)
                             reload_msg = f"（已无感热重载生效，反重力窗口保持打开：{r_desc}）"
-                            try:
-                                tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}"
-                                LocalizationManager.show_in_app_toast_via_cdp(tip)
-                            except Exception:
-                                pass
                         elif not force_reload and LocalizationManager.is_any_task_running():
                             self.set_pending_reload(True, email=target_acc.get("email", ""))
                             self._start_pending_reload_watcher()
                             reload_msg = "（检测到长任务正在运行，已启用零中断保护：系统凭据已更新，将在任务完成后自动无感重载生效）"
-                            try:
-                                tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}（任务完成后自动生效）"
-                                LocalizationManager.show_in_app_toast_via_cdp(tip)
-                            except Exception:
-                                pass
                         else:
                             self.set_pending_reload(False)
                             reload_msg = f"（{r_desc}）"
@@ -1934,6 +1924,15 @@ class AccountPoolManager:
                         reload_msg = "（反重力未运行，下次启动将自动使用该账号）"
                 except Exception as ex:
                     reload_msg = f"（热重载提示: {ex}）"
+
+            try:
+                from core.localization import LocalizationManager
+                tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}"
+                if reload_session and self.has_pending_reload():
+                    tip = f"{tip}（任务完成后自动生效）"
+                LocalizationManager.show_desktop_floating_toast(tip)
+            except Exception:
+                pass
 
             return True, f"已成功切换至账号: {target_acc.get('email')}{reload_msg}"
 

@@ -5,6 +5,13 @@
 (() => {
     'use strict';
 
+    // 热注入重挂载前先清理上一版本定时器与观察器，避免重复挂钩
+    try {
+        if (typeof window.__orbitRuntimeCleanup === 'function') {
+            window.__orbitRuntimeCleanup();
+        }
+    } catch (e) {}
+
     /* --- I18N_CONFIG_PLACEHOLDER --- */
 
     const exactMap = new Map(Object.entries(TRANSLATIONS_MAP));
@@ -1274,9 +1281,15 @@
             const cooldownMs = ((typeof cfg.auto_switch_cooldown_sec === 'number') ? cfg.auto_switch_cooldown_sec : 60) * 1000;
             if (now - healingState.lastAutoSwitchTs >= cooldownMs) {
                 healingState.lastAutoSwitchTs = now;
+                const orbitPort = cfg.lock_port || 49222;
                 const detail = `当前活跃账号 5H 剩余额度已降至 ${min5h}% (阈值: ${threshold}%)`;
                 console.warn('[AutoHealing] 检测到低额度阈值触发，请求 Orbit 内存级热切换:', detail);
-                sendOrbitNotification('低额度预警：触发自动热切换', detail);
+                // 仅触发无感自动切号与电脑悬浮提醒，不向外部通知渠道发消息打扰
+                fetch(`http://127.0.0.1:${orbitPort}/api/trigger_auto_switch`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ args: [geminiExhausted || claudeExhausted] })
+                }).catch(() => {});
                 setTimeout(() => { fetchQuotaSummary(); }, 2500);
             }
         }
@@ -1392,8 +1405,10 @@
                                 if (res && res.success && res.switched) {
                                     console.log('[AutoHealing] 已无感切换至健康备用账号，1.5 秒后自动续跑当前任务:', res.message);
                                     healingState.hasNotifiedQuota = false;
+                                    setTimeout(() => { autoDismissAntigravityPopups(document); }, 600);
                                     setTimeout(() => {
                                         try {
+                                            autoDismissAntigravityPopups(document);
                                             if (retryBtn && !retryBtn.disabled) retryBtn.click();
                                         } catch (e) {}
                                         setTimeout(() => { healingState.isRetrying = false; }, 3500);
@@ -1468,6 +1483,99 @@
     // 启动智能自愈周期轮询 (每秒检测一次)
     const healingTimer = setInterval(runHealingCheckCycle, 1000);
     let activeObserver = null;
+    let autoDismissTimer = null;
+
+    /**
+     * 自动确认/关闭 Antigravity 客户端切换账号后阻塞任务的引导确认弹窗，
+     * 以及右下角「xxx now available! / 忽略」推广卡片（严格避开 Orbit 设置、代码区与危险确认框）
+     */
+    const ONBOARDING_MODAL_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|Optimized for you[\s\S]{0,600}You are in control|Continue with different account|Account\s+(?:has\s+)?changed|开始前的最后一步|使用其他账号继续|已针对您的账号关闭遥测)/i;
+    const PROMO_CARD_RE = /(?:\bnow available\b!?|新模型|现已可用|现已推出|全新上线|What's new in Antigravity|Introducing\s+Gemini)/i;
+    const DANGEROUS_MODAL_RE = /(?:permanently\s+delete|永久删除|不可撤销|cannot\s+be\s+undone|terminal\s+command|执行终端命令|Run command|Ask every time)/i;
+    const CONTINUE_BTN_RE = /^(?:Continue|Continue with different account|Confirm|Accept|OK|Got it|继续|继续使用|使用其他账号继续|确认|确定|知道了|好的)$/i;
+    const DISMISS_BTN_RE = /^(?:忽略|关闭|跳过|以后再说|不再提示|知道了|Dismiss|Ignore|Close|Skip|No thanks|Not now|Got it|Maybe later)$/i;
+
+    function isVisibleClickable(el) {
+        if (!el || el.disabled) return false;
+        if (el.getAttribute('aria-disabled') === 'true') return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 12 || r.height < 12) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
+    }
+
+    function autoDismissAntigravityPopups(scope = document) {
+        try {
+            const rootDoc = scope && scope.querySelectorAll ? scope : document;
+            const candidates = new Set();
+
+            rootDoc.querySelectorAll(
+                '[role="dialog"], [role="alertdialog"], [data-radix-dialog-content], [aria-modal="true"], [role="status"], [data-sonner-toast], div[class*="fixed"]'
+            ).forEach(el => candidates.add(el));
+
+            if (document.body) {
+                document.body.querySelectorAll('div, section, aside').forEach(el => {
+                    if (candidates.has(el)) return;
+                    const cls = typeof el.className === 'string' ? el.className : '';
+                    if (cls.includes('fixed') || (el.style && el.style.position === 'fixed')) {
+                        candidates.add(el);
+                        return;
+                    }
+                    const st = window.getComputedStyle(el);
+                    if (st.position === 'fixed' && st.display !== 'none' && st.visibility !== 'hidden') {
+                        candidates.add(el);
+                    }
+                });
+            }
+
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 720;
+
+            for (const el of candidates) {
+                if (!el || el.id === 'orbit-nonblocking-toast-box' || el.closest('#orbit-nonblocking-toast-box')) continue;
+                if (el.querySelector('#orbit-embedded-iframe') || el.closest('#orbit-embedded-iframe')) continue;
+                if (el.getAttribute('data-orbit-dismiss-clicked') === '1') continue;
+
+                const txt = (el.innerText || el.textContent || '').trim();
+                if (!txt) continue;
+                if (txt.includes('Antigravity Orbit') || txt.includes('Orbit 设置') || txt.includes('账号池')) continue;
+                if (DANGEROUS_MODAL_RE.test(txt)) continue;
+
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 100 || rect.height < 50) continue;
+
+                // 1. 切号后阻塞型引导弹窗 ("One last thing before getting started..." -> Continue)
+                if (txt.length <= 4500 && ONBOARDING_MODAL_RE.test(txt)) {
+                    const btns = Array.from(el.querySelectorAll('button, [role="button"]')).filter(isVisibleClickable);
+                    const hit = btns.find(b => CONTINUE_BTN_RE.test((b.innerText || b.textContent || '').trim()));
+                    if (hit) {
+                        el.setAttribute('data-orbit-dismiss-clicked', '1');
+                        hit.click();
+                        return true;
+                    }
+                }
+
+                // 2. 右下角推广提示卡片 ("Gemini 4 Hydrogen now available!" -> 忽略/Dismiss)
+                const isFloatingCard = rect.width <= 620 && rect.height <= 460 && txt.length <= 450;
+                const isBottomRight = rect.bottom >= vh - 180 && rect.right >= vw - 220;
+                if (isFloatingCard && (PROMO_CARD_RE.test(txt) || isBottomRight)) {
+                    if (/(?:quota|429|error|failed|retry|sign in|login|登录|失败|重试|报错|异常)/i.test(txt)) continue;
+                    const btns = Array.from(el.querySelectorAll('button, [role="button"], a')).filter(isVisibleClickable);
+                    const dismissBtn = btns.find(b => {
+                        const bTxt = (b.innerText || b.textContent || '').trim();
+                        const aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
+                        return DISMISS_BTN_RE.test(bTxt) || /^(?:close|dismiss|ignore|关闭|忽略)$/i.test(aria);
+                    });
+                    if (dismissBtn) {
+                        el.setAttribute('data-orbit-dismiss-clicked', '1');
+                        dismissBtn.click();
+                        return true;
+                    }
+                }
+            }
+        } catch (e) {}
+        return false;
+    }
 
     /**
      * 向 Language Server 独立发起额度查询请求
@@ -1548,9 +1656,12 @@
 
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
+        window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
+        window.__orbitRuntimeVersion = '3.5.1';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
+            try { if (autoDismissTimer) { clearInterval(autoDismissTimer); autoDismissTimer = null; } } catch (e) {}
             try { if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; } } catch (e) {}
             try { if (activeObserver) { activeObserver.disconnect(); activeObserver = null; } } catch (e) {}
         };
@@ -1981,6 +2092,10 @@
         }
 
         mountOrbitInSettingsModal(document);
+        autoDismissAntigravityPopups(document);
+        if (!autoDismissTimer) {
+            autoDismissTimer = setInterval(() => autoDismissAntigravityPopups(document), 1000);
+        }
 
         try {
             translateNode(root);
@@ -2012,6 +2127,7 @@
             const staleQuota = document.getElementById('antigravity-quota-root');
             if (staleQuota) staleQuota.remove();
             mountOrbitInSettingsModal(document);
+            autoDismissAntigravityPopups(document);
             for (const m of mutations) {
                 if (m.type === 'childList') {
                     for (const n of m.addedNodes) {

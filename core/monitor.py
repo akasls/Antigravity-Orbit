@@ -636,11 +636,6 @@ class AntigravityMonitor:
                                     sw_ok, new_acc, sw_desc = self._account_mgr.auto_switch_on_low_quota(threshold_pct=thresh, force=True)
                                     if sw_ok and new_acc:
                                         Logger.log(f"【实时进程额度预警】反重力当前账号额度已降至 ({min_live_pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
-                                        self.dispatch_notification(
-                                            "Antigravity Orbit",
-                                            "自动切换账号",
-                                            f"当前账号额度不足，自动切换至账号：{new_acc.get('email', '')}",
-                                        )
                         except Exception:
                             pass
 
@@ -664,11 +659,6 @@ class AntigravityMonitor:
                                             sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(threshold_pct=thresh)
                                             if sw_ok and new_acc:
                                                 Logger.log(f"【智能额度预警】当前账号额度已降至阈值 ({pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
-                                                self.dispatch_notification(
-                                                    "Antigravity Orbit",
-                                                    "自动切换账号",
-                                                    f"当前账号额度不足，自动切换至账号：{new_acc.get('email', '')}",
-                                                )
                             self._check_pool_quota_recovery(mgr, thresh)
                         except Exception as q_err:
                             Logger.log(f"自动额度巡检异常: {q_err}", echo=False)

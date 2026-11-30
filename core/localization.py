@@ -776,6 +776,97 @@ class LocalizationManager:
             return None
 
     @classmethod
+    def show_desktop_floating_toast(cls, message: str, duration_ms: int = 4200) -> bool:
+        """在电脑桌面顶部居中弹出轻量悬浮提醒条（无焦点抢占、自动消失、仅本地提醒不发外部通知）"""
+        text = str(message or "").strip()
+        if not text:
+            return False
+        if os.environ.get("ORBIT_DISABLE_DESKTOP_TOAST") == "1" or "unittest" in sys.modules:
+            return False
+
+        import threading
+
+        def _show_worker():
+            shown_desktop = False
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    import tkinter as tk
+
+                    root = tk.Tk()
+                    root.overrideredirect(True)
+                    root.attributes("-topmost", True)
+                    root.configure(bg="#18181b")
+
+                    frame = tk.Frame(
+                        root,
+                        bg="#18181b",
+                        highlightbackground="#3f3f46",
+                        highlightthickness=1,
+                        padx=16,
+                        pady=10,
+                    )
+                    frame.pack(fill="both", expand=True)
+
+                    dot = tk.Canvas(frame, width=8, height=8, bg="#18181b", highlightthickness=0)
+                    dot.create_oval(1, 1, 7, 7, fill="#22c55e", outline="")
+                    dot.pack(side="left", padx=(0, 9), pady=(1, 0))
+
+                    lbl = tk.Label(
+                        frame,
+                        text=text,
+                        bg="#18181b",
+                        fg="#f4f4f5",
+                        font=("Microsoft YaHei UI", 10),
+                        justify="left",
+                        wraplength=460,
+                    )
+                    lbl.pack(side="left")
+
+                    root.update_idletasks()
+                    w = max(240, root.winfo_reqwidth())
+                    h = max(38, root.winfo_reqheight())
+                    sw = root.winfo_screenwidth()
+                    x = max(16, (sw - w) // 2)
+                    y = 22
+                    root.geometry(f"{w}x{h}+{x}+{y}")
+
+                    try:
+                        root.attributes("-alpha", 0.94)
+                    except Exception:
+                        pass
+
+                    # Win32 无焦点抢占 + 圆角窗口（不出现在任务栏和 Alt+Tab）
+                    try:
+                        hwnd = root.winfo_id()
+                        user32 = ctypes.windll.user32
+                        gdi32 = ctypes.windll.gdi32
+                        GWL_EXSTYLE = -20
+                        WS_EX_TOOLWINDOW = 0x00000080
+                        WS_EX_TOPMOST = 0x00000008
+                        WS_EX_NOACTIVATE = 0x08000000
+                        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+                        rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16)
+                        user32.SetWindowRgn(hwnd, rgn, True)
+                    except Exception:
+                        pass
+
+                    for widget in (root, frame, lbl, dot):
+                        widget.bind("<Button-1>", lambda _e: root.destroy())
+                    root.after(max(1500, int(duration_ms)), root.destroy)
+                    shown_desktop = True
+                    root.mainloop()
+                except Exception:
+                    shown_desktop = False
+
+            if not shown_desktop:
+                cls.show_in_app_toast_via_cdp(text, duration_ms=duration_ms)
+
+        threading.Thread(target=_show_worker, name="OrbitDesktopToast", daemon=True).start()
+        return True
+
+    @classmethod
     def show_in_app_toast_via_cdp(cls, message: str, duration_ms: int = 4200) -> bool:
         """通过 CDP 在 Antigravity 客户端右上角展示非阻塞轻提示（自动消失，无需用户点击确认）"""
         text = str(message or "").strip()
@@ -906,23 +997,43 @@ class LocalizationManager:
                     } catch (e) {}
                 }
 
-                // 切号后 6 秒内自动静默处理反重力客户端可能弹出的账号变更/继续/确认提示弹窗，避免打断用户
+                // 切号后 10 秒内自动静默处理反重力客户端可能弹出的引导/账号变更确认弹窗及右下角推广卡片，避免打断任务
                 try {
-                    const ACC_DIALOG_RE = /(?:account|different\s+account|signed?\s*(?:in|out)|session|switched|reload|refresh|账号|账户|登录|会话|切换|重新加载|继续使用)/i;
-                    const ACTION_BTN_RE = /^(?:continue(?:\s+with\s+different\s+account)?|confirm|ok|got\s+it|reload|refresh|switch|yes|accept|dismiss|继续|使用其他账号继续|确认|确定|知道了|重新加载|刷新|切换|好的)$/i;
+                    if (typeof window.__orbitDismissPopups === 'function') {
+                        window.__orbitDismissPopups();
+                    }
+                    const ACC_DIALOG_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|Optimized for you[\s\S]{0,600}You are in control|account|different\s+account|signed?\s*(?:in|out)|session|switched|reload|refresh|开始前的最后一步|账号|账户|登录|会话|切换|重新加载|继续使用)/i;
+                    const PROMO_RE = /(?:\bnow available\b!?|现已可用|现已推出|全新上线|Introducing\s+Gemini)/i;
+                    const ACTION_BTN_RE = /^(?:continue(?:\s+with\s+different\s+account)?|confirm|ok|got\s+it|reload|refresh|switch|yes|accept|dismiss|继续|继续使用|使用其他账号继续|确认|确定|知道了|重新加载|刷新|切换|好的)$/i;
+                    const DISMISS_RE = /^(?:忽略|关闭|跳过|以后再说|不再提示|dismiss|ignore|close|skip|not now|maybe later)$/i;
                     const tryAutoDismissSwitchDialog = () => {
-                        const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, [data-radix-dialog-content]');
-                        for (const dlg of dialogs) {
-                            if (!dlg || dlg.querySelector('#orbit-embedded-iframe') || (dlg.textContent || '').includes('Antigravity Orbit')) continue;
+                        if (typeof window.__orbitDismissPopups === 'function' && window.__orbitDismissPopups()) {
+                            return true;
+                        }
+                        const pool = new Set(document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, [data-radix-dialog-content], [aria-modal="true"], div[class*="fixed"]'));
+                        if (document.body) {
+                            document.body.querySelectorAll('div, section, aside').forEach(d => {
+                                if (window.getComputedStyle(d).position === 'fixed') pool.add(d);
+                            });
+                        }
+                        for (const dlg of pool) {
+                            if (!dlg || dlg.id === 'orbit-nonblocking-toast-box' || dlg.querySelector('#orbit-embedded-iframe') || (dlg.textContent || '').includes('Antigravity Orbit')) continue;
                             const txt = (dlg.innerText || dlg.textContent || '').trim();
-                            if (!txt || txt.length > 600 || !ACC_DIALOG_RE.test(txt)) continue;
-                            // 严禁误触删除项目/删除对话等危险确认框
-                            if (/(?:permanently\s+delete|永久删除|不可撤销|cannot\s+be\s+undone|terminal\s+command)/i.test(txt)) continue;
-                            const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(b => !b.disabled);
-                            const hit = btns.find(b => ACTION_BTN_RE.test((b.innerText || b.textContent || '').trim()));
-                            if (hit) {
-                                hit.click();
-                                return true;
+                            if (!txt || /(?:permanently\s+delete|永久删除|不可撤销|cannot\s+be\s+undone|terminal\s+command)/i.test(txt)) continue;
+                            if (txt.length <= 4500 && ACC_DIALOG_RE.test(txt)) {
+                                const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(b => !b.disabled);
+                                const hit = btns.find(b => ACTION_BTN_RE.test((b.innerText || b.textContent || '').trim()));
+                                if (hit) {
+                                    hit.click();
+                                    return true;
+                                }
+                            } else if (txt.length <= 450 && PROMO_RE.test(txt)) {
+                                const btns = Array.from(dlg.querySelectorAll('button, [role="button"], a')).filter(b => !b.disabled);
+                                const hit = btns.find(b => DISMISS_RE.test((b.innerText || b.textContent || '').trim()));
+                                if (hit) {
+                                    hit.click();
+                                    return true;
+                                }
                             }
                         }
                         return false;
@@ -931,7 +1042,7 @@ class LocalizationManager:
                         let attempts = 0;
                         const guardTimer = setInterval(() => {
                             attempts++;
-                            if (tryAutoDismissSwitchDialog() || attempts >= 20) {
+                            if (tryAutoDismissSwitchDialog() || attempts >= 33) {
                                 clearInterval(guardTimer);
                             }
                         }, 300);
@@ -1107,7 +1218,11 @@ class LocalizationManager:
                 targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
                 need_cdp_inject = repatched_asar
                 if not need_cdp_inject and targets:
-                    active_flag = cls._cdp_eval_js(targets[0]["webSocketDebuggerUrl"], "Boolean(window.__orbitRuntimeActive)", timeout=2.0)
+                    active_flag = cls._cdp_eval_js(
+                        targets[0]["webSocketDebuggerUrl"],
+                        "Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '3.5.1')",
+                        timeout=2.0,
+                    )
                     if not active_flag:
                         need_cdp_inject = True
                 if need_cdp_inject and targets:
