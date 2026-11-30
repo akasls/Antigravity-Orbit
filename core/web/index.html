@@ -989,13 +989,34 @@
               </div>
             </div>
 
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">自定义固定公网地址（可选）</div>
-                <div class="row-desc">若已有自有域名反代、Tailscale Funnel 或 Cloudflare 固定隧道，填写后通知链接与二维码将永久固定不变；留空则使用下方独立常驻公网隧道</div>
+            <div class="setting-row" style="flex-direction: column; align-items: stretch;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+                <div class="row-info" style="flex: 1; min-width: 220px;">
+                  <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
+                    <span>自定义固定公网地址（可选）</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-custom-domain-guide" style="padding: 2px 8px; font-size: 11.5px; height: auto;">配置教程</button>
+                  </div>
+                  <div class="row-desc">填写后通知链接与二维码将永久固定不变；没有域名可直接留空，使用下方独立常驻公网隧道</div>
+                </div>
+                <div class="row-ctrl">
+                  <input type="text" class="input-clean" id="remote-custom-public-url" placeholder="https://orbit.example.com" style="width: 240px;">
+                </div>
               </div>
-              <div class="row-ctrl">
-                <input type="text" class="input-clean" id="remote-custom-public-url" placeholder="https://orbit.example.com" style="width: 240px;">
+              <div id="custom-domain-guide-box" class="badge-notice-box" style="display: none; margin-top: 10px; flex-direction: column; gap: 7px; font-size: 12px; line-height: 1.6;">
+                <div><strong>方案 1：Tailscale Funnel（无需买域名，免费永久固定 HTTPS 地址）</strong><br>
+                  1. 安装并登录 Tailscale，在 Tailscale 控制台开启 <code>HTTPS</code> 与 <code>Funnel</code>。<br>
+                  2. 在终端运行 <code>tailscale funnel --bg 49222</code>。<br>
+                  3. 将生成的固定地址（如 <code>https://your-pc.tailxxxx.ts.net</code>）填入上方输入框即可。
+                </div>
+                <div><strong>方案 2：Cloudflare Zero Trust 固定隧道（已有域名推荐，免费 HTTPS）</strong><br>
+                  1. 将域名托管到 Cloudflare，进入 Zero Trust → Networks → Tunnels → Create a tunnel。<br>
+                  2. 添加 Public Hostname（如 <code>orbit.yourdomain.com</code>），Service 指向 <code>HTTP</code> <code>127.0.0.1:49222</code>。<br>
+                  3. 按页面提示在本机安装并运行该隧道服务，再将 <code>https://orbit.yourdomain.com</code> 填入上方输入框。
+                </div>
+                <div><strong>方案 3：自有服务器 Nginx / Caddy / frp 反向代理</strong><br>
+                  将你的公网域名反代至本机 <code>http://127.0.0.1:49222</code>（透传 <code>Host</code> 与 <code>X-Forwarded-For</code> 头），然后填入 <code>https://你的域名</code>。
+                </div>
+                <div style="opacity: 0.85;"><strong>提示：</strong>不填固定地址也能正常远程访问——直接点击下方「启动公网隧道」，隧道以独立进程常驻后台，Orbit 重启不会更换地址；若电脑重启导致临时地址变更，系统会自动发通知告知新链接。</div>
               </div>
             </div>
 

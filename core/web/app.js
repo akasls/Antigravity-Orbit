@@ -1761,6 +1761,15 @@ function setupEvents() {
       refreshRemoteTunnelStatusUI();
     });
   }
+  const btnDomainGuide = document.getElementById('btn-toggle-custom-domain-guide');
+  const boxDomainGuide = document.getElementById('custom-domain-guide-box');
+  if (btnDomainGuide && boxDomainGuide) {
+    btnDomainGuide.addEventListener('click', () => {
+      const shown = boxDomainGuide.style.display !== 'none';
+      boxDomainGuide.style.display = shown ? 'none' : 'flex';
+      btnDomainGuide.textContent = shown ? '配置教程' : '收起教程';
+    });
+  }
 }
 
 async function refreshRemoteTunnelStatusUI() {
