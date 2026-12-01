@@ -1283,8 +1283,9 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.5.0")
+        self.assertEqual(APP_VERSION, "3.6.0")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
+        self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("auto_switch_on_low_quota"))
         self.assertEqual(DEFAULT_CONFIG["customization"].get("proxy_port"), 10808)
@@ -2678,6 +2679,76 @@ console.log('OK_EMBED');
             mock_resp.__enter__.return_value = mock_resp
             mock_open.return_value = mock_resp
             self.assertTrue(orbit_main._is_daemon_running(49222))
+
+    def test_account_pool_unified_style_and_orbit_auto_update(self):
+        """验证账号池统一沉稳风格、设置页插件自动更新开关/红色警告及后台自动更新逻辑"""
+        import time as _time
+        from unittest.mock import patch, MagicMock
+        from core.config import APP_VERSION
+        from core.monitor import AntigravityMonitor
+        from core.api_bridge import OrbitApi
+
+        root_dir = Path(__file__).resolve().parent.parent
+        html_txt = (root_dir / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        css_txt = (root_dir / "core" / "web" / "app.css").read_text(encoding="utf-8")
+        app_js = (root_dir / "core" / "web" / "app.js").read_text(encoding="utf-8")
+
+        # 1. 账号池样式与项目统一（去除彩色统计底色、渐变、闪烁动画）
+        accounts_section = html_txt[html_txt.index('id="tab-accounts"'):html_txt.index('id="tab-perf_localization"')]
+        for cls in ("bg-blue-subtle", "bg-purple-subtle", "bg-green-subtle", "bg-amber-subtle"):
+            self.assertNotIn(cls, accounts_section)
+        for sel in (".account-card-avatar", ".badge-pro", ".badge-ultra", ".fill-healthy", ".fill-warning", ".fill-exhausted"):
+            block_start = css_txt.index(sel)
+            block_end = css_txt.index("}", block_start)
+            self.assertNotIn("linear-gradient(", css_txt[block_start:block_end])
+        self.assertNotIn("gentlePulse", css_txt)
+        self.assertNotIn("animation: pulse", css_txt)
+        self.assertIn(".orbit-red-warning-tip", css_txt)
+
+        # 2. Orbit 设置页「自动更新插件」开关与红色警告提示及前端绑定
+        self.assertIn('id="custom-orbit-auto-update"', html_txt)
+        self.assertIn("也许新版本可能存在不稳定因素，不追求新功能不建议开启", html_txt)
+        self.assertIn(f"v{APP_VERSION}", html_txt)
+        self.assertIn("custom-orbit-auto-update", app_js)
+
+        # 3. 后台 Monitor 自动更新逻辑：关闭不触发、任务运行中延后、空闲且有更新时自动拉取
+        class _ImmediateThread:
+            def __init__(self, target=None, name=None, daemon=None):
+                self._target = target
+            def start(self):
+                if self._target:
+                    self._target()
+
+        with patch("core.monitor.load_config", return_value={"customization": {"orbit_auto_update": False}}), \
+             patch("core.monitor.load_state", return_value={}):
+            mon = AntigravityMonitor()
+            mon._last_orbit_auto_update_check = 0.0
+            mon._orbit_started_at = _time.time() - 60.0
+            with patch("threading.Thread", _ImmediateThread) as _, \
+                 patch.object(OrbitApi, "check_orbit_update") as mock_chk:
+                mon._ensure_orbit_auto_update()
+                mock_chk.assert_not_called()
+
+        with patch("core.monitor.load_config", return_value={"customization": {"orbit_auto_update": True}}), \
+             patch("core.monitor.load_state", return_value={}):
+            mon = AntigravityMonitor()
+            mon._last_orbit_auto_update_check = 0.0
+            mon._orbit_started_at = _time.time() - 60.0
+            with patch("threading.Thread", _ImmediateThread), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                 patch.object(OrbitApi, "check_orbit_update") as mock_chk:
+                mon._ensure_orbit_auto_update()
+                mock_chk.assert_not_called()
+
+            mon._last_orbit_auto_update_check = 0.0
+            mon._orbit_started_at = _time.time() - 60.0
+            with patch("threading.Thread", _ImmediateThread), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=False), \
+                 patch.object(OrbitApi, "check_orbit_update", return_value={"success": True, "has_update": True, "remote_commit": "abc1234"}), \
+                 patch.object(OrbitApi, "apply_orbit_update", return_value={"success": True, "updated": True, "message": "ok"}) as mock_apply, \
+                 patch("core.localization.LocalizationManager.show_desktop_floating_toast"):
+                mon._ensure_orbit_auto_update()
+                mock_apply.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

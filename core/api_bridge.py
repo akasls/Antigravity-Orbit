@@ -105,6 +105,7 @@ class OrbitApi:
         return {
             "config": cfg,
             "status": {
+                "app_version": APP_VERSION,
                 "installed": loc.get("installed", False),
                 "install_dir": loc.get("install_dir", ""),
                 "client_version": loc.get("client_version", ""),
@@ -128,6 +129,7 @@ class OrbitApi:
         }
 
     def _check_daemon_running(self, port: int) -> tuple[bool, str]:
+        from .utils import is_orbit_daemon_running
         pid_file = BASE_DIR / ".daemon.pid"
         pid = None
         if pid_file.exists():
@@ -135,18 +137,9 @@ class OrbitApi:
                 pid = pid_file.read_text(encoding="utf-8").strip()
             except Exception:
                 pass
-
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(("127.0.0.1", port))
-            return False, ""
-        except socket.error:
+        if is_orbit_daemon_running(port):
             return True, pid or "活跃"
-        finally:
-            try:
-                s.close()
-            except Exception:
-                pass
+        return False, ""
 
     def _get_recent_logs(self) -> str:
         if LOG_FILE.exists():

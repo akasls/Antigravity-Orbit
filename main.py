@@ -77,38 +77,9 @@ def cmd_run(args):
     monitor.run_loop()
 
 def _is_daemon_running(port: int) -> bool:
-    """准确检测本地 Orbit 守护服务是否已在运行（兼容 Windows 0.0.0.0 绑定与 /ping 探活）"""
-    try:
-        import urllib.request
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/ping", timeout=0.6) as resp:
-            if 200 <= resp.status < 500:
-                return True
-    except Exception:
-        pass
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.4)
-    try:
-        if s.connect_ex(("127.0.0.1", port)) == 0:
-            return True
-    except Exception:
-        pass
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
-    for host in ("127.0.0.1", "0.0.0.0"):
-        b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            b.bind((host, port))
-        except socket.error:
-            return True
-        finally:
-            try:
-                b.close()
-            except Exception:
-                pass
-    return False
+    """复用 core.utils.is_orbit_daemon_running 检测守护服务运行状态"""
+    from core.utils import is_orbit_daemon_running
+    return is_orbit_daemon_running(port)
 
 
 def cmd_start(args):
@@ -188,14 +159,20 @@ def cmd_stop(args):
     if system == "windows":
         try:
             output = subprocess.check_output(f'netstat -ano | findstr :{port}', shell=True, text=True)
+            killed_pids = set()
             for line in output.strip().splitlines():
                 parts = line.split()
                 if len(parts) >= 5 and f":{port}" in parts[1]:
                     pid = parts[-1]
-                    subprocess.run(f"taskkill /F /PID {pid}", shell=True, capture_output=True)
-                    print(f"🛑 已成功终止监控进程 (PID: {pid})。")
-                    stopped = True
-                    break
+                    if not pid.isdigit() or int(pid) <= 0 or pid in killed_pids:
+                        continue
+                    if "LISTENING" not in line and "ESTABLISHED" not in line:
+                        continue
+                    killed_pids.add(pid)
+                    kill_res = subprocess.run(f"taskkill /F /PID {pid}", shell=True, capture_output=True)
+                    if kill_res.returncode == 0:
+                        print(f"🛑 已成功终止监控进程 (PID: {pid})。")
+                        stopped = True
         except Exception:
             pass
     else:

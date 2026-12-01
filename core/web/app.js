@@ -1,5 +1,5 @@
 /**
- * Antigravity Orbit - 现代桌面核心控制器 (v3.3.21)
+ * Antigravity Orbit - 现代桌面核心控制器 (v3.6.0)
  * 实时自动保存、Google OAuth 网页授权、Claude 与 Gemini 双列配额看板、
  * 后台自动定时刷新与无感切号。
  */
@@ -570,9 +570,11 @@ function renderAccountPool() {
   if (accounts.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <div class="empty-icon">👥</div>
+        <div class="empty-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </div>
         <div class="empty-title">暂无已导入账号</div>
-        <div class="empty-desc">点击右上角【网页登录】快速授权，或【手动导入】粘贴 Token</div>
+        <div class="empty-desc">点击右上角【登录】快速授权，或【导入】粘贴凭据 / CPA 文件</div>
       </div>
     `;
     return;
@@ -862,6 +864,7 @@ function renderConfigForm() {
 
   // 4. 系统设置
   setCheckbox('custom-close-tray', Boolean(cfg.close_to_tray));
+  setCheckbox('custom-orbit-auto-update', Boolean(custom.orbit_auto_update));
   const activeInterval = custom.quota_refresh_active_interval !== undefined 
     ? custom.quota_refresh_active_interval 
     : (custom.quota_refresh_interval || 60);
@@ -889,6 +892,11 @@ function renderSystemStatus() {
   const appAutoCheck = document.getElementById('custom-app-autostart');
   if (appAutoCheck) {
     appAutoCheck.checked = Boolean(st.app_autostart);
+  }
+  if (st.app_version) {
+    document.querySelectorAll('.badge-version').forEach(el => {
+      el.textContent = 'v' + String(st.app_version).replace(/^v/i, '');
+    });
   }
   updatePerfStatus();
 }
@@ -1404,6 +1412,10 @@ function gatherCurrentConfig(isExplicitPerf = false) {
   if (closeTrayEl) {
     cfg.close_to_tray = closeTrayEl.checked;
   }
+  const orbitAutoUpdEl = document.getElementById('custom-orbit-auto-update');
+  if (orbitAutoUpdEl) {
+    cfg.customization.orbit_auto_update = orbitAutoUpdEl.checked;
+  }
   const qActiveEl = document.getElementById('custom-quota-refresh-active');
   if (qActiveEl) {
     cfg.customization.quota_refresh_active_interval = parseInt(qActiveEl.value) || 60;
@@ -1470,7 +1482,7 @@ function setupEvents() {
     'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground', 'custom-notify-hide-content',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
     'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled', 'bark-enabled', 'dingtalk-enabled', 'webhook-enabled',
-    'custom-close-tray', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
+    'custom-close-tray', 'custom-orbit-auto-update', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
     'remote-access-enabled', 'remote-allow-lan'
   ];
   autoSaveChecks.forEach(id => {
@@ -1478,6 +1490,9 @@ function setupEvents() {
     if (el) {
       el.addEventListener('change', () => {
         triggerAutoSave(0);
+        if (id === 'custom-orbit-auto-update' && el.checked) {
+          handleCheckOrbitUpdate(true);
+        }
         if (id === 'custom-quota-refresh-active' || id === 'custom-quota-refresh-idle') {
           startSmartQuotaScheduler();
         }
@@ -1837,7 +1852,7 @@ function setupEvents() {
   }
   const btnCheckUpd = document.getElementById('btn-check-orbit-update');
   const btnApplyUpd = document.getElementById('btn-apply-orbit-update');
-  if (btnCheckUpd) btnCheckUpd.addEventListener('click', handleCheckOrbitUpdate);
+  if (btnCheckUpd) btnCheckUpd.addEventListener('click', () => handleCheckOrbitUpdate(false));
   if (btnApplyUpd) btnApplyUpd.addEventListener('click', handleApplyOrbitUpdate);
 }
 
@@ -1904,7 +1919,7 @@ async function handleRestartOrbitDaemon() {
   }
 }
 
-async function handleCheckOrbitUpdate() {
+async function handleCheckOrbitUpdate(autoApplyIfFound = false) {
   if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.check_orbit_update) return;
   const btn = document.getElementById('btn-check-orbit-update');
   const btnApply = document.getElementById('btn-apply-orbit-update');
@@ -1915,14 +1930,24 @@ async function handleCheckOrbitUpdate() {
     if (res && res.success) {
       if (descEl) descEl.textContent = res.message || '检查完成';
       if (btnApply) btnApply.style.display = res.has_update ? 'inline-flex' : 'none';
-      showToast(res.message || '检查更新完成', res.has_update ? 'info' : 'success');
+      if (autoApplyIfFound === true && res.has_update) {
+        await handleApplyOrbitUpdate();
+        return;
+      }
+      if (autoApplyIfFound !== true) {
+        showToast(res.message || '检查更新完成', res.has_update ? 'info' : 'success');
+      }
     } else {
       const errMsg = (res && res.message) || '检查更新失败';
       if (descEl) descEl.textContent = errMsg;
-      showToast(errMsg, 'error');
+      if (autoApplyIfFound !== true) {
+        showToast(errMsg, 'error');
+      }
     }
   } catch (e) {
-    showToast('检查更新异常: ' + e, 'error');
+    if (autoApplyIfFound !== true) {
+      showToast('检查更新异常: ' + e, 'error');
+    }
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '检查更新'; }
   }

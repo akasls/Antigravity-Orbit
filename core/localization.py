@@ -1166,7 +1166,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.5.2"
+    ORBIT_RUNTIME_VERSION = "3.6.0"
 
     _auto_heal_lock = None
 

@@ -7,7 +7,7 @@
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Antigravity Orbit</title>
-  <link rel="stylesheet" href="app.css?v=3.3.21">
+  <link rel="stylesheet" href="app.css?v=3.6.0">
 </head>
 <body>
 
@@ -22,7 +22,7 @@
             <circle cx="12" cy="12" r="3"/>
           </svg>
           <span class="brand-title">Antigravity Orbit</span>
-          <span class="badge-version">v3.3.21</span>
+          <span class="badge-version">v3.6.0</span>
         </div>
       </div>
 
@@ -112,7 +112,7 @@
         <!-- 统计指标卡片栏 -->
         <div class="metrics-row">
           <div class="metric-card">
-            <div class="metric-icon bg-blue-subtle">
+            <div class="metric-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             </div>
             <div class="metric-content">
@@ -122,7 +122,7 @@
           </div>
 
           <div class="metric-card">
-            <div class="metric-icon bg-purple-subtle">
+            <div class="metric-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
             </div>
             <div class="metric-content">
@@ -132,21 +132,21 @@
           </div>
 
           <div class="metric-card">
-            <div class="metric-icon bg-green-subtle">
+            <div class="metric-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
             </div>
             <div class="metric-content">
-              <div class="metric-val text-success" id="metric-healthy-count">0</div>
+              <div class="metric-val" id="metric-healthy-count">0</div>
               <div class="metric-label">充足 (≥40%)</div>
             </div>
           </div>
 
           <div class="metric-card">
-            <div class="metric-icon bg-amber-subtle">
+            <div class="metric-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
             </div>
             <div class="metric-content">
-              <div class="metric-val text-warning" id="metric-low-count">0</div>
+              <div class="metric-val" id="metric-low-count">0</div>
               <div class="metric-label">紧张/耗尽 (&lt;40%)</div>
             </div>
           </div>
@@ -1193,7 +1193,7 @@
               <div class="row-info">
                 <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
                   <span>Antigravity Orbit</span>
-                  <span class="badge-version">v3.5.0</span>
+                  <span class="badge-version">v3.6.0</span>
                 </div>
                 <div class="row-desc" style="margin-top: 6px;">
                   全自动化 Antigravity 账号池管理、深度性能补丁、多语言界面本地化与任务自愈平台。
@@ -1208,6 +1208,20 @@
                   <svg style="width: 13px; height: 13px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
                   <span>访问 GitHub</span>
                 </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">自动更新插件</div>
+                <div class="row-desc">后台自动检测 GitHub 最新版本并拉取更新后平滑重启服务</div>
+                <div class="orbit-red-warning-tip">⚠️ 也许新版本可能存在不稳定因素，不追求新功能不建议开启</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="custom-orbit-auto-update">
+                  <span class="slider"></span>
+                </label>
               </div>
             </div>
 
@@ -1468,6 +1482,6 @@
   <!-- 浮动无感 Toast 容器 -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="app.js?v=3.3.21"></script>
+  <script src="app.js?v=3.6.0"></script>
 </body>
 </html>

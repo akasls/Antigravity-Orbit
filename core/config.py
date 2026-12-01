@@ -95,7 +95,7 @@ STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
 LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.6.0"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -131,6 +131,7 @@ DEFAULT_CONFIG = {
         "proxy_url": "",                # 代理地址 (支持 http/socks5)
         "proxy_bypass": "<local>;localhost;127.0.0.1;::1;127.0.0.0/8;*.local",
         "disable_auto_update": True,     # 默认开启：锁定稳定版本，禁止反重力后台静默更新导致汉化/代理/优化补丁被覆盖
+        "orbit_auto_update": False,      # 默认关闭：自动拉取 Orbit 插件 GitHub 最新版本并平滑重启 (开启前有红色风险提示)
         "enable_smooth_scrolling": False,# 硬件级长文本平滑滚动与 60FPS 渲染
         "compact_ui_mode": False,       # 紧凑代码视野模式 (有效代码显示面积提升 35%~50%)
         "prune_guide_skills": True,     # 裁剪内置说明型 Skills，节省前置 Token 预算 (默认开启并持久记忆)

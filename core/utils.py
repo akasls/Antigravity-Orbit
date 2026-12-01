@@ -30,6 +30,41 @@ def _resolve_web_root() -> Path:
     return (Path(__file__).resolve().parent / "web").resolve()
 
 
+def is_orbit_daemon_running(port: int = 49222) -> bool:
+    """准确检测本地 Orbit 守护服务是否已在运行（兼容 Windows 0.0.0.0 绑定与 /ping 探活）"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/ping", timeout=0.6) as resp:
+            if 200 <= resp.status < 500:
+                return True
+    except Exception:
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.4)
+    try:
+        if s.connect_ex(("127.0.0.1", int(port))) == 0:
+            return True
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    for host in ("127.0.0.1", "0.0.0.0"):
+        b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            b.bind((host, int(port)))
+        except socket.error:
+            return True
+        finally:
+            try:
+                b.close()
+            except Exception:
+                pass
+    return False
+
+
 class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = not sys.platform.startswith("win")
     daemon_threads = True

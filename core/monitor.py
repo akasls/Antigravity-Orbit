@@ -29,6 +29,10 @@ class AntigravityMonitor:
         self._running = True
         self._lock = None
         self._tg_poller = None
+        self._orbit_auto_updating = False
+        self._last_orbit_auto_update_check = 0.0
+        self._prev_orbit_auto_update = bool((self.config.get("customization") or {}).get("orbit_auto_update", False))
+        self._orbit_started_at = time.time()
 
 
     def get_conversation_info(self, conv_id: str) -> dict | None:
@@ -647,6 +651,65 @@ class AntigravityMonitor:
 
         threading.Thread(target=_worker, name="OrbitTunnelWatchdog", daemon=True).start()
 
+    def _ensure_orbit_auto_update(self):
+        """当用户开启「自动更新插件」时，定时静默检测 GitHub 新版本并在任务空闲时自动拉取更新与平滑重启"""
+        custom = self.config.get("customization", {}) or {}
+        enabled = bool(custom.get("orbit_auto_update", False))
+        prev_enabled = getattr(self, "_prev_orbit_auto_update", False)
+        self._prev_orbit_auto_update = enabled
+        if not enabled or getattr(self, "_orbit_auto_updating", False):
+            return
+
+        now_ts = time.time()
+        last_check = float(getattr(self, "_last_orbit_auto_update_check", 0.0))
+        just_enabled = (not prev_enabled) and enabled
+        # 刚手动开启立即触发；否则启动后等待 20s 首次检查，之后每 30 分钟检查一次
+        if not just_enabled:
+            if last_check == 0.0:
+                if now_ts - float(getattr(self, "_orbit_started_at", now_ts)) < 20.0:
+                    return
+            elif now_ts - last_check < 1800.0:
+                return
+
+        self._last_orbit_auto_update_check = now_ts
+        self._orbit_auto_updating = True
+
+        def _worker():
+            try:
+                from core.localization import LocalizationManager
+                from core.api_bridge import OrbitApi
+                if LocalizationManager.is_any_task_running():
+                    Logger.log("[AutoUpdate] 检测到任务正在执行，本次自动更新检查延后至空闲期执行", echo=False)
+                    self._last_orbit_auto_update_check = time.time() - 1740.0
+                    return
+                api = OrbitApi()
+                chk = api.check_orbit_update()
+                if not (chk and chk.get("success") and chk.get("has_update")):
+                    return
+                if LocalizationManager.is_any_task_running():
+                    Logger.log("[AutoUpdate] 检测到新版本，但当前有任务正在执行，延后至空闲期自动应用", echo=False)
+                    self._last_orbit_auto_update_check = time.time() - 1740.0
+                    return
+                remote_sha = chk.get("remote_commit", "")
+                Logger.log(f"[AutoUpdate] 检测到 Orbit 新版本 ({remote_sha})，开始自动拉取并平滑重启...")
+                res = api.apply_orbit_update()
+                if res and res.get("updated"):
+                    msg = res.get("message") or "Orbit 插件已自动更新至最新版本"
+                    Logger.log(f"[AutoUpdate] {msg}")
+                    try:
+                        LocalizationManager.show_desktop_floating_toast("Antigravity Orbit 自动更新", msg, variant="success")
+                    except Exception:
+                        pass
+                elif res and not res.get("success"):
+                    Logger.log(f"[AutoUpdate] 自动更新未能完成: {res.get('message', '')}", echo=False)
+            except Exception as ue:
+                Logger.log(f"[AutoUpdate] 自动更新巡检异常: {ue}", echo=False)
+            finally:
+                self._orbit_auto_updating = False
+
+        import threading
+        threading.Thread(target=_worker, name="OrbitAutoUpdater", daemon=True).start()
+
     def run_loop(self):
         lock_port = self.config.get("lock_port", 49222)
         api_bridge = None
@@ -695,10 +758,11 @@ class AntigravityMonitor:
                 except Exception as p_err:
                     Logger.log(f"零中断待重载巡检异常: {p_err}", echo=False)
 
-                # 1b. 自动更新后补丁丢失自愈巡检 + 公网隧道 30 秒掉线守护重连
+                # 1b. 自动更新后补丁丢失自愈巡检 + 公网隧道 30 秒掉线守护重连 + 插件自动更新检测
                 if now_ts - getattr(self, "_last_patch_heal_check", 0) >= 30.0:
                     self._last_patch_heal_check = now_ts
                     self._ensure_remote_tunnel_alive(int(lock_port))
+                    self._ensure_orbit_auto_update()
                     try:
                         from core.localization import LocalizationManager
                         healed, heal_msg = LocalizationManager.auto_heal_if_updated(self.config)
@@ -706,6 +770,8 @@ class AntigravityMonitor:
                             Logger.log(f"【补丁无感自愈】{heal_msg}")
                     except Exception as h_err:
                         Logger.log(f"补丁自愈巡检异常: {h_err}", echo=False)
+                elif bool(self.config.get("customization", {}).get("orbit_auto_update", False)) and not getattr(self, "_prev_orbit_auto_update", False):
+                    self._ensure_orbit_auto_update()
 
                 # 1c. 每小时自动清理超过 7 天的远程网页上传临时附件
                 if now_ts - getattr(self, "_last_upload_clean_ts", 0) >= 3600.0:

@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.5.0-10B981?style=for-the-badge" alt="Version v3.5.0" />
+  <img src="https://img.shields.io/badge/Version-v3.6.0-10B981?style=for-the-badge" alt="Version v3.6.0" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -179,6 +179,16 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.6.0 (2026-12-01) — 账号池样式统一、插件自动更新开关与后台连接/模型加载自愈增强
+
+- **账号池页面视觉全面统一**：
+  - 统一账号池指标卡、账号卡片头像、套餐徽章、双列配额进度条、状态标签及筛选胶囊为沉稳的明暗中性极简风格，去除渐变色块与闪烁动效，与 Antigravity 原生设置窗口及其他 Orbit 页面保持完全一致的视觉观感。
+- **Orbit 设置页新增「自动更新插件」开关**：
+  - 支持一键开启后台自动检查并拉取 GitHub 最新版本、同步暂存客户端补丁并平滑重启服务（在执行前严格校验当前无运行中任务，确保零中断）；默认关闭并附带醒目红色风险提示。
+- **后台守护唤醒、状态检测与模型加载自愈强化**：
+  - 新增 Electron IPC（`orbit:ensure-daemon`）按需唤醒桥接与 15 秒后台断线巡检，设置页「重新连接」按钮可直接拉起本地无头服务。
+  - 修复 Windows 下 `0.0.0.0:49222` 监听复用导致的进程状态误报问题，完善 HTTP 代理环境下 `Language Server` HTTP/2 `EOF` 防护（`GODEBUG=http2client=0`）与瞬态 `Error Loading Models (EOF)` 横幅自动恢复。
 
 ### v3.5.0 (2026-11-30) — 远程网页控制台全面升级、常驻公网隧道与无感切号体验优化
 
