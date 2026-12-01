@@ -2433,7 +2433,7 @@ console.log('OK_EMBED');
             "const eng = new LocalizationEngine();"
             "const js = eng.generateRuntimeScript(false, { auto_switch_on_low_quota: true }, false);"
             "new vm.Script(js);"
-            "if (!js.includes('autoDismissAntigravityPopups') || !js.includes('One last thing before getting started') || !js.includes('now available')) throw new Error('missing auto dismiss');"
+            "if (!js.includes('autoDismissAntigravityPopups') || !js.includes('_scanRootForPopups') || !js.includes('trackedShadowRoots') || !js.includes('One last thing before getting started') || !js.includes('now available')) throw new Error('missing auto dismiss');"
             "if (js.includes(\"sendOrbitNotification('低额度预警\")) throw new Error('should not send webhook on auto switch');"
             "console.log('RUNTIME_POPUP_OK');"
         )

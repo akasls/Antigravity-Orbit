@@ -1484,12 +1484,14 @@
     const healingTimer = setInterval(runHealingCheckCycle, 1000);
     let activeObserver = null;
     let autoDismissTimer = null;
+    let startupBurstTimer = null;
+    const trackedShadowRoots = new Set();
 
     /**
-     * 自动确认/关闭 Antigravity 客户端切换账号后阻塞任务的引导确认弹窗，
-     * 以及右下角「xxx now available! / 忽略」推广卡片（严格避开 Orbit 设置、代码区与危险确认框）
+     * 自动确认/关闭 Antigravity 客户端启动/切换账号后阻塞任务的引导确认弹窗，
+     * 以及右下角「xxx now available! / 忽略」推广卡片（穿透 Shadow DOM、严格避开 Orbit 设置、代码区与危险确认框）
      */
-    const ONBOARDING_MODAL_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|Optimized for you[\s\S]{0,600}You are in control|Continue with different account|Account\s+(?:has\s+)?changed|开始前的最后一步|使用其他账号继续|已针对您的账号关闭遥测)/i;
+    const ONBOARDING_MODAL_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|A few things to know,\s*and a couple settings to review|Optimized for you[\s\S]{0,600}You are in control|Continue with different account|Account\s+(?:has\s+)?changed|开始前的最后一步|使用其他账号继续|已针对您的账号关闭遥测)/i;
     const PROMO_CARD_RE = /(?:\bnow available\b!?|新模型|现已可用|现已推出|全新上线|What's new in Antigravity|Introducing\s+Gemini)/i;
     const DANGEROUS_MODAL_RE = /(?:permanently\s+delete|永久删除|不可撤销|cannot\s+be\s+undone|terminal\s+command|执行终端命令|Run command|Ask every time)/i;
     const CONTINUE_BTN_RE = /^(?:Continue|Continue with different account|Confirm|Accept|OK|Got it|继续|继续使用|使用其他账号继续|确认|确定|知道了|好的)$/i;
@@ -1504,73 +1506,59 @@
         return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
     }
 
-    function autoDismissAntigravityPopups(scope = document) {
-        try {
-            const rootDoc = scope && scope.querySelectorAll ? scope : document;
-            const candidates = new Set();
+    function _scanRootForPopups(rootNode) {
+        if (!rootNode || !rootNode.querySelectorAll) return false;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
 
-            rootDoc.querySelectorAll(
-                '[role="dialog"], [role="alertdialog"], [data-radix-dialog-content], [aria-modal="true"], [role="status"], [data-sonner-toast], div[class*="fixed"]'
-            ).forEach(el => candidates.add(el));
+        // A. 按钮向上回溯优先策略：直接定位 Continue / 确认 / 忽略 按钮再校验最近弹窗容器（兼容非 fixed 容器与 Shadow DOM）
+        const buttons = rootNode.querySelectorAll('button, [role="button"], a');
+        for (const btn of buttons) {
+            if (!isVisibleClickable(btn) || btn.getAttribute('data-orbit-dismiss-clicked') === '1') continue;
+            if (btn.closest('#orbit-embedded-iframe, #orbit-nonblocking-toast-box, .orbit-settings-nav')) continue;
+            const bTxt = (btn.innerText || btn.textContent || '').trim();
+            const aria = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim();
+            const isContinue = CONTINUE_BTN_RE.test(bTxt);
+            const isDismiss = DISMISS_BTN_RE.test(bTxt) || /^(?:close|dismiss|ignore|关闭|忽略)$/i.test(aria);
+            if (!isContinue && !isDismiss) continue;
 
-            if (document.body) {
-                document.body.querySelectorAll('div, section, aside').forEach(el => {
-                    if (candidates.has(el)) return;
-                    const cls = typeof el.className === 'string' ? el.className : '';
-                    if (cls.includes('fixed') || (el.style && el.style.position === 'fixed')) {
-                        candidates.add(el);
-                        return;
-                    }
-                    const st = window.getComputedStyle(el);
-                    if (st.position === 'fixed' && st.display !== 'none' && st.visibility !== 'hidden') {
-                        candidates.add(el);
-                    }
-                });
-            }
+            let cur = btn.parentElement;
+            for (let depth = 0; depth < 10 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+                if (cur.id === 'root' || cur.id === 'app') break;
+                const txt = (cur.innerText || cur.textContent || '').trim();
+                if (!txt) { cur = cur.parentElement; continue; }
+                if (txt.includes('Antigravity Orbit') || txt.includes('Orbit 设置') || txt.includes('账号池')) break;
+                if (DANGEROUS_MODAL_RE.test(txt)) break;
 
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-
-            for (const el of candidates) {
-                if (!el || el.id === 'orbit-nonblocking-toast-box' || el.closest('#orbit-nonblocking-toast-box')) continue;
-                if (el.querySelector('#orbit-embedded-iframe') || el.closest('#orbit-embedded-iframe')) continue;
-                if (el.getAttribute('data-orbit-dismiss-clicked') === '1') continue;
-
-                const txt = (el.innerText || el.textContent || '').trim();
-                if (!txt) continue;
-                if (txt.includes('Antigravity Orbit') || txt.includes('Orbit 设置') || txt.includes('账号池')) continue;
-                if (DANGEROUS_MODAL_RE.test(txt)) continue;
-
-                const rect = el.getBoundingClientRect();
-                if (rect.width < 100 || rect.height < 50) continue;
-
-                // 1. 切号后阻塞型引导弹窗 ("One last thing before getting started..." -> Continue)
-                if (txt.length <= 4500 && ONBOARDING_MODAL_RE.test(txt)) {
-                    const btns = Array.from(el.querySelectorAll('button, [role="button"]')).filter(isVisibleClickable);
-                    const hit = btns.find(b => CONTINUE_BTN_RE.test((b.innerText || b.textContent || '').trim()));
-                    if (hit) {
-                        el.setAttribute('data-orbit-dismiss-clicked', '1');
-                        hit.click();
+                if (isContinue && txt.length <= 4500 && ONBOARDING_MODAL_RE.test(txt)) {
+                    btn.setAttribute('data-orbit-dismiss-clicked', '1');
+                    cur.setAttribute('data-orbit-dismiss-clicked', '1');
+                    btn.click();
+                    return true;
+                }
+                const rect = cur.getBoundingClientRect();
+                const isFloatingCard = rect.width >= 120 && rect.width <= 620 && rect.height >= 50 && rect.height <= 460 && txt.length <= 450;
+                const isBottomRight = rect.bottom >= vh - 180 && rect.right >= vw - 220;
+                if (isDismiss && isFloatingCard && (PROMO_CARD_RE.test(txt) || isBottomRight)) {
+                    if (!/(?:quota|429|error|failed|retry|sign in|login|登录|失败|重试|报错|异常)/i.test(txt)) {
+                        btn.setAttribute('data-orbit-dismiss-clicked', '1');
+                        cur.setAttribute('data-orbit-dismiss-clicked', '1');
+                        btn.click();
                         return true;
                     }
                 }
+                cur = cur.parentElement;
+            }
+        }
+        return false;
+    }
 
-                // 2. 右下角推广提示卡片 ("Gemini 4 Hydrogen now available!" -> 忽略/Dismiss)
-                const isFloatingCard = rect.width <= 620 && rect.height <= 460 && txt.length <= 450;
-                const isBottomRight = rect.bottom >= vh - 180 && rect.right >= vw - 220;
-                if (isFloatingCard && (PROMO_CARD_RE.test(txt) || isBottomRight)) {
-                    if (/(?:quota|429|error|failed|retry|sign in|login|登录|失败|重试|报错|异常)/i.test(txt)) continue;
-                    const btns = Array.from(el.querySelectorAll('button, [role="button"], a')).filter(isVisibleClickable);
-                    const dismissBtn = btns.find(b => {
-                        const bTxt = (b.innerText || b.textContent || '').trim();
-                        const aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-                        return DISMISS_BTN_RE.test(bTxt) || /^(?:close|dismiss|ignore|关闭|忽略)$/i.test(aria);
-                    });
-                    if (dismissBtn) {
-                        el.setAttribute('data-orbit-dismiss-clicked', '1');
-                        dismissBtn.click();
-                        return true;
-                    }
+    function autoDismissAntigravityPopups(scope = document) {
+        try {
+            if (_scanRootForPopups(scope && scope.querySelectorAll ? scope : document)) return true;
+            for (const sr of trackedShadowRoots) {
+                if (sr && sr.host && sr.host.isConnected) {
+                    if (_scanRootForPopups(sr)) return true;
                 }
             }
         } catch (e) {}
@@ -1657,11 +1645,12 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.5.1';
+        window.__orbitRuntimeVersion = '3.5.2';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
             try { if (autoDismissTimer) { clearInterval(autoDismissTimer); autoDismissTimer = null; } } catch (e) {}
+            try { if (startupBurstTimer) { clearInterval(startupBurstTimer); startupBurstTimer = null; } } catch (e) {}
             try { if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; } } catch (e) {}
             try { if (activeObserver) { activeObserver.disconnect(); activeObserver = null; } } catch (e) {}
         };
@@ -2096,6 +2085,17 @@
         if (!autoDismissTimer) {
             autoDismissTimer = setInterval(() => autoDismissAntigravityPopups(document), 1000);
         }
+        if (!startupBurstTimer) {
+            let burstCount = 0;
+            startupBurstTimer = setInterval(() => {
+                burstCount++;
+                autoDismissAntigravityPopups(document);
+                if (burstCount >= 50) {
+                    clearInterval(startupBurstTimer);
+                    startupBurstTimer = null;
+                }
+            }, 350);
+        }
 
         try {
             translateNode(root);
@@ -2154,6 +2154,7 @@
             Element.prototype.attachShadow = function(...args) {
                 const shadowRoot = originalAttachShadow.apply(this, args);
                 try {
+                    trackedShadowRoots.add(shadowRoot);
                     if (cfg.hide_ide_buttons === true || cfg.clean_ui === true) {
                         injectIdeHidingStyle(shadowRoot);
                         removeIdeHeaderButtons(shadowRoot);
@@ -2166,6 +2167,7 @@
                     }
                     if (activeObserver) activeObserver.observe(shadowRoot, config);
                     translateNode(shadowRoot);
+                    autoDismissAntigravityPopups(shadowRoot);
                 } catch (e) {}
                 return shadowRoot;
             };

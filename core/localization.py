@@ -1166,6 +1166,8 @@ class LocalizationManager:
         except Exception:
             return False
 
+    ORBIT_RUNTIME_VERSION = "3.5.2"
+
     _auto_heal_lock = None
 
     @classmethod
@@ -1208,19 +1210,40 @@ class LocalizationManager:
             if not st.get("installed"):
                 return False, "未检测到 Antigravity 安装目录"
 
-            repatched_asar = False
-            if not st.get("is_localized"):
-                ok, msg = cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
-                repatched_asar = ok
+            res_dir = Path(st["resources_dir"])
+            staged_asar = res_dir / "app.asar.new"
+            meta_file = res_dir / ".localization_info.json"
+            installed_rt_ver = ""
+            if meta_file.exists():
+                try:
+                    installed_rt_ver = str(json.loads(meta_file.read_text(encoding="utf-8")).get("runtime_version") or "")
+                except Exception:
+                    pass
 
-            # 若反重力正在运行，检查渲染进程是否已挂载 Orbit Runtime，若未挂载或刚重打补丁则立即通过 CDP 热注入
+            # 若已有暂存补丁包且当前反重力未运行，毫秒级原子替换生效
+            if staged_asar.exists() and not cls.is_running():
+                c_ok, _ = cls.commit_staged_asar(st.get("install_dir"))
+                if c_ok:
+                    return True, "已自动应用暂存的最新客户端补丁"
+
+            repatched_asar = False
+            needs_rebuild = (not st.get("is_localized")) or (installed_rt_ver != cls.ORBIT_RUNTIME_VERSION)
+            if needs_rebuild:
+                if not cls.is_running():
+                    ok, _ = cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
+                    repatched_asar = ok
+                elif not staged_asar.exists():
+                    # 反重力运行中时只后台打包暂存，不打断当前任务；等客户端退出或重启时立即替换生效
+                    cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
+
+            # 若反重力正在运行，检查渲染进程是否已挂载最新 Orbit Runtime，若未挂载或版本落后则立即通过 CDP 热注入
             if cls.is_running():
                 targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
                 need_cdp_inject = repatched_asar
                 if not need_cdp_inject and targets:
                     active_flag = cls._cdp_eval_js(
                         targets[0]["webSocketDebuggerUrl"],
-                        "Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '3.5.1')",
+                        f"Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '{cls.ORBIT_RUNTIME_VERSION}')",
                         timeout=2.0,
                     )
                     if not active_flag:
@@ -1228,10 +1251,10 @@ class LocalizationManager:
                 if need_cdp_inject and targets:
                     cls.hot_inject_runtime_via_cdp(cfg)
                     cls.sync_electron_session_proxy_via_cdp()
-                    return True, "已通过零中断热修复恢复反重力汉化、代理与界面优化配置"
+                    return True, "已通过零中断热修复恢复反重力汉化、弹窗清理、代理与界面优化配置"
 
             if repatched_asar:
-                return True, "已自动重注反重力更新后的 app.asar 补丁"
+                return True, "已自动更新反重力客户端补丁 (app.asar)"
             return False, "当前补丁状态正常"
         except Exception as e:
             return False, f"自动自愈异常: {e}"
