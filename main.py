@@ -53,23 +53,72 @@ from core.config import (
 )
 from core.utils import Logger
 
+def _get_manual_stop_marker() -> Path:
+    return CONFIG_FILE.parent / ".manual_stop"
+
+
+def _set_manual_stop_marker(stopped: bool):
+    marker = _get_manual_stop_marker()
+    try:
+        if stopped:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(int(time.time())), encoding="utf-8")
+        elif marker.exists():
+            marker.unlink()
+    except Exception:
+        pass
+
+
 def cmd_run(args):
     """前台运行监控服务"""
+    _set_manual_stop_marker(False)
     from core.monitor import AntigravityMonitor
     monitor = AntigravityMonitor()
     monitor.run_loop()
 
+def _is_daemon_running(port: int) -> bool:
+    """准确检测本地 Orbit 守护服务是否已在运行（兼容 Windows 0.0.0.0 绑定与 /ping 探活）"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/ping", timeout=0.6) as resp:
+            if 200 <= resp.status < 500:
+                return True
+    except Exception:
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.4)
+    try:
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    for host in ("127.0.0.1", "0.0.0.0"):
+        b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            b.bind((host, port))
+        except socket.error:
+            return True
+        finally:
+            try:
+                b.close()
+            except Exception:
+                pass
+    return False
+
+
 def cmd_start(args):
     """启动后台常驻服务"""
+    _set_manual_stop_marker(False)
     cfg = load_config()
     port = cfg.get("lock_port", 49222)
 
     # 检查是否已经在运行
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", port))
-        s.close()
-    except socket.error:
+    if _is_daemon_running(port):
         print(f"⚠️ 监控服务已经在运行中 (端口 {port} 已被占用)。")
         return
 
@@ -84,8 +133,10 @@ def cmd_start(args):
         cmd = f'"{runner}" "{main_py}" run'
 
         try:
-            # 优先使用 PowerShell WMI 创建，脱离当前命令行会话生命周期
-            ps_cmd = f'Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine = \'{cmd}\'}}'
+            # 优先使用 PowerShell WMI 创建，脱离当前命令行会话生命周期并显式指定工作目录
+            cwd_esc = str(PROJECT_ROOT).replace("'", "''")
+            cmd_esc = cmd.replace("'", "''")
+            ps_cmd = f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine = '{cmd_esc}'; CurrentDirectory = '{cwd_esc}'}}"
             res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
             if res.returncode == 0 and "ProcessId" in res.stdout:
                 print("🚀 Antigravity 监控服务已在后台静默启动！")
@@ -95,7 +146,7 @@ def cmd_start(args):
             pass
 
         # 回退为标准 Popen
-        subprocess.Popen([runner, str(main_py), "run"], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+        subprocess.Popen([runner, str(main_py), "run"], cwd=str(PROJECT_ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
         print("🚀 Antigravity 监控服务已在后台启动！")
 
     else:
@@ -107,6 +158,7 @@ def cmd_start(args):
 
 def cmd_stop(args):
     """停止后台监控服务"""
+    _set_manual_stop_marker(True)
     cfg = load_config()
     port = cfg.get("lock_port", 49222)
     system = platform.system().lower()
@@ -169,13 +221,7 @@ def cmd_status(args):
     port = cfg.get("lock_port", 49222)
     
     # 检查运行状态
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    is_running = False
-    try:
-        s.bind(("127.0.0.1", port))
-        s.close()
-    except socket.error:
-        is_running = True
+    is_running = _is_daemon_running(port)
 
     print("=" * 45)
     print("📊【Antigravity Notifier 运行状态】")

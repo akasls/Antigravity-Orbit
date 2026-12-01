@@ -1261,7 +1261,9 @@
         consecutiveWorkingSeconds: 0,
         hasNotifiedQuota: false,
         hasNotifiedMaxRetries: false,
-        lastAutoSwitchTs: 0
+        lastAutoSwitchTs: 0,
+        lastModelRecoveryTs: 0,
+        modelRecoveryAttempts: 0
     };
 
     function checkQuotaLimits(data) {
@@ -1380,6 +1382,52 @@
                     }
                 }
             }
+
+            // 检测是否有模型加载瞬态网络/EOF异常 ("Error Loading Models ... EOF") 并主动刷新模型状态、清除陈旧报错横幅
+            try {
+                const MODEL_LOAD_TRANSIENT_RE = /(?:Error\s+Loading\s+Models|fetchAvailableModels|加载模型(?:列表)?失败)[\s\S]{0,240}(?:\bEOF\b|context\s+deadline\s+exceeded|i\/o\s+timeout|connection\s+reset|TLS\s+handshake|ECONNRESET|ETIMEDOUT|socket\s+hang\s+up)/i;
+                const MODEL_LOAD_FATAL_AUTH_RE = /(?:\b401\b|unauthenticated|invalid_grant|sign\s*in|re-?authenticate|unauthorized)/i;
+                const modelAlertEls = document.querySelectorAll('[role="alert"], [class*="error-message"], [class*="error-banner"], [class*="error-card"], [class*="alert"], [data-testid*="error"]');
+                let staleModelAlert = null;
+                for (let i = 0; i < modelAlertEls.length; i++) {
+                    const el = modelAlertEls[i];
+                    if (!el || el.offsetParent === null) continue;
+                    if (el.closest('#antigravity-orbit-settings-panel, #orbit-embedded-iframe, #orbit-nonblocking-toast-box')) continue;
+                    const txt = (el.textContent || '').trim();
+                    if (txt && txt.length <= 600 && MODEL_LOAD_TRANSIENT_RE.test(txt) && !MODEL_LOAD_FATAL_AUTH_RE.test(txt)) {
+                        staleModelAlert = el;
+                        break;
+                    }
+                }
+                if (staleModelAlert) {
+                    const nowMs = Date.now();
+                    if (nowMs - healingState.lastModelRecoveryTs >= 5000 && healingState.modelRecoveryAttempts < 6) {
+                        healingState.lastModelRecoveryTs = nowMs;
+                        healingState.modelRecoveryAttempts++;
+                        const csrf = typeof getCsrfToken === 'function' ? getCsrfToken() : '';
+                        const headers = { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' };
+                        if (csrf) headers['x-codeium-csrf-token'] = csrf;
+                        fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                            method: 'POST',
+                            headers: headers,
+                            credentials: 'include',
+                            body: '{}'
+                        }).then(r => r.ok ? r.json() : null).then(data => {
+                            const cfgs = (data && data.userStatus && data.userStatus.cascadeModelConfigData && data.userStatus.cascadeModelConfigData.clientModelConfigs) || [];
+                            if (cfgs.length > 0 && staleModelAlert && staleModelAlert.isConnected) {
+                                const closeBtn = staleModelAlert.querySelector('button[aria-label*="close" i], button[aria-label*="dismiss" i], button[title*="close" i], button');
+                                if (closeBtn && !closeBtn.disabled) {
+                                    closeBtn.click();
+                                }
+                                healingState.modelRecoveryAttempts = 0;
+                                try { fetchQuotaSummary(); } catch (e) {}
+                            }
+                        }).catch(() => {});
+                    }
+                } else if (healingState.modelRecoveryAttempts > 0) {
+                    healingState.modelRecoveryAttempts = 0;
+                }
+            } catch (e) {}
 
             if (detectedErrorText || retryBtn) {
                 const errLower = detectedErrorText.toLowerCase();
@@ -1874,8 +1922,8 @@
                         <iframe id="antigravity-orbit-settings-iframe" title="Antigravity Orbit"></iframe>
                         <div class="orbit-settings-offline">
                             <div style="font-size: 15px; font-weight: 600;">Antigravity Orbit 后台服务未连接</div>
-                            <div style="font-size: 12.5px; opacity: 0.72; max-width: 360px;">
-                                请确认 Orbit 后台守护服务已启动（可运行 <code>python main.py start</code>，或重启反重力客户端自动拉起）。
+                            <div class="orbit-settings-offline-hint" style="font-size: 12.5px; opacity: 0.72; max-width: 380px;">
+                                请确认 Orbit 后台守护服务已启动（可点击下方「重新连接」自动拉起，或运行 <code>python main.py start</code>）。
                             </div>
                             <button type="button" class="orbit-settings-offline-btn">重新连接</button>
                         </div>
@@ -1885,9 +1933,35 @@
 
                 const iframe = panel.querySelector('#antigravity-orbit-settings-iframe');
                 const offlineBox = panel.querySelector('.orbit-settings-offline');
+                const offlineHint = panel.querySelector('.orbit-settings-offline-hint');
                 const retryBtn = panel.querySelector('.orbit-settings-offline-btn');
                 let iframeLoaded = false;
                 let currentOrbitTab = 'accounts';
+                let isReconnectingOrbit = false;
+                const defaultOfflineHintHtml = '请确认 Orbit 后台守护服务已启动（可点击下方「重新连接」自动拉起，或运行 <code>python main.py start</code>）。';
+
+                const checkOrbitPing = async () => {
+                    try {
+                        const pingRes = await fetch(`${orbitBaseUrl}/ping`, { method: 'GET', cache: 'no-store' });
+                        return !!pingRes.ok;
+                    } catch (e) {
+                        return false;
+                    }
+                };
+
+                const invokeEnsureOrbitDaemon = async () => {
+                    try {
+                        if (typeof globalThis !== 'undefined' && globalThis.__orbitPreloadBridge && typeof globalThis.__orbitPreloadBridge.ensureDaemon === 'function') {
+                            return await globalThis.__orbitPreloadBridge.ensureDaemon();
+                        }
+                    } catch (e) {}
+                    try {
+                        if (window.orbitBridge && typeof window.orbitBridge.ensureDaemon === 'function') {
+                            return await window.orbitBridge.ensureDaemon();
+                        }
+                    } catch (e) {}
+                    return null;
+                };
 
                 const syncHostSurfaceBg = () => {
                     try {
@@ -1911,7 +1985,20 @@
                     section.querySelectorAll('.orbit-settings-nav-btn').forEach((b) => b.removeAttribute('data-orbit-active'));
                 };
 
-                const openOrbitTab = async (tabId) => {
+                const mountOnlineIframe = (tabId, theme) => {
+                    offlineBox.style.display = 'none';
+                    if (offlineHint) offlineHint.innerHTML = defaultOfflineHintHtml;
+                    iframe.style.display = 'block';
+                    if (!iframeLoaded) {
+                        iframeLoaded = true;
+                        iframe.src = `${orbitBaseUrl}/ui/?embedded=1&tab=${encodeURIComponent(tabId)}&theme=${encodeURIComponent(theme)}`;
+                    } else if (iframe.contentWindow) {
+                        iframe.contentWindow.postMessage({ type: 'orbit-theme', theme }, '*');
+                        iframe.contentWindow.postMessage({ type: 'orbit-switch-tab', tab: tabId }, '*');
+                    }
+                };
+
+                const openOrbitTab = async (tabId, allowAutoWake = true) => {
                     currentOrbitTab = tabId;
                     const theme = syncHostSurfaceBg();
                     panel.classList.add('orbit-panel-visible');
@@ -1924,27 +2011,75 @@
                         }
                     });
 
-                    try {
-                        const pingRes = await fetch(`${orbitBaseUrl}/ping`, { method: 'GET' });
-                        if (!pingRes.ok) throw new Error('offline');
-                        offlineBox.style.display = 'none';
-                        iframe.style.display = 'block';
-                        if (!iframeLoaded) {
-                            iframeLoaded = true;
-                            iframe.src = `${orbitBaseUrl}/ui/?embedded=1&tab=${encodeURIComponent(tabId)}&theme=${encodeURIComponent(theme)}`;
-                        } else if (iframe.contentWindow) {
-                            iframe.contentWindow.postMessage({ type: 'orbit-theme', theme }, '*');
-                            iframe.contentWindow.postMessage({ type: 'orbit-switch-tab', tab: tabId }, '*');
+                    if (await checkOrbitPing()) {
+                        mountOnlineIframe(tabId, theme);
+                        return true;
+                    }
+
+                    if (allowAutoWake) {
+                        if (offlineHint) offlineHint.textContent = '检测到后台服务未响应，正在尝试自动拉起并连接...';
+                        if (retryBtn) {
+                            retryBtn.disabled = true;
+                            retryBtn.textContent = '正在拉起并重连...';
                         }
-                    } catch (e) {
                         iframeLoaded = false;
                         iframe.style.display = 'none';
                         offlineBox.style.display = 'flex';
+                        await invokeEnsureOrbitDaemon();
+                        for (let attempt = 0; attempt < 6; attempt++) {
+                            if (await checkOrbitPing()) {
+                                if (retryBtn) {
+                                    retryBtn.disabled = false;
+                                    retryBtn.textContent = '重新连接';
+                                }
+                                mountOnlineIframe(tabId, theme);
+                                return true;
+                            }
+                            await new Promise((r) => setTimeout(r, 350));
+                        }
+                        if (retryBtn) {
+                            retryBtn.disabled = false;
+                            retryBtn.textContent = '重新连接';
+                        }
+                        if (offlineHint) offlineHint.innerHTML = defaultOfflineHintHtml;
+                        return false;
                     }
+
+                    iframeLoaded = false;
+                    iframe.style.display = 'none';
+                    offlineBox.style.display = 'flex';
+                    return false;
                 };
 
                 if (retryBtn) {
-                    retryBtn.addEventListener('click', () => openOrbitTab(currentOrbitTab));
+                    retryBtn.addEventListener('click', async () => {
+                        if (isReconnectingOrbit) return;
+                        isReconnectingOrbit = true;
+                        retryBtn.disabled = true;
+                        retryBtn.textContent = '正在拉起并重连...';
+                        if (offlineHint) offlineHint.textContent = '正在拉起 Orbit 后台服务并检测端口 49222...';
+                        try {
+                            const ipcRes = await invokeEnsureOrbitDaemon();
+                            for (let attempt = 0; attempt < 8; attempt++) {
+                                if (await checkOrbitPing()) {
+                                    mountOnlineIframe(currentOrbitTab, syncHostSurfaceBg());
+                                    return;
+                                }
+                                await new Promise((r) => setTimeout(r, 400));
+                            }
+                            if (offlineHint) {
+                                if (ipcRes === null) {
+                                    offlineHint.innerHTML = '当前客户端尚未加载后台拉起桥接，请先运行 <code>python main.py start</code>，或重启反重力客户端生效。';
+                                } else {
+                                    offlineHint.innerHTML = defaultOfflineHintHtml;
+                                }
+                            }
+                        } finally {
+                            isReconnectingOrbit = false;
+                            retryBtn.disabled = false;
+                            retryBtn.textContent = '重新连接';
+                        }
+                    });
                 }
 
                 // 2. 在左侧设置栏滚动区中注入 Antigravity Orbit 分组 (放在底部 flex-1 占位之前，不遮挡 Projects 项目列表)

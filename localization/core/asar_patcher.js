@@ -275,7 +275,21 @@ class AsarPatcher {
         const regexOld = /\/\* === ANTIGRAVITY_LOCALIZATION_START === \*\/[\s\S]*?\/\* === ANTIGRAVITY_LOCALIZATION_END === \*\//g;
         content = content.replace(regexOld, '');
 
-        const injected = `${content}\n\n${SIGNATURE_START}\n${runtimeJs}\n${SIGNATURE_END}\n`;
+        const orbitPreloadBridge = `/* === ORBIT_IPC_PRELOAD_BRIDGE === */
+try {
+    const _eb = (typeof electron_1 !== 'undefined' && electron_1) ? electron_1 : (typeof require === 'function' ? require('electron') : null);
+    if (_eb && _eb.ipcRenderer && typeof _eb.ipcRenderer.invoke === 'function') {
+        const _orbitBridgeObj = {
+            ensureDaemon: () => _eb.ipcRenderer.invoke('orbit:ensure-daemon')
+        };
+        try { globalThis.__orbitPreloadBridge = _orbitBridgeObj; } catch (e) {}
+        if (_eb.contextBridge && typeof _eb.contextBridge.exposeInMainWorld === 'function') {
+            try { _eb.contextBridge.exposeInMainWorld('orbitBridge', _orbitBridgeObj); } catch (e) {}
+        }
+    }
+} catch (e) {}`;
+
+        const injected = `${content}\n\n${SIGNATURE_START}\n${orbitPreloadBridge}\n${runtimeJs}\n${SIGNATURE_END}\n`;
         fs.writeFileSync(preloadPath, injected, 'utf-8');
         console.log('[注入] preload.js 注入完成。');
     }
@@ -819,33 +833,99 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                     `        };\n` +
                     `        globalThis.__applyOrbitDynamicProxy();\n` +
                     `        setInterval(globalThis.__applyOrbitDynamicProxy, 2500);\n` +
-                    `        // 自动静默拉起 Orbit 无头后台服务 (127.0.0.1:49222)，为反重力内置设置弹窗提供完整后端能力，无需独立窗口\n` +
-                    `        (function _ensureOrbitHeadlessDaemon() {\n` +
+                    `        // Orbit 无头后台服务守护与按需拉起引擎 (127.0.0.1:49222)：支持启动拉起、15s 断线自愈以及设置页「重新连接」IPC 唤醒\n` +
+                    `        const _httpMod = require('http');\n` +
+                    `        let _lastOrbitSpawnAt = 0;\n` +
+                    `        let _orbitSpawnPromise = null;\n` +
+                    `        const _resolveOrbitPaths = () => {\n` +
+                    `            const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
+                    `            const _appdata = process.env.APPDATA || (_home ? path.join(_home, 'AppData', 'Roaming') : '');\n` +
+                    `            const _dir = _appdata ? path.join(_appdata, 'Antigravity-Orbit') : (_home ? path.join(_home, '.antigravity-orbit') : '');\n` +
+                    `            return {\n` +
+                    `                dir: _dir,\n` +
+                    `                launchFile: _dir ? path.join(_dir, '.orbit_launch.json') : '',\n` +
+                    `                manualStopFile: _dir ? path.join(_dir, '.manual_stop') : ''\n` +
+                    `            };\n` +
+                    `        };\n` +
+                    `        const _pingOrbitDaemon = (port, timeoutMs = 450) => new Promise((resolve) => {\n` +
                     `            try {\n` +
-                    `                const _net = require('net');\n` +
-                    `                const _cp = require('child_process');\n` +
-                    `                const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
-                    `                const _appdata = process.env.APPDATA || (_home ? path.join(_home, 'AppData', 'Roaming') : '');\n` +
-                    `                const _launchFile = _appdata ? path.join(_appdata, 'Antigravity-Orbit', '.orbit_launch.json') : (_home ? path.join(_home, '.antigravity-orbit', '.orbit_launch.json') : '');\n` +
-                    `                if (!_launchFile || !fs.existsSync(_launchFile)) return;\n` +
-                    `                const _info = JSON.parse(fs.readFileSync(_launchFile, 'utf8'));\n` +
+                    `                const _req = _httpMod.get({ host: '127.0.0.1', port: port, path: '/ping', timeout: timeoutMs }, (res) => {\n` +
+                    `                    res.resume();\n` +
+                    `                    resolve(res.statusCode >= 200 && res.statusCode < 500);\n` +
+                    `                });\n` +
+                    `                _req.on('timeout', () => { try { _req.destroy(); } catch (e) {} resolve(false); });\n` +
+                    `                _req.on('error', () => resolve(false));\n` +
+                    `            } catch (e) { resolve(false); }\n` +
+                    `        });\n` +
+                    `        globalThis.__ensureOrbitHeadlessDaemon = async function(opts = {}) {\n` +
+                    `            const forceLaunch = !!(opts && opts.forceLaunch);\n` +
+                    `            const waitForReady = !!(opts && opts.waitForReady);\n` +
+                    `            const clearManualStop = !!(opts && opts.clearManualStop);\n` +
+                    `            try {\n` +
+                    `                const { launchFile, manualStopFile } = _resolveOrbitPaths();\n` +
+                    `                if (!launchFile || !fs.existsSync(launchFile)) return { ok: false, running: false, reason: 'missing_launch_manifest' };\n` +
+                    `                const _info = JSON.parse(fs.readFileSync(launchFile, 'utf8'));\n` +
                     `                const _port = parseInt(_info.port, 10) || 49222;\n` +
-                    `                const _sock = _net.createConnection({ host: '127.0.0.1', port: _port });\n` +
-                    `                _sock.setTimeout(350);\n` +
-                    `                _sock.on('connect', () => { _sock.destroy(); });\n` +
-                    `                const _spawnDaemon = () => {\n` +
-                    `                    try {\n` +
-                    `                        if (Array.isArray(_info.cmd) && _info.cmd.length > 0 && fs.existsSync(_info.cmd[0])) {\n` +
-                    `                            const _child = _cp.spawn(_info.cmd[0], _info.cmd.slice(1), { cwd: _info.cwd || undefined, detached: true, stdio: 'ignore', windowsHide: true });\n` +
-                    `                            _child.unref();\n` +
-                    `                            console.log('[Orbit 嵌入式伴侣] 已随反重力自动静默启动无头后台服务');\n` +
+                    `                if (await _pingOrbitDaemon(_port, 450)) {\n` +
+                    `                    return { ok: true, running: true, spawned: false, port: _port };\n` +
+                    `                }\n` +
+                    `                if (!forceLaunch && manualStopFile && fs.existsSync(manualStopFile)) {\n` +
+                    `                    return { ok: false, running: false, reason: 'manual_stop' };\n` +
+                    `                }\n` +
+                    `                if (clearManualStop && manualStopFile && fs.existsSync(manualStopFile)) {\n` +
+                    `                    try { fs.unlinkSync(manualStopFile); } catch (e) {}\n` +
+                    `                }\n` +
+                    `                if (!_orbitSpawnPromise) {\n` +
+                    `                    _orbitSpawnPromise = (async () => {\n` +
+                    `                        try {\n` +
+                    `                            const now = Date.now();\n` +
+                    `                            if (now - _lastOrbitSpawnAt >= 3500) {\n` +
+                    `                                if (!Array.isArray(_info.cmd) || _info.cmd.length === 0 || !fs.existsSync(_info.cmd[0])) {\n` +
+                    `                                    return { ok: false, running: false, reason: 'missing_executable' };\n` +
+                    `                                }\n` +
+                    `                                _lastOrbitSpawnAt = now;\n` +
+                    `                                const _cp = require('child_process');\n` +
+                    `                                const _child = _cp.spawn(_info.cmd[0], _info.cmd.slice(1), {\n` +
+                    `                                    cwd: (_info.cwd && fs.existsSync(_info.cwd)) ? _info.cwd : undefined,\n` +
+                    `                                    detached: true,\n` +
+                    `                                    stdio: 'ignore',\n` +
+                    `                                    windowsHide: true\n` +
+                    `                                });\n` +
+                    `                                _child.unref();\n` +
+                    `                                console.log('[Orbit 嵌入式伴侣] 已自动静默拉起无头后台服务');\n` +
+                    `                            }\n` +
+                    `                            if (waitForReady) {\n` +
+                    `                                const deadline = Date.now() + 4500;\n` +
+                    `                                while (Date.now() < deadline) {\n` +
+                    `                                    if (await _pingOrbitDaemon(_port, 350)) {\n` +
+                    `                                        return { ok: true, running: true, spawned: true, port: _port };\n` +
+                    `                                    }\n` +
+                    `                                    await new Promise((r) => setTimeout(r, 250));\n` +
+                    `                                }\n` +
+                    `                            }\n` +
+                    `                            const alive = await _pingOrbitDaemon(_port, 350);\n` +
+                    `                            return { ok: alive, running: alive, spawned: true, port: _port };\n` +
+                    `                        } finally {\n` +
+                    `                            _orbitSpawnPromise = null;\n` +
                     `                        }\n` +
-                    `                    } catch (e) {}\n` +
-                    `                };\n` +
-                    `                _sock.on('error', () => { _sock.destroy(); _spawnDaemon(); });\n` +
-                    `                _sock.on('timeout', () => { _sock.destroy(); _spawnDaemon(); });\n` +
-                    `            } catch (e) {}\n` +
-                    `        })();\n` +
+                    `                    })();\n` +
+                    `                }\n` +
+                    `                return await _orbitSpawnPromise;\n` +
+                    `            } catch (e) {\n` +
+                    `                _orbitSpawnPromise = null;\n` +
+                    `                return { ok: false, running: false, reason: String(e && e.message ? e.message : e) };\n` +
+                    `            }\n` +
+                    `        };\n` +
+                    `        try {\n` +
+                    `            if (!globalThis.__orbitEnsureDaemonIpcRegistered && electron_1.ipcMain && typeof electron_1.ipcMain.handle === 'function') {\n` +
+                    `                globalThis.__orbitEnsureDaemonIpcRegistered = true;\n` +
+                    `                electron_1.ipcMain.handle('orbit:ensure-daemon', async () => {\n` +
+                    `                    return await globalThis.__ensureOrbitHeadlessDaemon({ forceLaunch: true, waitForReady: true, clearManualStop: true });\n` +
+                    `                });\n` +
+                    `            }\n` +
+                    `        } catch (e) {}\n` +
+                    `        globalThis.__ensureOrbitHeadlessDaemon({ forceLaunch: false, waitForReady: false });\n` +
+                    `        setInterval(() => { globalThis.__ensureOrbitHeadlessDaemon({ forceLaunch: false, waitForReady: false }); }, 15000);\n` +
                     `    } catch (e) {}\n` +
                     `    /* === ANTIGRAVITY_SESSION_PROXY_END === */\n`;
                 if (mContent.includes(sessionHook)) {
@@ -933,6 +1013,12 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                 `                        env['all_proxy'] = _pUrl;\n` +
                 `                        env['NO_PROXY'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
                 `                        env['no_proxy'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
+                `                        if (_pUrl.startsWith('http://') || _pUrl.startsWith('https://')) {\n` +
+                `                            const _curGodebug = String(env['GODEBUG'] || '').trim();\n` +
+                `                            if (!_curGodebug.includes('http2client=')) {\n` +
+                `                                env['GODEBUG'] = _curGodebug ? (_curGodebug + ',http2client=0') : 'http2client=0';\n` +
+                `                            }\n` +
+                `                        }\n` +
                 `                        console.log('[Orbit 专属代理] Language Server 已自动注入动态代理环境: ' + _pUrl);\n` +
                 `                        break;\n` +
                 `                    }\n` +

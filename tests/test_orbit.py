@@ -2606,6 +2606,79 @@ console.log('OK_EMBED');
                 self.assertIn("1 轮", stat_msg)
 
 
+    def test_daemon_ipc_reconnect_and_model_eof_recovery(self):
+        """验证后台服务 IPC 唤醒/自愈与 fetchAvailableModels EOF 瞬态恢复逻辑"""
+        import subprocess
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        import main as orbit_main
+
+        root_dir = Path(__file__).resolve().parent.parent
+        asar_js_path = root_dir / "localization" / "core" / "asar_patcher.js"
+        rt_js_path = root_dir / "localization" / "core" / "runtime_template.js"
+
+        asar_js = asar_js_path.read_text(encoding="utf-8")
+        self.assertIn("ORBIT_IPC_PRELOAD_BRIDGE", asar_js)
+        self.assertIn("orbit:ensure-daemon", asar_js)
+        self.assertIn("globalThis.__ensureOrbitHeadlessDaemon", asar_js)
+        self.assertIn(".manual_stop", asar_js)
+        self.assertIn("http2client=0", asar_js)
+
+        rt_js = rt_js_path.read_text(encoding="utf-8")
+        self.assertIn("invokeEnsureOrbitDaemon", rt_js)
+        self.assertIn("checkOrbitPing", rt_js)
+        self.assertIn("正在拉起并重连...", rt_js)
+        self.assertIn("MODEL_LOAD_TRANSIENT_RE", rt_js)
+        self.assertIn("MODEL_LOAD_FATAL_AUTH_RE", rt_js)
+        self.assertIn("modelRecoveryAttempts", rt_js)
+
+        # 验证注入后的 main.js / preload.js / languageServer.js 可以通过真实 Node.js 语法校验
+        with tempfile.TemporaryDirectory() as td:
+            temp_asar_dir = Path(td) / "temp_extract"
+            dist_dir = temp_asar_dir / "dist"
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            (dist_dir / "preload.js").write_text("const electron_1 = require('electron');\n", encoding="utf-8")
+            (dist_dir / "main.js").write_text(
+                "const electron_1 = require('electron');\n"
+                "const gotTheLock = electron_1.app.requestSingleInstanceLock();\n"
+                "electron_1.app\n    .whenReady()\n    .then(async () => {\n    });\n",
+                encoding="utf-8",
+            )
+            (dist_dir / "languageServer.js").write_text(
+                "function start() {\n    const env = { ...process.env, ...loginShellEnv };\n}\n",
+                encoding="utf-8",
+            )
+            check_script = (
+                "const vm = require('vm');\n"
+                "const fs = require('fs');\n"
+                "const path = require('path');\n"
+                f"const {{ AsarPatcher }} = require({json.dumps(str(asar_js_path))});\n"
+                f"const p = new AsarPatcher({json.dumps(str(Path(td)))}, false, {{ proxy_enabled: true }});\n"
+                f"p.tempDir = {json.dumps(str(temp_asar_dir))};\n"
+                f"p._patchPreload(fs.readFileSync({json.dumps(str(rt_js_path))}, 'utf8'));\n"
+                "p._patchPerformanceAndTelemetry();\n"
+                "for (const f of ['preload.js', 'main.js', 'languageServer.js']) {\n"
+                "  const code = fs.readFileSync(path.join(p.tempDir, 'dist', f), 'utf8');\n"
+                "  new vm.Script(code, { filename: f });\n"
+                "}\n"
+            )
+            res = subprocess.run(["node", "-e", check_script], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"Patched JS syntax check failed: {res.stderr}\n{res.stdout}")
+
+            fake_cfg = Path(td) / "Antigravity-Orbit" / "config.json"
+            with patch.object(orbit_main, "CONFIG_FILE", fake_cfg):
+                orbit_main._set_manual_stop_marker(True)
+                self.assertTrue((fake_cfg.parent / ".manual_stop").exists())
+                orbit_main._set_manual_stop_marker(False)
+                self.assertFalse((fake_cfg.parent / ".manual_stop").exists())
+
+        with patch("urllib.request.urlopen") as mock_open:
+            mock_resp = MagicMock()
+            mock_resp.status = 200
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            self.assertTrue(orbit_main._is_daemon_running(49222))
+
 if __name__ == "__main__":
     unittest.main()
 

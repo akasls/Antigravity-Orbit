@@ -31,8 +31,18 @@ def _resolve_web_root() -> Path:
 
 
 class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = not sys.platform.startswith("win")
     daemon_threads = True
+
+    def server_bind(self):
+        if sys.platform.startswith("win"):
+            so_excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if so_excl is not None:
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, so_excl, 1)
+                except Exception:
+                    pass
+        super().server_bind()
 
 
 class SingleInstanceLock:
