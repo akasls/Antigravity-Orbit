@@ -822,8 +822,9 @@ class OrbitApi:
         repo_dir = Path(__file__).resolve().parent.parent
         py_exe = sys.executable
         restart_script = (
-            f"import time, subprocess; time.sleep({float(delay_sec):.2f}); "
-            f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}); "
+            f"import os, time, subprocess; time.sleep({float(delay_sec):.2f}); "
+            "env_stop = os.environ.copy(); env_stop['ORBIT_INTERNAL_RESTART'] = '1'; "
+            f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}, env=env_stop); "
             "time.sleep(0.7); "
             f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
         )

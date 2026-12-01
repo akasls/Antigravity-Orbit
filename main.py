@@ -72,9 +72,21 @@ def _set_manual_stop_marker(stopped: bool):
 def cmd_run(args):
     """前台运行监控服务"""
     _set_manual_stop_marker(False)
+    import traceback
+    def _log_uncaught(exc_type, exc_val, exc_tb):
+        try:
+            msg = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+            Logger.log(f"[DaemonUncaught] {msg}", echo=False)
+        except Exception:
+            pass
+    sys.excepthook = _log_uncaught
     from core.monitor import AntigravityMonitor
-    monitor = AntigravityMonitor()
-    monitor.run_loop()
+    try:
+        monitor = AntigravityMonitor()
+        monitor.run_loop()
+    except Exception as e:
+        Logger.log(f"[DaemonFatal] 监控主循环异常退出: {e}\n{traceback.format_exc()}", echo=False)
+        raise
 
 def _is_daemon_running(port: int) -> bool:
     """复用 core.utils.is_orbit_daemon_running 检测守护服务运行状态"""
@@ -129,7 +141,8 @@ def cmd_start(args):
 
 def cmd_stop(args):
     """停止后台监控服务"""
-    _set_manual_stop_marker(True)
+    if os.environ.get("ORBIT_INTERNAL_RESTART") != "1":
+        _set_manual_stop_marker(True)
     cfg = load_config()
     port = cfg.get("lock_port", 49222)
     system = platform.system().lower()
