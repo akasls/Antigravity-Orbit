@@ -677,7 +677,7 @@ class OrbitApi:
     # 在线检查更新与一键升级 API
     # ------------------------------------------------------------------
     def check_orbit_update(self) -> dict:
-        """检查 GitHub 仓库是否有新提交可供更新"""
+        """检查 GitHub 仓库是否有新提交可供更新（优先 git ls-remote 实时探测，规避 GitHub REST API CDN 缓存延迟与限流）"""
         repo_dir = Path(__file__).resolve().parent.parent
         local_commit = ""
         try:
@@ -694,44 +694,56 @@ class OrbitApi:
         except Exception:
             pass
 
+        proxy_url = self._account_mgr._get_proxy_url()
         remote_commit = ""
         remote_message = ""
         remote_date = ""
+
+        # 1. 优先通过 git ls-remote 获取 GitHub origin/main 实时最新 SHA（零缓存延迟、无 REST API 限流）
+        try:
+            env = os.environ.copy()
+            if proxy_url:
+                env.setdefault("HTTPS_PROXY", proxy_url)
+                env.setdefault("HTTP_PROXY", proxy_url)
+            r_ls = subprocess.run(
+                ["git", "ls-remote", "origin", "refs/heads/main"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if r_ls.returncode == 0 and "refs/heads/main" in (r_ls.stdout or ""):
+                remote_commit = r_ls.stdout.strip().split()[0][:7]
+        except Exception:
+            pass
+
+        # 2. 补充拉取提交摘要与日期（若 REST API 命中缓存与 ls-remote SHA 不一致，以 ls-remote SHA 为准）
         try:
             import requests
-            proxy_url = self._account_mgr._get_proxy_url()
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             resp = requests.get(
                 "https://api.github.com/repos/akasls/Antigravity-Orbit/commits/main",
-                headers={"Accept": "application/vnd.github+json", "User-Agent": "Antigravity-Orbit"},
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "Antigravity-Orbit",
+                    "Cache-Control": "no-cache",
+                },
                 proxies=proxies,
                 timeout=8,
             )
             if resp.status_code == 200:
                 data = resp.json()
-                sha = str(data.get("sha") or "")
-                remote_commit = sha[:7]
-                commit_obj = data.get("commit") or {}
-                remote_message = str(commit_obj.get("message") or "").splitlines()[0].strip()
-                remote_date = str((commit_obj.get("committer") or {}).get("date") or "")[:10]
+                sha = str(data.get("sha") or "")[:7]
+                if not remote_commit:
+                    remote_commit = sha
+                if sha and remote_commit and (sha.startswith(remote_commit) or remote_commit.startswith(sha)):
+                    commit_obj = data.get("commit") or {}
+                    remote_message = str(commit_obj.get("message") or "").splitlines()[0].strip()
+                    remote_date = str((commit_obj.get("committer") or {}).get("date") or "")[:10]
         except Exception:
             pass
-
-        # 兜底：若 GitHub REST API 受限，回退 git ls-remote
-        if not remote_commit:
-            try:
-                r_ls = subprocess.run(
-                    ["git", "ls-remote", "origin", "refs/heads/main"],
-                    cwd=str(repo_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-                if r_ls.returncode == 0 and r_ls.stdout.strip():
-                    remote_commit = r_ls.stdout.strip().split()[0][:7]
-            except Exception:
-                pass
 
         if not remote_commit:
             return {
@@ -743,6 +755,7 @@ class OrbitApi:
             }
 
         has_update = bool(local_commit and remote_commit and not remote_commit.startswith(local_commit) and not local_commit.startswith(remote_commit))
+        summary_suffix = f"：{remote_message}" if remote_message else ""
         return {
             "success": True,
             "has_update": has_update,
@@ -751,7 +764,7 @@ class OrbitApi:
             "remote_commit": remote_commit,
             "remote_message": remote_message,
             "remote_date": remote_date,
-            "message": f"发现新版本提交 ({remote_commit})：{remote_message}" if has_update else f"当前已是最新版本 (v{APP_VERSION} · {local_commit or remote_commit})",
+            "message": f"发现新版本提交 ({remote_commit}){summary_suffix}" if has_update else f"当前已是最新版本 (v{APP_VERSION} · {local_commit or remote_commit})",
         }
 
     def apply_orbit_update(self) -> dict:

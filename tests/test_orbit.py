@@ -2750,6 +2750,29 @@ console.log('OK_EMBED');
                 mon._ensure_orbit_auto_update()
                 mock_apply.assert_called_once()
 
+        # 4. 验证 check_orbit_update 优先采信 git ls-remote 实时 SHA（不被 REST API 缓存误导）
+        api = OrbitApi()
+        def _fake_subp(cmd, **kwargs):
+            m = MagicMock()
+            m.returncode = 0
+            if "rev-parse" in cmd:
+                m.stdout = "1111111\n"
+            elif "ls-remote" in cmd:
+                m.stdout = "2222222abcdef1234567890\trefs/heads/main\n"
+            else:
+                m.stdout = ""
+            return m
+        stale_resp = MagicMock()
+        stale_resp.status_code = 200
+        stale_resp.json.return_value = {"sha": "1111111old", "commit": {"message": "old cached msg", "committer": {"date": "2026-12-01T00:00:00Z"}}}
+        with patch("core.api_bridge.subprocess.run", side_effect=_fake_subp), \
+             patch("requests.get", return_value=stale_resp):
+            chk_res = api.check_orbit_update()
+            self.assertTrue(chk_res["success"])
+            self.assertTrue(chk_res["has_update"])
+            self.assertEqual(chk_res["remote_commit"], "2222222")
+            self.assertEqual(chk_res["remote_message"], "")
+
 if __name__ == "__main__":
     unittest.main()
 
