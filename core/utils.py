@@ -298,7 +298,10 @@ class SingleInstanceLock:
                         if req_path == "/usage_summary":
                             try:
                                 from core.monitor import AntigravityMonitor
+                                q_cid = (qs.get("conv_id") or [""])[0].strip()
+                                q_title = (qs.get("title") or [""])[0].strip()
                                 stats = AntigravityMonitor.compute_usage_stats(days=7)
+                                cur_task = AntigravityMonitor.compute_conversation_usage(conv_id=q_cid, title_hint=q_title)
                                 active_acc = {}
                                 pool_info = {"total": 0, "healthy": 0}
                                 if api_obj is not None and hasattr(api_obj, "_account_mgr"):
@@ -319,6 +322,7 @@ class SingleInstanceLock:
                                     "success": True,
                                     "today": stats.get("today", {}),
                                     "period": stats.get("period", {}),
+                                    "current_task": cur_task,
                                     "active_account": active_acc,
                                     "pool": pool_info,
                                 })

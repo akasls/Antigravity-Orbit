@@ -1506,18 +1506,32 @@
         if (!daily.length || (isToday && !hasAny)) {
           chartBox.innerHTML = `<div class="picker-empty">${isToday ? '今日暂无消耗数据' : '暂无按日数据'}</div>`;
         } else {
-          const maxT = Math.max(1, ...daily.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
-          const W = 440, H = 96, step = W / daily.length, bw = Math.max(4, Math.min(18, step * 0.56));
-          const bars = daily.map((d, i) => {
+          const maxT = Math.max(1, ...daily.map(d => Math.max(Number(d.new_input_tokens || 0), Number(d.cache_read_tokens || 0), Number(d.output_tokens || 0))));
+          const W = 440, H = 96, padX = 14, step = daily.length > 1 ? (W - padX * 2) / (daily.length - 1) : 0;
+          const ptsNew = [], ptsCache = [], ptsOut = [];
+          let lbls = '';
+          let dots = '';
+          daily.forEach((d, i) => {
+            const cx = daily.length > 1 ? (padX + i * step) : W / 2;
+            const yN = H - 16 - (Number(d.new_input_tokens || 0) / maxT) * (H - 26);
+            const yC = H - 16 - (Number(d.cache_read_tokens || 0) / maxT) * (H - 26);
+            const yO = H - 16 - (Number(d.output_tokens || 0) / maxT) * (H - 26);
+            ptsNew.push(`${cx.toFixed(1)},${yN.toFixed(1)}`);
+            ptsCache.push(`${cx.toFixed(1)},${yC.toFixed(1)}`);
+            ptsOut.push(`${cx.toFixed(1)},${yO.toFixed(1)}`);
             const tot = (d.input_tokens || 0) + (d.output_tokens || 0);
-            const h = tot > 0 ? Math.max(3, Math.round((tot / maxT) * (H - 22))) : 0;
-            const x = (i * step + step / 2 - bw / 2).toFixed(1);
-            const y = (H - 16 - h).toFixed(1);
-            const lbl = (i === 0 || i === daily.length - 1 || (!isToday && daily.length <= 8) || i % (isToday ? 6 : Math.ceil(daily.length / 5)) === 0)
-              ? `<text x="${(i * step + step / 2).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.6">${esc(d.label || '')}</text>` : '';
-            return `<rect x="${x}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="2" fill="currentColor" opacity="${tot > 0 ? '0.78' : '0.1'}"><title>${esc(d.date || '')}: ${d.turns || 0} 轮 / ${d.input_str || '0'} / 命中 ${d.cache_hit_pct || 0}%</title></rect>${lbl}`;
-          }).join('');
-          chartBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;display:block;color:var(--text);">${bars}</svg>`;
+            if (tot > 0 || daily.length <= 8) {
+              const tip = `${d.date || ''}: ${d.turns || 0} 轮 / 输入 ${d.input_str || '0'} / 输出 ${d.output_str || '0'} / 命中 ${d.cache_hit_pct || 0}%`;
+              dots += `<circle cx="${cx.toFixed(1)}" cy="${yN.toFixed(1)}" r="2.2" fill="#3b82f6"><title>${esc(tip)}</title></circle>`;
+              dots += `<circle cx="${cx.toFixed(1)}" cy="${yC.toFixed(1)}" r="2.2" fill="#8b5cf6"><title>${esc(tip)}</title></circle>`;
+              dots += `<circle cx="${cx.toFixed(1)}" cy="${yO.toFixed(1)}" r="2.2" fill="#f59e0b"><title>${esc(tip)}</title></circle>`;
+            }
+            if (i === 0 || i === daily.length - 1 || (!isToday && daily.length <= 8) || i % (isToday ? 6 : Math.ceil(daily.length / 5)) === 0) {
+              lbls += `<text x="${cx.toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.6">${esc(d.label || '')}</text>`;
+            }
+          });
+          const mk = (pts, col) => pts.length >= 2 ? `<polyline fill="none" stroke="${col}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}" />` : '';
+          chartBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;display:block;color:var(--text);">${mk(ptsCache, '#8b5cf6')}${mk(ptsNew, '#3b82f6')}${mk(ptsOut, '#f59e0b')}${dots}${lbls}</svg>`;
         }
       }
       const models = isToday && Array.isArray(res.today_models) ? res.today_models : (Array.isArray(res.models) ? res.models : []);

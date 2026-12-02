@@ -1905,15 +1905,21 @@ function buildUsageTrendSvg(series, isHourly = false) {
   const W = 640, H = 196, padL = 40, padR = 36, padT = 16, padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
-  const maxTok = Math.max(1, ...list.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
+  const maxTok = Math.max(
+    1,
+    ...list.map(d => Math.max(
+      Number(d.new_input_tokens || 0),
+      Number(d.cache_read_tokens || 0),
+      Number(d.output_tokens || 0)
+    ))
+  );
   const fmtCompact = (n) => {
     n = Number(n || 0);
     if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
     if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
     return String(Math.round(n));
   };
-  const stepX = plotW / list.length;
-  const barW = Math.max(4, Math.min(22, stepX * 0.58));
+  const stepX = list.length > 1 ? plotW / (list.length - 1) : plotW;
   const labelStride = isHourly ? 4 : (list.length > 14 ? Math.ceil(list.length / 7) : (list.length > 8 ? 2 : 1));
 
   let gridSvg = '';
@@ -1924,56 +1930,57 @@ function buildUsageTrendSvg(series, isHourly = false) {
     gridSvg += `<text x="${padL - 6}" y="${gy + 3}" text-anchor="end" font-size="9.5" fill="var(--text-dim)">${fmtCompact(val)}</text>`;
   }
 
-  let barsSvg = '';
-  let linePts = [];
+  const ptsNew = [];
+  const ptsCache = [];
+  const ptsOut = [];
+  const ptsHit = [];
+  let labelsSvg = '';
   let dotsSvg = '';
+
   list.forEach((d, idx) => {
-    const cx = padL + stepX * idx + stepX / 2;
-    const bx = cx - barW / 2;
+    const cx = list.length > 1 ? (padL + stepX * idx) : (padL + plotW / 2);
     const newIn = Number(d.new_input_tokens || 0);
     const cacheIn = Number(d.cache_read_tokens || 0);
     const outTok = Number(d.output_tokens || 0);
+    const hitPct = Math.max(0, Math.min(100, Number(d.cache_hit_pct || 0)));
+
+    const yNew = padT + plotH - (newIn / maxTok) * plotH;
+    const yCache = padT + plotH - (cacheIn / maxTok) * plotH;
+    const yOut = padT + plotH - (outTok / maxTok) * plotH;
+    const yHit = padT + plotH - (hitPct / 100) * plotH;
+
+    ptsNew.push(`${cx.toFixed(1)},${yNew.toFixed(1)}`);
+    ptsCache.push(`${cx.toFixed(1)},${yCache.toFixed(1)}`);
+    ptsOut.push(`${cx.toFixed(1)},${yOut.toFixed(1)}`);
+    ptsHit.push(`${cx.toFixed(1)},${yHit.toFixed(1)}`);
+
+    const tip = `${d.date || d.label}: ${d.turns || 0} 轮 · 新输入 ${d.new_input_str || fmtCompact(newIn)} · 缓存 ${d.cache_str || fmtCompact(cacheIn)} · 输出 ${d.output_str || fmtCompact(outTok)} · 命中率 ${hitPct}%`;
     const total = newIn + cacheIn + outTok;
-
-    const hOut = (outTok / maxTok) * plotH;
-    const hCache = (cacheIn / maxTok) * plotH;
-    const hNew = (newIn / maxTok) * plotH;
-
-    let curY = padT + plotH;
-    const tip = `${d.date || d.label}: ${d.turns || 0} 轮 · 新输入 ${d.new_input_str || fmtCompact(newIn)} · 缓存 ${d.cache_str || fmtCompact(cacheIn)} · 输出 ${d.output_str || fmtCompact(outTok)} · 命中率 ${d.cache_hit_pct || 0}%`;
-
-    if (total > 0) {
-      if (hNew > 0.5) {
-        curY -= hNew;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" rx="2.5" fill="var(--text-main)"><title>${escapeHtml(tip)}</title></rect>`;
-      }
-      if (hCache > 0.5) {
-        curY -= hCache;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" rx="2.5" fill="var(--text-dim)" opacity="0.58"><title>${escapeHtml(tip)}</title></rect>`;
-      }
-      if (hOut > 0.5) {
-        curY -= hOut;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" rx="2.5" fill="#2563eb"><title>${escapeHtml(tip)}</title></rect>`;
-      }
-      const hitPct = Math.max(0, Math.min(100, Number(d.cache_hit_pct || 0)));
-      const hy = padT + plotH - (hitPct / 100) * plotH;
-      linePts.push(`${cx.toFixed(1)},${hy.toFixed(1)}`);
-      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${hy.toFixed(1)}" r="3" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.8"><title>${escapeHtml(tip)}</title></circle>`;
-    } else {
-      barsSvg += `<rect x="${bx.toFixed(1)}" y="${(padT + plotH - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="var(--border-subtle)"></rect>`;
+    if (total > 0 || list.length <= 10) {
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${yNew.toFixed(1)}" r="2.8" fill="var(--bg-card)" stroke="#3b82f6" stroke-width="1.7"><title>${escapeHtml(tip)}</title></circle>`;
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${yCache.toFixed(1)}" r="2.8" fill="var(--bg-card)" stroke="#8b5cf6" stroke-width="1.7"><title>${escapeHtml(tip)}</title></circle>`;
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${yOut.toFixed(1)}" r="2.8" fill="var(--bg-card)" stroke="#f59e0b" stroke-width="1.7"><title>${escapeHtml(tip)}</title></circle>`;
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${yHit.toFixed(1)}" r="2.6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.7"><title>${escapeHtml(tip)}</title></circle>`;
     }
     if (idx % labelStride === 0 || idx === list.length - 1) {
-      barsSvg += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-dim)">${escapeHtml(d.label || '')}</text>`;
+      labelsSvg += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-dim)">${escapeHtml(d.label || '')}</text>`;
     }
   });
 
-  const polySvg = linePts.length >= 2
-    ? `<polyline fill="none" stroke="#10b981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${linePts.join(' ')}" />`
+  const makeLine = (pts, color, dashed = false) => pts.length >= 2
+    ? `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"${dashed ? ' stroke-dasharray="4 3"' : ''} points="${pts.join(' ')}" />`
     : '';
+
+  const linesSvg =
+    makeLine(ptsCache, '#8b5cf6') +
+    makeLine(ptsNew, '#3b82f6') +
+    makeLine(ptsOut, '#f59e0b') +
+    makeLine(ptsHit, '#10b981', true);
+
   const rightAxis = `<text x="${W - padR + 5}" y="${padT + 4}" font-size="9" fill="#10b981">100%</text>`
     + `<text x="${W - padR + 5}" y="${padT + plotH}" font-size="9" fill="#10b981">0%</text>`;
 
-  return `<svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridSvg}${barsSvg}${polySvg}${dotsSvg}${rightAxis}</svg>`;
+  return `<svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridSvg}${linesSvg}${dotsSvg}${labelsSvg}${rightAxis}</svg>`;
 }
 
 function renderUsageDashboard() {

@@ -2913,6 +2913,12 @@ console.log('OK_EMBED');
                 self.assertEqual(refreshed["today"]["turns"], 2)
                 self.assertEqual(refreshed["period"]["turns"], 3)
 
+                cur_usage = AntigravityMonitor.compute_conversation_usage(conv_id="conv-a")
+                self.assertEqual(cur_usage["turns"], 2)
+                self.assertEqual(cur_usage["new_input_tokens"], 300)
+                self.assertEqual(cur_usage["cache_read_tokens"], 800)
+                self.assertEqual(cur_usage["output_tokens"], 150)
+
     def test_usage_endpoints_and_ui_overview_protection(self):
         """测试用量统计 HTTP 端点 (/api/remote/usage_stats、/usage_summary) 与概览卡片防护及前端资产完整性"""
         import socket
@@ -2949,6 +2955,7 @@ console.log('OK_EMBED');
             )
             self.assertTrue(local_sum.get("success"))
             self.assertIn("today", local_sum)
+            self.assertIn("current_task", local_sum)
             self.assertIn("pool", local_sum)
 
             # 2. /api/remote/usage_stats 未鉴权返回 401，登录后返回 200 及 30 天每日/模型统计
@@ -2994,6 +3001,7 @@ console.log('OK_EMBED');
         self.assertNotIn('id="usage-stats-today-line"', idx_html)
         self.assertIn('id="usage-model-filter"', idx_html)
         self.assertIn("buildUsageTrendSvg", app_js)
+        self.assertNotIn("<rect ", app_js[app_js.index("function buildUsageTrendSvg"):app_js.index("function renderUsageDashboard")])
         self.assertIn('id="btn-remote-usage"', remote_html)
         self.assertIn('id="modal-remote-usage"', remote_html)
         self.assertIn('data-days="1"', remote_html)
@@ -3001,7 +3009,9 @@ console.log('OK_EMBED');
         self.assertIn("id: 'usage'", tpl_js)
         self.assertIn("mountOverviewOrbitWidget", tpl_js)
         self.assertIn("antigravity-orbit-overview-card", tpl_js)
-        self.assertIn("orbit-ov-meter-row", tpl_js)
+        self.assertIn("orbit-ov-ring-svg", tpl_js)
+        self.assertIn("orbit-ov-task-val", tpl_js)
+        self.assertIn("border: none;", tpl_js)
         self.assertNotIn("orbit-ov-btn", tpl_js)
         self.assertIn("data-orbit-overview-guard", tpl_js)
 

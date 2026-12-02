@@ -607,6 +607,133 @@ class AntigravityMonitor:
             cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))
         return result
 
+    @classmethod
+    def compute_conversation_usage(cls, conv_id: str = "", title_hint: str = "") -> dict:
+        """汇总指定（或最近活跃）主会话累计完成的轮次、Token 消耗与缓存命中率"""
+        target_cid = (conv_id or "").strip()
+        resolved_title = (title_hint or "").strip()
+        if not target_cid and DB_PATH.exists():
+            try:
+                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                parent_filter = "COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else "1=1"
+                row = None
+                if resolved_title:
+                    row = cur.execute(
+                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND title = ? ORDER BY last_modified_time DESC LIMIT 1;",
+                        (resolved_title,)
+                    ).fetchone()
+                    if not row:
+                        row = cur.execute(
+                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND title LIKE ? ORDER BY last_modified_time DESC LIMIT 1;",
+                            (f"%{resolved_title[:40]}%",)
+                        ).fetchone()
+                if not row:
+                    row = cur.execute(
+                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} ORDER BY last_modified_time DESC LIMIT 1;"
+                    ).fetchone()
+                con.close()
+                if row:
+                    target_cid = row[0] or ""
+                    resolved_title = row[1] or resolved_title
+            except Exception:
+                pass
+
+        empty_res = {
+            "conv_id": target_cid,
+            "title": resolved_title,
+            "turns": 0,
+            "input_tokens": 0,
+            "new_input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "cache_hit_pct": 0,
+            "input_str": "0",
+            "new_input_str": "0",
+            "cache_str": "0",
+            "output_str": "0",
+            "total_str": "0",
+            "duration_str": "0s",
+        }
+        if not target_cid:
+            return empty_res
+
+        t_path = BRAIN_DIR / target_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not t_path.exists():
+            return empty_res
+
+        try:
+            raw_lines = t_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            entries = []
+            for raw in raw_lines:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    entries.append(json.loads(raw))
+                except Exception:
+                    continue
+            if not entries:
+                return empty_res
+
+            turns = []
+            cur = []
+            for e in entries:
+                if (e.get("type") == "USER_INPUT" or e.get("source") == "USER") and cur:
+                    turns.append(cur)
+                    cur = [e]
+                else:
+                    cur.append(e)
+            if cur:
+                turns.append(cur)
+
+            total_turns = 0
+            tot_in = 0
+            tot_cache = 0
+            tot_out = 0
+            tot_dur = 0.0
+            for t_entries in turns:
+                t_in = t_cache = t_out = 0
+                for e in t_entries:
+                    try:
+                        t_in += int(e.get("input_tokens") or 0)
+                        t_cache += int(e.get("cache_read_tokens") or 0)
+                        t_out += int(e.get("output_tokens") or 0)
+                    except Exception:
+                        pass
+                if t_in == 0 and t_cache == 0 and t_out == 0:
+                    continue
+                total_turns += 1
+                tot_in += t_in
+                tot_cache += t_cache
+                tot_out += t_out
+                ts_list = [cls._parse_iso_ts(e.get("created_at")) for e in t_entries]
+                valid_ts = [t for t in ts_list if t is not None]
+                if len(valid_ts) >= 2:
+                    tot_dur += max(0.0, max(valid_ts) - min(valid_ts))
+
+            in_all = tot_in + tot_cache
+            hit_pct = int(round(tot_cache * 100.0 / in_all)) if in_all > 0 else 0
+            return {
+                "conv_id": target_cid,
+                "title": resolved_title,
+                "turns": total_turns,
+                "input_tokens": in_all,
+                "new_input_tokens": tot_in,
+                "cache_read_tokens": tot_cache,
+                "output_tokens": tot_out,
+                "cache_hit_pct": hit_pct,
+                "input_str": cls._format_tokens_compact(in_all),
+                "new_input_str": cls._format_tokens_compact(tot_in),
+                "cache_str": cls._format_tokens_compact(tot_cache),
+                "output_str": cls._format_tokens_compact(tot_out),
+                "total_str": cls._format_tokens_compact(in_all + tot_out),
+                "duration_str": cls._format_duration_compact(tot_dur),
+            }
+        except Exception:
+            return empty_res
+
     def _sync_telegram_poller(self):
         """根据配置热启停 Telegram 双向远程指令轮询器"""
         try:
