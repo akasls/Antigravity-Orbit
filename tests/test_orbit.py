@@ -2773,6 +2773,24 @@ console.log('OK_EMBED');
             self.assertEqual(chk_res["remote_commit"], "2222222")
             self.assertEqual(chk_res["remote_message"], "")
 
+        # 5. 验证 _ensure_remote_tunnel_alive 在未运行云隧道且开启公网隧道时不发生 NameError 并在后台线程恢复
+        with patch("core.monitor.load_config", return_value={
+            "customization": {
+                "remote_access_enabled": True,
+                "remote_access_password": "secret",
+                "remote_tunnel_enabled": True,
+            }
+        }), patch("core.monitor.load_state", return_value={}):
+            mon_tun = AntigravityMonitor()
+            fake_tm = MagicMock()
+            fake_tm.is_running.return_value = False
+            fake_tm.start.return_value = {"success": True, "remote_url": "https://demo.trycloudflare.com", "reused": False, "url_changed": False}
+            with patch("threading.Thread", _ImmediateThread), \
+                 patch("core.remote_control.get_tunnel_manager", return_value=fake_tm):
+                mon_tun._ensure_remote_tunnel_alive(49222)
+                fake_tm.start.assert_called_once_with(port=49222, auto_download=False)
+                self.assertFalse(mon_tun._tunnel_reconnecting)
+
 if __name__ == "__main__":
     unittest.main()
 

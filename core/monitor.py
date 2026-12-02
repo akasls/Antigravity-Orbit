@@ -4,6 +4,7 @@ import json
 import glob
 import sqlite3
 import re
+import threading
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +21,6 @@ QUOTA_ERROR_REGEX = re.compile(
 
 class AntigravityMonitor:
     def __init__(self):
-        import threading
         self.config = load_config()
         self.state = load_state()
         self.last_quota_alerts: dict[str, float] = {}
@@ -707,7 +707,6 @@ class AntigravityMonitor:
             finally:
                 self._orbit_auto_updating = False
 
-        import threading
         threading.Thread(target=_worker, name="OrbitAutoUpdater", daemon=True).start()
 
     def run_loop(self):
@@ -732,7 +731,10 @@ class AntigravityMonitor:
         Logger.log(f"Antigravity 监控引擎已启动 (监听端口: {lock_port})，正在监听任务事件...")
 
         # 若此前已开启公网隧道，启动时立即复用原独立进程或自动恢复
-        self._ensure_remote_tunnel_alive(int(lock_port))
+        try:
+            self._ensure_remote_tunnel_alive(int(lock_port))
+        except Exception as tun_err:
+            Logger.log(f"[RemoteTunnel] 启动守护检测异常: {tun_err}", echo=False)
 
         pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
         self.initialize_state_if_needed(pattern)
