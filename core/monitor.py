@@ -612,6 +612,10 @@ class AntigravityMonitor:
         """汇总指定（或最近活跃）主会话累计完成的轮次、Token 消耗与缓存命中率"""
         target_cid = (conv_id or "").strip()
         resolved_title = (title_hint or "").strip()
+        if resolved_title.endswith(("...", "…")):
+            resolved_title = resolved_title.rstrip(".…").strip()
+        if " / " in resolved_title:
+            resolved_title = resolved_title.split(" / ")[-1].strip()
         if not target_cid and DB_PATH.exists():
             try:
                 con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
@@ -621,13 +625,18 @@ class AntigravityMonitor:
                 row = None
                 if resolved_title:
                     row = cur.execute(
-                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND title = ? ORDER BY last_modified_time DESC LIMIT 1;",
+                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) = LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
                         (resolved_title,)
                     ).fetchone()
                     if not row:
                         row = cur.execute(
-                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND title LIKE ? ORDER BY last_modified_time DESC LIMIT 1;",
-                            (f"%{resolved_title[:40]}%",)
+                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
+                            (f"{resolved_title[:48]}%",)
+                        ).fetchone()
+                    if not row:
+                        row = cur.execute(
+                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
+                            (f"%{resolved_title[:48]}%",)
                         ).fetchone()
                 if not row:
                     row = cur.execute(
