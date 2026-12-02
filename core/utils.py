@@ -272,6 +272,17 @@ class SingleInstanceLock:
                             if req_path == "/api/remote/screenshot":
                                 self._send_json(200, RemoteController.capture_screenshot_via_cdp())
                                 return
+                            if req_path == "/api/remote/usage_stats":
+                                from core.monitor import AntigravityMonitor
+                                days_s = (qs.get("days") or ["7"])[0]
+                                ref_s = (qs.get("refresh") or ["0"])[0].strip().lower()
+                                try:
+                                    days_n = max(1, min(90, int(days_s)))
+                                except Exception:
+                                    days_n = 7
+                                data = AntigravityMonitor.compute_usage_stats(days=days_n, force_refresh=(ref_s in ("1", "true", "yes")))
+                                self._send_json(200, {"success": True, **data})
+                                return
                             self._send_json(404, {"success": False, "error": "未知远程接口"})
                             return
 
@@ -282,6 +293,37 @@ class SingleInstanceLock:
 
                         if req_path == "/ping":
                             self._send_json(200, {"status": "ok", "pid": os.getpid(), "embedded_api": api_obj is not None})
+                            return
+
+                        if req_path == "/usage_summary":
+                            try:
+                                from core.monitor import AntigravityMonitor
+                                stats = AntigravityMonitor.compute_usage_stats(days=7)
+                                active_acc = {}
+                                pool_info = {"total": 0, "healthy": 0}
+                                if api_obj is not None and hasattr(api_obj, "_account_mgr"):
+                                    summ = api_obj._account_mgr.get_accounts_summary()
+                                    pool_info = {"total": summ.get("total", 0), "healthy": summ.get("healthy", 0)}
+                                    accs = summ.get("accounts") or []
+                                    act = next((a for a in accs if a.get("is_active")), None)
+                                    if act:
+                                        q = act.get("quota") or {}
+                                        active_acc = {
+                                            "email": act.get("email", ""),
+                                            "tier": q.get("tier_display") or q.get("tier") or "",
+                                            "claude_5h": q.get("claude_5h_percent", q.get("five_hour_percent", 100)),
+                                            "gemini_5h": q.get("gemini_5h_percent", q.get("five_hour_percent", 100)),
+                                            "status": q.get("status", "HEALTHY"),
+                                        }
+                                self._send_json(200, {
+                                    "success": True,
+                                    "today": stats.get("today", {}),
+                                    "period": stats.get("period", {}),
+                                    "active_account": active_acc,
+                                    "pool": pool_info,
+                                })
+                            except Exception as err:
+                                self._send_json(500, {"success": False, "error": str(err)})
                             return
 
                         if req_path == "/export/cpa.zip" and api_obj is not None:

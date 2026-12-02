@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.6.0-10B981?style=for-the-badge" alt="Version v3.6.0" />
+  <img src="https://img.shields.io/badge/Version-v3.7.0-10B981?style=for-the-badge" alt="Version v3.7.0" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -179,6 +179,11 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.0 (2026-12-02) — 独立用量统计面板、按日/按模型聚合接口与右上角概览增强（Issue #1）
+- 📊 **独立「用量统计」面板与原生图表**：新增独立「用量统计」导航页与 Antigravity 设置侧边栏入口，支持 `近 7 天` / `近 30 天` 周期切换、模型过滤下拉框、原生 SVG 每日 Token 堆叠柱状图 + 缓存命中率折线图，以及各模型消耗分布条，无第三方图表库依赖。
+- 🔌 **按日/按模型聚合统计接口与远程接入**：扩展 `compute_usage_stats`（60 秒缓存 + 文件签名校验）输出 `daily` 每日时序与 `models` 分模型明细；新增受 HMAC 认证保护的 `/api/remote/usage_stats` 与本机 `/usage_summary` 接口，同步在 `/remote` 远程控制台新增「📊 用量统计」弹窗视图。
+- 🖥️ **右上角「概览」面板增强与精简防护**：在客户端右上角「概览」卡片内嵌 Orbit 实时摘要（当前账号 5 小时配额、今日 Orbit 用量及「用量详情 / 账号池」快捷入口），并在开启「精简侧边栏与多余菜单」时显式保护「概览」面板及右上角开关不被隐藏。
 
 ### v3.6.0 (2026-12-02) — 账号池样式统一、插件自动更新开关与开机自愈/通知可靠性完善
 

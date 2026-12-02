@@ -489,9 +489,14 @@
         try {
             const targets = scope.querySelectorAll('button, a, [role="button"]');
             for (const el of targets) {
+                if (el.closest && el.closest('#antigravity-orbit-overview-card, [data-orbit-overview-guard="true"]')) continue;
                 const text = (el.textContent || '').trim();
                 const aria = (el.getAttribute('aria-label') || '').trim();
                 const title = (el.getAttribute('title') || '').trim();
+
+                if (/^(?:Overview|概览|概覽)$/i.test(text) || /(?:Overview|概览|概覽)/i.test(aria) || /(?:Overview|概览|概覽)/i.test(title)) {
+                    continue;
+                }
 
                 const isIdeButton =
                     text === 'Open IDE' || text === '打开 IDE' || text === '開啟 IDE' ||
@@ -695,6 +700,13 @@
                     background-color: rgba(255, 255, 255, 0.09);
                     opacity: 1;
                 }
+
+                /* 7. 精简界面保护：绝不隐藏右上角「概览」卡片与 Orbit 实时概览组件 */
+                [data-orbit-overview-guard="true"],
+                #antigravity-orbit-overview-card {
+                    display: block !important;
+                    visibility: visible !important;
+                }
             `;
             doc.head.appendChild(style);
         } catch (e) {}
@@ -763,6 +775,9 @@
     let isFetchingQuota = false;
     let lastFetchTime = null;
     let quotaPollTimer = null;
+    let overviewPollTimer = null;
+    let latestOverviewSummary = null;
+    let lastOverviewFetchTs = 0;
 
     function injectQuotaBadgeStyle(doc = document) {
         if (!doc || !doc.head || doc.getElementById('antigravity-quota-style')) return;
@@ -1693,13 +1708,14 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.6.0';
+        window.__orbitRuntimeVersion = '3.7.0';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
             try { if (autoDismissTimer) { clearInterval(autoDismissTimer); autoDismissTimer = null; } } catch (e) {}
             try { if (startupBurstTimer) { clearInterval(startupBurstTimer); startupBurstTimer = null; } } catch (e) {}
             try { if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; } } catch (e) {}
+            try { if (overviewPollTimer) { clearInterval(overviewPollTimer); overviewPollTimer = null; } } catch (e) {}
             try { if (activeObserver) { activeObserver.disconnect(); activeObserver = null; } } catch (e) {}
         };
     } catch (e) {}
@@ -1740,6 +1756,7 @@
      */
     const ORBIT_SETTINGS_TABS = [
         { id: 'accounts', label: IS_TRADITIONAL ? '帳號池' : '账号池', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>' },
+        { id: 'usage', label: IS_TRADITIONAL ? '用量統計' : '用量统计', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>' },
         { id: 'perf_localization', label: IS_TRADITIONAL ? '效能/精簡/漢化' : '性能/精简/汉化', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>' },
         { id: 'rules_prompts', label: IS_TRADITIONAL ? '規則與提示詞' : '规则与提示词', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>' },
         { id: 'proxy', label: IS_TRADITIONAL ? '代理服務' : '代理服务', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/></svg>' },
@@ -2117,7 +2134,214 @@
                     }
                     showNativePane();
                 }, true);
+
+                // 若由外部快捷入口（如右上角「概览」卡片）触发打开指定页签，立即切换过去
+                if (window.__orbitPendingTab) {
+                    const pending = window.__orbitPendingTab;
+                    window.__orbitPendingTab = null;
+                    setTimeout(() => openOrbitTab(pending), 30);
+                }
             }
+        } catch (e) {}
+    }
+
+    function openSettingsToOrbitTab(tabId) {
+        try {
+            const existingBtn = document.querySelector(`[data-testid="settings-sidebar"] .orbit-settings-nav-btn[data-orbit-tab="${tabId}"]`);
+            if (existingBtn) {
+                existingBtn.click();
+                return;
+            }
+            window.__orbitPendingTab = tabId;
+            const realSettingsBtn = document.querySelector('[data-testid="settings-button"]') || document.getElementById('antigravity-top-settings-btn');
+            if (realSettingsBtn) {
+                realSettingsBtn.click();
+            } else {
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, metaKey: true, bubbles: true }));
+            }
+        } catch (e) {}
+    }
+
+    /**
+     * =========================================================================
+     * 右上角「概览 (Overview)」卡片内嵌 Orbit 实时状态与今日用量速览
+     * 与原生 评审 / 文件 / Terminal / 插件中心 完全同框对齐，精简界面模式下绝对保留显示
+     * =========================================================================
+     */
+    function injectOverviewOrbitStyle(doc = document) {
+        if (!doc || !doc.head || doc.getElementById('antigravity-orbit-overview-style')) return;
+        try {
+            const style = doc.createElement('style');
+            style.id = 'antigravity-orbit-overview-style';
+            style.textContent = `
+                #antigravity-orbit-overview-card {
+                    margin-top: 8px;
+                    padding: 8px 10px 4px;
+                    border-top: 1px solid rgba(128, 128, 128, 0.16);
+                    font-size: 11.5px;
+                    line-height: 1.45;
+                    color: inherit;
+                }
+                .orbit-ov-row {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 6px;
+                    margin-bottom: 4px;
+                }
+                .orbit-ov-label {
+                    opacity: 0.68;
+                    white-space: nowrap;
+                }
+                .orbit-ov-val {
+                    font-weight: 600;
+                    opacity: 0.92;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                    text-align: right;
+                }
+                .orbit-ov-actions {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    margin-top: 6px;
+                }
+                .orbit-ov-btn {
+                    flex: 1;
+                    padding: 4px 6px;
+                    border-radius: 6px;
+                    border: 1px solid rgba(128, 128, 128, 0.22);
+                    background: rgba(128, 128, 128, 0.06);
+                    color: inherit;
+                    font-size: 11px;
+                    font-weight: 500;
+                    cursor: pointer;
+                    text-align: center;
+                    opacity: 0.86;
+                    transition: background-color 0.14s ease, opacity 0.14s ease;
+                }
+                .orbit-ov-btn:hover {
+                    background: rgba(128, 128, 128, 0.14);
+                    opacity: 1;
+                }
+            `;
+            doc.head.appendChild(style);
+        } catch (e) {}
+    }
+
+    function renderOverviewOrbitCardContent(cardEl) {
+        if (!cardEl) return;
+        const sum = latestOverviewSummary;
+        let quotaTxt = '读取中...';
+        let usageTxt = '读取中...';
+        if (latestQuotaData) {
+            try {
+                const qInfo = parseQuotaBuckets(latestQuotaData);
+                quotaTxt = `C ${qInfo.claude.pct5h}% · G ${qInfo.gemini.pct5h}%`;
+            } catch (e) {}
+        }
+        if (sum && sum.success) {
+            const act = sum.active_account || {};
+            const t = sum.today || {};
+            if (!latestQuotaData && (typeof act.claude_5h === 'number' || typeof act.gemini_5h === 'number')) {
+                quotaTxt = `C ${act.claude_5h ?? '--'}% · G ${act.gemini_5h ?? '--'}%`;
+            } else if (act.email) {
+                const shortEmail = String(act.email).split('@')[0];
+                quotaTxt = `${shortEmail} · ${quotaTxt}`;
+            }
+            usageTxt = `${t.turns || 0}轮 · ${t.input_str || '0'} / 命中${t.cache_hit_pct || 0}%`;
+        } else if (sum && sum.offline) {
+            quotaTxt = latestQuotaData ? quotaTxt : '服务未连接';
+            usageTxt = '点击下方重连';
+        }
+        const qEl = cardEl.querySelector('.orbit-ov-quota-val');
+        const uEl = cardEl.querySelector('.orbit-ov-usage-val');
+        if (qEl && qEl.textContent !== quotaTxt) qEl.textContent = quotaTxt;
+        if (uEl && uEl.textContent !== usageTxt) uEl.textContent = usageTxt;
+    }
+
+    async function refreshOverviewOrbitData(force = false) {
+        const now = Date.now();
+        if (!force && (now - lastOverviewFetchTs < 20000)) return;
+        lastOverviewFetchTs = now;
+        const cfg = (typeof CUSTOM_CONFIG !== 'undefined' ? CUSTOM_CONFIG : {}) || {};
+        const orbitPort = cfg.lock_port || 49222;
+        try {
+            const res = await fetch(`http://127.0.0.1:${orbitPort}/usage_summary`, { method: 'GET', cache: 'no-store' });
+            if (!res.ok) throw new Error('http_' + res.status);
+            latestOverviewSummary = await res.json();
+        } catch (e) {
+            latestOverviewSummary = { success: false, offline: true };
+        }
+        const card = document.getElementById('antigravity-orbit-overview-card');
+        if (card) renderOverviewOrbitCardContent(card);
+    }
+
+    function mountOverviewOrbitWidget(doc = document) {
+        if (!doc || !doc.body) return;
+        try {
+            const existing = doc.getElementById('antigravity-orbit-overview-card');
+            if (existing && existing.isConnected) {
+                renderOverviewOrbitCardContent(existing);
+                return;
+            }
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 720;
+            const candidates = doc.querySelectorAll('div, span, h2, h3, p');
+            let targetCard = null;
+            for (const node of candidates) {
+                if (!node || !node.getBoundingClientRect) continue;
+                if (node.closest && node.closest('[role="dialog"], [data-testid="settings-sidebar"], .bg-sidebar, #antigravity-orbit-settings-panel, #antigravity-orbit-overview-card')) continue;
+                const txt = (node.textContent || '').trim();
+                if (!/^(?:Overview|概览|概覽)$/i.test(txt)) continue;
+                if (node.children && node.children.length > 1) continue;
+                const nr = node.getBoundingClientRect();
+                if (nr.width === 0 || nr.left < vw * 0.5 || nr.top > vh * 0.45) continue;
+
+                let cur = node.parentElement;
+                for (let d = 0; d < 4 && cur && cur !== doc.body; d++) {
+                    const cTxt = (cur.textContent || '');
+                    const hits = [/(?:Review|评审|評審)/i, /(?:Files|文件|檔案)/i, /Terminal|终端|終端/i, /(?:Marketplace|Plugins|插件中心)/i].filter(re => re.test(cTxt)).length;
+                    const cr = cur.getBoundingClientRect();
+                    if (hits >= 2 && cr.width >= 150 && cr.width <= 480) {
+                        targetCard = cur;
+                        break;
+                    }
+                    cur = cur.parentElement;
+                }
+                if (targetCard) break;
+            }
+            if (!targetCard) return;
+
+            targetCard.setAttribute('data-orbit-overview-guard', 'true');
+            injectOverviewOrbitStyle(doc);
+            const card = doc.createElement('div');
+            card.id = 'antigravity-orbit-overview-card';
+            const isTw = typeof IS_TRADITIONAL !== 'undefined' && IS_TRADITIONAL;
+            card.innerHTML = `
+                <div class="orbit-ov-row">
+                    <span class="orbit-ov-label">${isTw ? '帳號額度' : '账号额度'}</span>
+                    <span class="orbit-ov-val orbit-ov-quota-val">读取中...</span>
+                </div>
+                <div class="orbit-ov-row">
+                    <span class="orbit-ov-label">${isTw ? '今日用量' : '今日用量'}</span>
+                    <span class="orbit-ov-val orbit-ov-usage-val">读取中...</span>
+                </div>
+                <div class="orbit-ov-actions">
+                    <button type="button" class="orbit-ov-btn" data-orbit-go="usage">${isTw ? '用量詳情' : '用量详情'}</button>
+                    <button type="button" class="orbit-ov-btn" data-orbit-go="accounts">${isTw ? '帳號池' : '账号池'}</button>
+                </div>
+            `;
+            card.querySelectorAll('.orbit-ov-btn').forEach(btn => {
+                btn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    openSettingsToOrbitTab(btn.getAttribute('data-orbit-go') || 'usage');
+                });
+            });
+            targetCard.appendChild(card);
+            renderOverviewOrbitCardContent(card);
+            refreshOverviewOrbitData(false);
         } catch (e) {}
     }
 
@@ -2216,6 +2440,13 @@
         }
 
         mountOrbitInSettingsModal(document);
+        mountOverviewOrbitWidget(document);
+        if (!overviewPollTimer) {
+            overviewPollTimer = setInterval(() => {
+                mountOverviewOrbitWidget(document);
+                refreshOverviewOrbitData(false);
+            }, 30000);
+        }
         autoDismissAntigravityPopups(document);
         if (!autoDismissTimer) {
             autoDismissTimer = setInterval(() => autoDismissAntigravityPopups(document), 1000);
@@ -2262,6 +2493,7 @@
             const staleQuota = document.getElementById('antigravity-quota-root');
             if (staleQuota) staleQuota.remove();
             mountOrbitInSettingsModal(document);
+            mountOverviewOrbitWidget(document);
             autoDismissAntigravityPopups(document);
             for (const m of mutations) {
                 if (m.type === 'childList') {

@@ -873,11 +873,11 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "events": [], "message": str(e)}
 
-    def get_usage_stats(self, days: int = 7) -> dict:
-        """获取本地 Token 消耗与完成效率统计"""
+    def get_usage_stats(self, days: int = 7, force_refresh: bool = False) -> dict:
+        """获取本地 Token 消耗、按日趋势与按模型统计"""
         try:
             from core.monitor import AntigravityMonitor
-            data = AntigravityMonitor.compute_usage_stats(days=int(days))
+            data = AntigravityMonitor.compute_usage_stats(days=int(days), force_refresh=bool(force_refresh))
             return {"success": True, **data}
         except Exception as e:
             return {"success": False, "message": str(e)}

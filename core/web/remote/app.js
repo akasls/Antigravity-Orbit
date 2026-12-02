@@ -1477,6 +1477,79 @@
     });
   }
 
+  let remoteUsageDays = 7;
+  async function loadAndShowRemoteUsage(days) {
+    remoteUsageDays = days || 7;
+    const modal = $('modal-remote-usage');
+    const kpiBox = $('remote-usage-kpis');
+    const chartBox = $('remote-usage-chart');
+    const modelsBox = $('remote-usage-models');
+    if (modal) modal.classList.add('active');
+    if (kpiBox) kpiBox.innerHTML = '<div class="picker-empty" style="grid-column:1/-1;">加载统计中...</div>';
+    try {
+      const res = await api(`/api/remote/usage_stats?days=${remoteUsageDays}`);
+      if (!res || !res.success) throw new Error((res && res.error) || '加载失败');
+      const t = res.today || {};
+      const p = res.period || {};
+      if (kpiBox) {
+        kpiBox.innerHTML = `
+          <div class="remote-kpi"><div class="remote-kpi-val">${t.turns || 0} 轮</div><div class="remote-kpi-lbl">今日 (${t.input_str || '0'} / ${t.output_str || '0'})</div></div>
+          <div class="remote-kpi"><div class="remote-kpi-val">${p.input_str || '0'}</div><div class="remote-kpi-lbl">近 ${res.days || 7} 天总输入</div></div>
+          <div class="remote-kpi"><div class="remote-kpi-val">${p.output_str || '0'}</div><div class="remote-kpi-lbl">总输出 · ${p.turns || 0} 轮 (${p.duration_str || '0s'})</div></div>
+          <div class="remote-kpi"><div class="remote-kpi-val">${p.cache_hit_pct || 0}%</div><div class="remote-kpi-lbl">缓存命中率 (今日 ${t.cache_hit_pct || 0}%)</div></div>
+        `;
+      }
+      const daily = Array.isArray(res.daily) ? res.daily : [];
+      if (chartBox) {
+        if (!daily.length) {
+          chartBox.innerHTML = '<div class="picker-empty">暂无按日数据</div>';
+        } else {
+          const maxT = Math.max(1, ...daily.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
+          const W = 440, H = 96, step = W / daily.length, bw = Math.max(4, Math.min(18, step * 0.56));
+          const bars = daily.map((d, i) => {
+            const tot = (d.input_tokens || 0) + (d.output_tokens || 0);
+            const h = tot > 0 ? Math.max(3, Math.round((tot / maxT) * (H - 22))) : 0;
+            const x = (i * step + step / 2 - bw / 2).toFixed(1);
+            const y = (H - 16 - h).toFixed(1);
+            const lbl = (i === 0 || i === daily.length - 1 || daily.length <= 8 || i % Math.ceil(daily.length / 5) === 0)
+              ? `<text x="${(i * step + step / 2).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.6">${esc(d.label || '')}</text>` : '';
+            return `<rect x="${x}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="2" fill="currentColor" opacity="${tot > 0 ? '0.78' : '0.1'}"><title>${esc(d.date || '')}: ${d.turns || 0} 轮 / ${d.input_str || '0'} / 命中 ${d.cache_hit_pct || 0}%</title></rect>${lbl}`;
+          }).join('');
+          chartBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;display:block;color:var(--text);">${bars}</svg>`;
+        }
+      }
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (modelsBox) {
+        modelsBox.innerHTML = models.length
+          ? models.map(m => `<div class="remote-model-item"><div class="remote-model-top"><span>${esc(m.model)}</span><span>${m.turns || 0} 轮</span></div><div class="remote-model-sub">输入 ${m.input_str || '0'} (命中 ${m.cache_hit_pct || 0}%) · 输出 ${m.output_str || '0'} · ${m.duration_str || '0s'}</div></div>`).join('')
+          : '<div class="picker-empty">暂无模型消耗明细</div>';
+      }
+    } catch (e) {
+      if (kpiBox) kpiBox.innerHTML = `<div class="picker-empty" style="grid-column:1/-1;">${esc(e.message || '加载失败')}</div>`;
+    }
+  }
+  if ($('btn-remote-usage')) {
+    $('btn-remote-usage').addEventListener('click', () => loadAndShowRemoteUsage(remoteUsageDays));
+  }
+  if ($('btn-close-remote-usage')) {
+    $('btn-close-remote-usage').addEventListener('click', () => $('modal-remote-usage').classList.remove('active'));
+  }
+  if ($('modal-remote-usage')) {
+    $('modal-remote-usage').addEventListener('click', (e) => {
+      if (e.target === $('modal-remote-usage')) $('modal-remote-usage').classList.remove('active');
+    });
+  }
+  if ($('remote-usage-pills')) {
+    $('remote-usage-pills').querySelectorAll('.usage-pill').forEach(b => {
+      b.addEventListener('click', () => {
+        const d = parseInt(b.getAttribute('data-days'), 10) || 7;
+        $('remote-usage-pills').querySelectorAll('.usage-pill').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        loadAndShowRemoteUsage(d);
+      });
+    });
+  }
+
   $('btn-logout').addEventListener('click', async () => {
     await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin' });
     showLogin('已退出 Antigravity Orbit 远程控制台');

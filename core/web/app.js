@@ -1,5 +1,5 @@
 /**
- * Antigravity Orbit - 现代桌面核心控制器 (v3.6.0)
+ * Antigravity Orbit - 现代桌面核心控制器 (v3.7.0)
  * 实时自动保存、Google OAuth 网页授权、Claude 与 Gemini 双列配额看板、
  * 后台自动定时刷新与无感切号。
  */
@@ -11,6 +11,9 @@ let appState = {
   prompt: null,
   logs: "",
   activeTab: "accounts",
+  usageDays: 7,
+  usageModel: "all",
+  usageStats: null,
   isSaving: false,
   isSyncingPool: false // 启动时直接渲染本地持久化状态，绝不伪装全量同步中
 };
@@ -176,6 +179,11 @@ function switchToTab(tabName) {
   // 3. 切换至账号池时读取最新本地状态 (不主动批量冲击 Google 接口)
   if (tabName === 'accounts') {
     silentRefreshPool();
+  }
+
+  // 3b. 切换至用量统计时懒加载按日趋势与模型分布
+  if (tabName === 'usage') {
+    loadUsageDashboard(appState.usageDays || 7, false);
   }
 
   // 4. 切换至性能汉化时分析存储与刷新客户端状态
@@ -1854,6 +1862,191 @@ function setupEvents() {
   const btnApplyUpd = document.getElementById('btn-apply-orbit-update');
   if (btnCheckUpd) btnCheckUpd.addEventListener('click', () => handleCheckOrbitUpdate(false));
   if (btnApplyUpd) btnApplyUpd.addEventListener('click', handleApplyOrbitUpdate);
+
+  const usagePillsWrap = document.getElementById('usage-period-pills');
+  if (usagePillsWrap) {
+    usagePillsWrap.querySelectorAll('.filter-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const d = parseInt(btn.getAttribute('data-days'), 10) || 7;
+        appState.usageDays = d;
+        usagePillsWrap.querySelectorAll('.filter-pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        loadUsageDashboard(d, false);
+      });
+    });
+  }
+  const usageModelSel = document.getElementById('usage-model-filter');
+  if (usageModelSel) {
+    usageModelSel.addEventListener('change', () => {
+      appState.usageModel = usageModelSel.value || 'all';
+      renderUsageDashboard();
+    });
+  }
+  const btnRefreshUsageDash = document.getElementById('btn-refresh-usage');
+  if (btnRefreshUsageDash) {
+    btnRefreshUsageDash.addEventListener('click', async () => {
+      btnRefreshUsageDash.disabled = true;
+      try {
+        await loadUsageDashboard(appState.usageDays || 7, true);
+        showToast('用量统计已刷新', 'success');
+      } finally {
+        btnRefreshUsageDash.disabled = false;
+      }
+    });
+  }
+}
+
+function buildUsageTrendSvg(daily) {
+  const list = Array.isArray(daily) ? daily : [];
+  if (!list.length) {
+    return '<div class="usage-empty-tip">选定周期内暂无本地 Token 消耗记录</div>';
+  }
+  const W = 640, H = 185, padL = 38, padR = 34, padT = 14, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxTok = Math.max(1, ...list.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
+  const fmtCompact = (n) => {
+    n = Number(n || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+    return String(Math.round(n));
+  };
+  const stepX = plotW / list.length;
+  const barW = Math.max(4, Math.min(24, stepX * 0.56));
+  const labelStride = list.length > 14 ? Math.ceil(list.length / 7) : (list.length > 8 ? 2 : 1);
+
+  let gridSvg = '';
+  for (let g = 0; g <= 2; g++) {
+    const gy = padT + (plotH * g) / 2;
+    const val = Math.round(maxTok * (1 - g / 2));
+    gridSvg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--border-card)" stroke-dasharray="3 3" />`;
+    gridSvg += `<text x="${padL - 5}" y="${gy + 3}" text-anchor="end" font-size="9.5" fill="var(--text-dim)">${fmtCompact(val)}</text>`;
+  }
+
+  let barsSvg = '';
+  let linePts = [];
+  let dotsSvg = '';
+  list.forEach((d, idx) => {
+    const cx = padL + stepX * idx + stepX / 2;
+    const bx = cx - barW / 2;
+    const newIn = Number(d.new_input_tokens || 0);
+    const cacheIn = Number(d.cache_read_tokens || 0);
+    const outTok = Number(d.output_tokens || 0);
+    const total = newIn + cacheIn + outTok;
+
+    const hOut = (outTok / maxTok) * plotH;
+    const hCache = (cacheIn / maxTok) * plotH;
+    const hNew = (newIn / maxTok) * plotH;
+
+    let curY = padT + plotH;
+    const tip = `${d.date || d.label}: ${d.turns || 0} 轮 · 新输入 ${d.new_input_str || fmtCompact(newIn)} · 缓存 ${d.cache_str || fmtCompact(cacheIn)} · 输出 ${d.output_str || fmtCompact(outTok)} · 命中率 ${d.cache_hit_pct || 0}%`;
+
+    if (total > 0) {
+      if (hNew > 0.5) {
+        curY -= hNew;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" rx="1.5" fill="var(--text-main)"><title>${escapeHtml(tip)}</title></rect>`;
+      }
+      if (hCache > 0.5) {
+        curY -= hCache;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" rx="1.5" fill="var(--text-dim)" opacity="0.65"><title>${escapeHtml(tip)}</title></rect>`;
+      }
+      if (hOut > 0.5) {
+        curY -= hOut;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" rx="1.5" fill="#2563eb"><title>${escapeHtml(tip)}</title></rect>`;
+      }
+      const hitPct = Math.max(0, Math.min(100, Number(d.cache_hit_pct || 0)));
+      const hy = padT + plotH - (hitPct / 100) * plotH;
+      linePts.push(`${cx.toFixed(1)},${hy.toFixed(1)}`);
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${hy.toFixed(1)}" r="2.6" fill="#10b981"><title>${escapeHtml(tip)}</title></circle>`;
+    }
+    if (idx % labelStride === 0 || idx === list.length - 1) {
+      barsSvg += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-dim)">${escapeHtml(d.label || '')}</text>`;
+    }
+  });
+
+  const polySvg = linePts.length >= 2
+    ? `<polyline fill="none" stroke="#10b981" stroke-width="1.6" points="${linePts.join(' ')}" />`
+    : '';
+  const rightAxis = `<text x="${W - padR + 5}" y="${padT + 4}" font-size="9" fill="#10b981">100%</text>`
+    + `<text x="${W - padR + 5}" y="${padT + plotH}" font-size="9" fill="#10b981">0%</text>`;
+
+  return `<svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridSvg}${barsSvg}${polySvg}${dotsSvg}${rightAxis}</svg>`;
+}
+
+function renderUsageDashboard() {
+  const data = appState.usageStats;
+  if (!data) return;
+  const t = data.today || {};
+  const p = data.period || {};
+  const models = Array.isArray(data.models) ? data.models : [];
+  const selectedModel = appState.usageModel || 'all';
+
+  const selEl = document.getElementById('usage-model-filter');
+  if (selEl) {
+    const prev = selEl.value || selectedModel;
+    const opts = ['<option value="all">全部模型</option>'].concat(
+      models.map(m => `<option value="${escapeHtml(m.model)}">${escapeHtml(m.model)} (${m.turns || 0} 轮)</option>`)
+    );
+    selEl.innerHTML = opts.join('');
+    selEl.value = models.some(m => m.model === prev) ? prev : 'all';
+    appState.usageModel = selEl.value;
+  }
+
+  const activeFilter = appState.usageModel || 'all';
+  const focusModel = activeFilter !== 'all' ? models.find(m => m.model === activeFilter) : null;
+  const shown = focusModel || p;
+
+  const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setTxt('usage-m-today-val', `${t.turns || 0} 轮`);
+  setTxt('usage-m-today-sub', `今日输入 ${t.input_str || '0'} · 输出 ${t.output_str || '0'}`);
+  setTxt('usage-m-input-val', shown.input_str || '0');
+  setTxt('usage-m-input-sub', `新输入 ${shown.new_input_str || '0'} · 缓存 ${shown.cache_str || '0'}`);
+  setTxt('usage-m-output-val', shown.output_str || '0');
+  setTxt('usage-m-output-sub', `累计 ${shown.turns || 0} 轮 · 耗时 ${shown.duration_str || '0s'}`);
+  setTxt('usage-m-hit-val', `${shown.cache_hit_pct || 0}%`);
+  setTxt('usage-m-hit-sub', focusModel ? `已筛选模型: ${focusModel.model}` : `今日缓存命中率 ${t.cache_hit_pct || 0}%`);
+
+  const chartBox = document.getElementById('usage-daily-chart');
+  if (chartBox) {
+    chartBox.innerHTML = buildUsageTrendSvg(data.daily || []);
+  }
+
+  const listBox = document.getElementById('usage-models-list');
+  const countEl = document.getElementById('usage-models-count');
+  const filteredModels = focusModel ? [focusModel] : models;
+  if (countEl) countEl.textContent = `${filteredModels.length} 个模型`;
+  if (listBox) {
+    if (!filteredModels.length) {
+      listBox.innerHTML = '<div class="usage-empty-tip">暂无模型消耗记录</div>';
+    } else {
+      const maxM = Math.max(1, ...models.map(m => (m.input_tokens || 0) + (m.output_tokens || 0)));
+      listBox.innerHTML = filteredModels.map(m => {
+        const tot = (m.input_tokens || 0) + (m.output_tokens || 0);
+        const pctW = Math.max(2, Math.round((tot / maxM) * 100));
+        return `
+          <div class="usage-model-row">
+            <div class="usage-model-top">
+              <span class="usage-model-name">${escapeHtml(m.model)}</span>
+              <span class="usage-model-meta">${m.turns || 0} 轮 · 输入 ${m.input_str || '0'} (缓存命中 ${m.cache_hit_pct || 0}%) · 输出 ${m.output_str || '0'} · ${m.duration_str || '0s'}</span>
+            </div>
+            <div class="usage-model-bar-track">
+              <div class="usage-model-bar-fill" style="width: ${pctW}%;"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
+async function loadUsageDashboard(days = 7, forceRefresh = false) {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_usage_stats) return;
+  try {
+    const res = await window.pywebview.api.get_usage_stats(days, Boolean(forceRefresh));
+    if (!res || !res.success) return;
+    appState.usageStats = res;
+    renderUsageDashboard();
+  } catch (_) {}
 }
 
 async function loadUsageStats() {
@@ -1861,6 +2054,8 @@ async function loadUsageStats() {
   try {
     const res = await window.pywebview.api.get_usage_stats(7);
     if (!res || !res.success) return;
+    appState.usageStats = res;
+    renderUsageDashboard();
     const t = res.today || {};
     const p = res.period || {};
     const tEl = document.getElementById('usage-stats-today-line');
@@ -3313,5 +3508,19 @@ function renderMockData() {
       }
     }]
   };
+  appState.usageStats = {
+    days: 7,
+    today: { turns: 4, input_tokens: 18500, new_input_tokens: 3200, cache_read_tokens: 15300, output_tokens: 2100, cache_hit_pct: 83, duration_sec: 95, input_str: "18.5K", new_input_str: "3.2K", cache_str: "15.3K", output_str: "2.1K", duration_str: "1m35s" },
+    period: { turns: 16, input_tokens: 92000, new_input_tokens: 14000, cache_read_tokens: 78000, output_tokens: 11200, cache_hit_pct: 85, duration_sec: 420, input_str: "92.0K", new_input_str: "14.0K", cache_str: "78.0K", output_str: "11.2K", duration_str: "7m00s" },
+    daily: [
+      { date: "2026-12-01", label: "12-01", turns: 12, input_tokens: 73500, new_input_tokens: 10800, cache_read_tokens: 62700, output_tokens: 9100, cache_hit_pct: 85, input_str: "73.5K", new_input_str: "10.8K", cache_str: "62.7K", output_str: "9.1K" },
+      { date: "2026-12-02", label: "12-02", turns: 4, input_tokens: 18500, new_input_tokens: 3200, cache_read_tokens: 15300, output_tokens: 2100, cache_hit_pct: 83, input_str: "18.5K", new_input_str: "3.2K", cache_str: "15.3K", output_str: "2.1K" }
+    ],
+    models: [
+      { model: "gemini-4-neon-high", turns: 12, input_tokens: 68000, new_input_tokens: 10000, cache_read_tokens: 58000, output_tokens: 8400, cache_hit_pct: 85, input_str: "68.0K", output_str: "8.4K", duration_str: "5m10s" },
+      { model: "claude-3.7-sonnet", turns: 4, input_tokens: 24000, new_input_tokens: 4000, cache_read_tokens: 20000, output_tokens: 2800, cache_hit_pct: 83, input_str: "24.0K", output_str: "2.8K", duration_str: "1m50s" }
+    ]
+  };
   renderAll();
+  renderUsageDashboard();
 }

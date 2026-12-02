@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.6.0")
+        self.assertEqual(APP_VERSION, "3.7.0")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -2818,6 +2818,181 @@ console.log('OK_EMBED');
             formatted = format_notification(sent_proj, sent_status, cleaned_txt)
             self.assertIn("【Antigravity Orbit 远程地址已更新】", formatted)
             self.assertIn("https://new-tunnel.trycloudflare.com/remote", formatted)
+
+    def test_usage_stats_daily_models_and_cache(self):
+        """测试 Issue #1：compute_usage_stats 按日序列、按模型聚合与 60s 签名缓存失效机制"""
+        import time as _time
+        import tempfile
+        from unittest.mock import patch
+        from core.monitor import AntigravityMonitor
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_brain = Path(tmpdir)
+            conv_a = tmp_brain / "conv-a" / ".system_generated" / "logs"
+            conv_b = tmp_brain / "conv-b" / ".system_generated" / "logs"
+            conv_a.mkdir(parents=True, exist_ok=True)
+            conv_b.mkdir(parents=True, exist_ok=True)
+
+            now_ts = _time.time()
+            today_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(now_ts - 60))
+            yday_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(now_ts - 86400 - 60))
+
+            t_a = conv_a / "transcript.jsonl"
+            t_a.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "source": "USER", "created_at": today_iso}),
+                    json.dumps({
+                        "type": "RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 200,
+                        "cache_read_tokens": 800,
+                        "output_tokens": 100,
+                        "created_at": today_iso,
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            t_b = conv_b / "transcript.jsonl"
+            t_b.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "source": "USER", "created_at": yday_iso}),
+                    json.dumps({
+                        "type": "RESPONSE",
+                        "model": "claude-sonnet-4-6",
+                        "input_tokens": 500,
+                        "cache_read_tokens": 500,
+                        "output_tokens": 250,
+                        "created_at": yday_iso,
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            AntigravityMonitor._usage_cache.clear()
+            with patch("core.monitor.BRAIN_DIR", tmp_brain):
+                res = AntigravityMonitor.compute_usage_stats(days=7, force_refresh=True)
+                self.assertEqual(res["days"], 7)
+                self.assertEqual(len(res["daily"]), 7)
+                self.assertEqual(res["today"]["turns"], 1)
+                self.assertEqual(res["today"]["new_input_tokens"], 200)
+                self.assertEqual(res["today"]["cache_read_tokens"], 800)
+                self.assertEqual(res["today"]["cache_hit_pct"], 80)
+                self.assertEqual(res["period"]["turns"], 2)
+                self.assertEqual(res["period"]["output_tokens"], 350)
+
+                models_map = {m["model"]: m for m in res["models"]}
+                self.assertIn("gemini-4-neon-high", models_map)
+                self.assertIn("claude-sonnet-4-6", models_map)
+                self.assertEqual(models_map["gemini-4-neon-high"]["cache_hit_pct"], 80)
+                self.assertEqual(models_map["claude-sonnet-4-6"]["output_tokens"], 250)
+
+                # 验证命中缓存不重新打开 transcript 文件且返回深拷贝
+                with patch("builtins.open", side_effect=AssertionError("should hit usage cache")):
+                    cached = AntigravityMonitor.compute_usage_stats(days=7)
+                    self.assertEqual(cached["period"]["turns"], 2)
+                    cached["today"]["turns"] = 999
+                cached_again = AntigravityMonitor.compute_usage_stats(days=7)
+                self.assertEqual(cached_again["today"]["turns"], 1)
+
+                # 修改文件内容触发签名失效，自动读取最新轮次
+                with open(t_a, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "USER_INPUT", "source": "USER", "created_at": today_iso}) + "\n")
+                    f.write(json.dumps({
+                        "type": "RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 50,
+                        "created_at": today_iso,
+                    }) + "\n")
+                refreshed = AntigravityMonitor.compute_usage_stats(days=7)
+                self.assertEqual(refreshed["today"]["turns"], 2)
+                self.assertEqual(refreshed["period"]["turns"], 3)
+
+    def test_usage_endpoints_and_ui_overview_protection(self):
+        """测试用量统计 HTTP 端点 (/api/remote/usage_stats、/usage_summary) 与概览卡片防护及前端资产完整性"""
+        import socket
+        import urllib.request
+        import urllib.error
+        from core.config import load_config, save_config
+        from core.utils import SingleInstanceLock
+
+        cfg = load_config()
+        cfg["customization"]["remote_access_enabled"] = True
+        cfg["customization"]["remote_access_password"] = "OrbitUsage!26"
+        save_config(cfg)
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+
+        api = OrbitApi()
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *a: None, api_bridge=api)
+        self.assertTrue(lock.acquire())
+        try:
+            ext_headers = {"CF-Connecting-IP": "203.0.113.8", "Host": "usage-test.trycloudflare.com"}
+            # 1. /usage_summary 仅允许本机回环访问，外部代理请求应返回 403
+            with self.assertRaises(urllib.error.HTTPError) as ctx_sum_ext:
+                urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/usage_summary", headers=ext_headers),
+                    timeout=3,
+                )
+            self.assertEqual(ctx_sum_ext.exception.code, 403)
+
+            local_sum = json.loads(
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/usage_summary", timeout=5).read().decode("utf-8")
+            )
+            self.assertTrue(local_sum.get("success"))
+            self.assertIn("today", local_sum)
+            self.assertIn("pool", local_sum)
+
+            # 2. /api/remote/usage_stats 未鉴权返回 401，登录后返回 200 及 30 天每日/模型统计
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/api/remote/usage_stats?days=30", headers=ext_headers),
+                    timeout=3,
+                )
+            self.assertEqual(ctx_unauth.exception.code, 401)
+
+            login_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/login",
+                data=json.dumps({"password": "OrbitUsage!26"}).encode("utf-8"),
+                headers={**ext_headers, "Content-Type": "application/json"},
+            )
+            token = json.loads(urllib.request.urlopen(login_req, timeout=3).read().decode("utf-8")).get("token")
+            self.assertTrue(token)
+
+            stats_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/usage_stats?days=30",
+                headers={**ext_headers, "Authorization": f"Bearer {token}"},
+            )
+            stats_res = json.loads(urllib.request.urlopen(stats_req, timeout=8).read().decode("utf-8"))
+            self.assertTrue(stats_res.get("success"))
+            self.assertEqual(stats_res.get("days"), 30)
+            self.assertEqual(len(stats_res.get("daily", [])), 30)
+            self.assertIsInstance(stats_res.get("models"), list)
+        finally:
+            lock.release()
+
+        # 3. 校验主面板、远程面板与运行时模板包含独立用量统计面板及右上角概览保护/嵌入逻辑
+        root_dir = Path(__file__).resolve().parent.parent
+        idx_html = (root_dir / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (root_dir / "core" / "web" / "app.js").read_text(encoding="utf-8")
+        remote_html = (root_dir / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        remote_js = (root_dir / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        tpl_js = (root_dir / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+
+        self.assertIn('id="tab-usage"', idx_html)
+        self.assertIn('id="usage-model-filter"', idx_html)
+        self.assertIn("buildUsageTrendSvg", app_js)
+        self.assertIn('id="btn-remote-usage"', remote_html)
+        self.assertIn('id="modal-remote-usage"', remote_html)
+        self.assertIn("/api/remote/usage_stats", remote_js)
+        self.assertIn("id: 'usage'", tpl_js)
+        self.assertIn("mountOverviewOrbitWidget", tpl_js)
+        self.assertIn("antigravity-orbit-overview-card", tpl_js)
+        self.assertIn("data-orbit-overview-guard", tpl_js)
 
 if __name__ == "__main__":
     unittest.main()

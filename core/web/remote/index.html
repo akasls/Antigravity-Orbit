@@ -89,6 +89,9 @@
           <div id="topbar-quota-pill" class="topbar-quota-pill" role="button" tabindex="0" title="点击查看账号池与切换账号" style="display: none;">
             <span id="topbar-quota-text">--</span>
           </div>
+          <button type="button" class="icon-btn" id="btn-remote-usage" title="用量统计" aria-label="用量统计">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          </button>
           <button type="button" class="icon-btn" id="btn-export-conv-md" title="导出对话为 Markdown" aria-label="导出对话为 Markdown" style="display: none;">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
@@ -169,6 +172,25 @@
       <div class="confirm-actions">
         <button type="button" class="btn-secondary" id="btn-cancel-switch">取消</button>
         <button type="button" class="btn-primary" id="btn-confirm-switch">确认切换</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 远程用量统计弹窗 -->
+  <div id="modal-remote-usage" class="modal-backdrop">
+    <div class="confirm-card remote-usage-card">
+      <div class="remote-usage-head">
+        <h3>用量统计</h3>
+        <div class="remote-usage-pills" id="remote-usage-pills">
+          <button type="button" class="usage-pill active" data-days="7">近 7 天</button>
+          <button type="button" class="usage-pill" data-days="30">近 30 天</button>
+        </div>
+      </div>
+      <div class="remote-usage-kpis" id="remote-usage-kpis"></div>
+      <div class="remote-usage-chart" id="remote-usage-chart"></div>
+      <div class="remote-usage-models" id="remote-usage-models"></div>
+      <div class="confirm-actions">
+        <button type="button" class="btn-secondary" id="btn-close-remote-usage">关闭</button>
       </div>
     </div>
   </div>

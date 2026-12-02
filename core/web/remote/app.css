@@ -891,6 +891,21 @@ html, body {
   text-align: center;
   padding: 18px 8px;
 }
+.remote-usage-card { width: min(520px, 94vw); }
+.remote-usage-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.remote-usage-head h3 { margin: 0; }
+.remote-usage-pills { display: inline-flex; gap: 2px; background: var(--sidebar-bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
+.usage-pill { border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 500; padding: 3px 9px; border-radius: 6px; cursor: pointer; }
+.usage-pill.active { background: var(--surface); color: var(--text); border-color: var(--border); font-weight: 600; }
+.remote-usage-kpis { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px; }
+.remote-kpi { background: var(--sidebar-bg); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; }
+.remote-kpi-val { font-size: 14px; font-weight: 600; color: var(--text); }
+.remote-kpi-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.remote-usage-chart { background: var(--sidebar-bg); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; margin-bottom: 10px; min-height: 110px; }
+.remote-usage-models { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; margin-bottom: 12px; }
+.remote-model-item { display: flex; flex-direction: column; gap: 3px; background: var(--sidebar-bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 11.5px; }
+.remote-model-top { display: flex; justify-content: space-between; gap: 8px; color: var(--text); font-weight: 500; }
+.remote-model-sub { color: var(--muted); font-size: 11px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .btn-secondary {
   background: var(--sidebar-bg);

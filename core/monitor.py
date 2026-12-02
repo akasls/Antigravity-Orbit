@@ -20,6 +20,9 @@ QUOTA_ERROR_REGEX = re.compile(
 )
 
 class AntigravityMonitor:
+    _usage_cache_lock = threading.Lock()
+    _usage_cache: dict[int, tuple[float, str, dict]] = {}
+
     def __init__(self):
         self.config = load_config()
         self.state = load_state()
@@ -281,24 +284,51 @@ class AntigravityMonitor:
         return "[本轮统计] " + " | ".join(parts)
 
     @classmethod
-    def compute_usage_stats(cls, days: int = 7) -> dict:
-        """零外网开销汇总本地近 N 天与今日的真实任务完成轮次、Token 消耗、缓存命中率与累计耗时"""
+    def compute_usage_stats(cls, days: int = 7, force_refresh: bool = False) -> dict:
+        """零外网开销汇总本地近 N 天与今日的真实任务完成轮次、Token 消耗、缓存命中率、按日序列及按模型拆分"""
+        import copy
+        days = max(1, min(90, int(days)))
         now_ts = time.time()
         local_tm = time.localtime(now_ts)
         today_start_ts = time.mktime((local_tm.tm_year, local_tm.tm_mon, local_tm.tm_mday, 0, 0, 0, 0, 0, -1))
-        period_start_ts = now_ts - max(1, int(days)) * 86400
+        period_start_ts = today_start_ts - (days - 1) * 86400
+
+        pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
+        candidate_files = []
+        max_mtime = 0.0
+        sum_size = 0
+        for p in glob.glob(pattern):
+            try:
+                st = os.stat(p)
+                if st.st_mtime < period_start_ts:
+                    continue
+                candidate_files.append(p)
+                max_mtime = max(max_mtime, st.st_mtime)
+                sum_size += st.st_size
+            except Exception:
+                continue
+
+        today_str = time.strftime("%Y-%m-%d", local_tm)
+        cache_sig = f"{today_str}|{len(candidate_files)}|{max_mtime:.3f}|{sum_size}"
+        if not force_refresh:
+            with cls._usage_cache_lock:
+                cached = cls._usage_cache.get(days)
+                if cached and (now_ts - cached[0]) < 60.0 and cached[1] == cache_sig:
+                    return copy.deepcopy(cached[2])
 
         def _empty_bucket():
             return {"turns": 0, "input": 0, "cache": 0, "output": 0, "duration": 0.0}
 
         today_b = _empty_bucket()
         period_b = _empty_bucket()
+        daily_map: dict[str, dict] = {}
+        for offset in range(days - 1, -1, -1):
+            d_str = time.strftime("%Y-%m-%d", time.localtime(today_start_ts - offset * 86400))
+            daily_map[d_str] = _empty_bucket()
+        model_map: dict[str, dict] = {}
 
-        pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
-        for p in glob.glob(pattern):
+        for p in candidate_files:
             try:
-                if os.path.getmtime(p) < period_start_ts:
-                    continue
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     raw_lines = f.readlines()
                 entries = []
@@ -337,7 +367,11 @@ class AntigravityMonitor:
                     t_in = 0
                     t_cache = 0
                     t_out = 0
+                    turn_model = ""
                     for e in t_entries:
+                        m_val = str(e.get("model") or "").strip()
+                        if m_val:
+                            turn_model = m_val
                         try:
                             t_in += int(e.get("input_tokens") or 0)
                             t_cache += int(e.get("cache_read_tokens") or 0)
@@ -346,12 +380,30 @@ class AntigravityMonitor:
                             pass
                     if t_in == 0 and t_cache == 0 and t_out == 0:
                         continue
+                    if not turn_model:
+                        turn_model = "unknown"
 
                     period_b["turns"] += 1
                     period_b["input"] += t_in
                     period_b["cache"] += t_cache
                     period_b["output"] += t_out
                     period_b["duration"] += dur
+
+                    d_key = time.strftime("%Y-%m-%d", time.localtime(end_ts))
+                    if d_key in daily_map:
+                        db = daily_map[d_key]
+                        db["turns"] += 1
+                        db["input"] += t_in
+                        db["cache"] += t_cache
+                        db["output"] += t_out
+                        db["duration"] += dur
+
+                    mb = model_map.setdefault(turn_model, _empty_bucket())
+                    mb["turns"] += 1
+                    mb["input"] += t_in
+                    mb["cache"] += t_cache
+                    mb["output"] += t_out
+                    mb["duration"] += dur
 
                     if end_ts >= today_start_ts:
                         today_b["turns"] += 1
@@ -368,20 +420,38 @@ class AntigravityMonitor:
             return {
                 "turns": b["turns"],
                 "input_tokens": in_total,
+                "new_input_tokens": b["input"],
                 "cache_read_tokens": b["cache"],
                 "output_tokens": b["output"],
                 "cache_hit_pct": hit_pct,
                 "duration_sec": int(round(b["duration"])),
                 "input_str": cls._format_tokens_compact(in_total),
+                "new_input_str": cls._format_tokens_compact(b["input"]),
+                "cache_str": cls._format_tokens_compact(b["cache"]),
                 "output_str": cls._format_tokens_compact(b["output"]),
                 "duration_str": cls._format_duration_compact(b["duration"]),
             }
 
-        return {
-            "days": max(1, int(days)),
+        daily_list = [
+            {"date": d_str, "label": d_str[5:], **_finalize(daily_map[d_str])}
+            for d_str in sorted(daily_map.keys())
+        ]
+        models_list = sorted(
+            [{"model": m, **_finalize(mb)} for m, mb in model_map.items()],
+            key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
+            reverse=True,
+        )
+
+        result = {
+            "days": days,
             "today": _finalize(today_b),
             "period": _finalize(period_b),
+            "daily": daily_list,
+            "models": models_list,
         }
+        with cls._usage_cache_lock:
+            cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))
+        return result
 
     def _sync_telegram_poller(self):
         """根据配置热启停 Telegram 双向远程指令轮询器"""
