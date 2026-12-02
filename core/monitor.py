@@ -320,10 +320,10 @@ class AntigravityMonitor:
         return "[本轮统计] " + " | ".join(parts)
 
     @classmethod
-    def _has_pending_turn_work(cls, lines: list[str], db_info_fn=None) -> tuple[bool, str]:
+    def _has_pending_turn_work(cls, lines: list[str], conv_id: str = "", db_info_fn=None) -> tuple[bool, str]:
         """
         从 transcript.jsonl 当前用户轮次中识别尚未收尾的后台任务 (run_command/run_workflow) 与子代理 (invoke_subagent)。
-        即使数据库 WAL 同步延迟或状态短暂抖动，也能阻止主任务提前误发“正常完成”。
+        仅匹配当前会话自身产生的真实工具执行输出 (GENERIC)，避免命令/日志文本中引用的其他会话 ID 造成误拦截。
         """
         if not lines:
             return False, ""
@@ -350,6 +350,7 @@ class AntigravityMonitor:
         open_tasks: set[str] = set()
         open_subagents: set[str] = set()
         daemon_cmds: set[str] = set()
+        has_invoke_subagent = False
 
         for entry in turn_entries:
             etype = entry.get("type") or ""
@@ -363,7 +364,9 @@ class AntigravityMonitor:
                 targs = tc.get("args") or {}
                 if not isinstance(targs, dict):
                     continue
-                if tname == "run_command" and targs.get("IsDaemon"):
+                if tname == "invoke_subagent":
+                    has_invoke_subagent = True
+                elif tname == "run_command" and targs.get("IsDaemon"):
                     cmd_str = str(targs.get("CommandLine") or "").strip()
                     if cmd_str:
                         daemon_cmds.add(cmd_str)
@@ -382,22 +385,24 @@ class AntigravityMonitor:
                             if cid:
                                 open_subagents.discard(str(cid).strip())
 
-            # 检测新启动的后台任务
-            m_task = re.search(r"Tool is running as a background task with task id:\s*([^\s<\"']+)", content)
-            if m_task:
-                tid = m_task.group(1).strip()
-                m_desc = re.search(r"Task Description:\s*(.+)", content, re.DOTALL)
-                desc_text = (m_desc.group(1).strip() if m_desc else "")
-                is_daemon = any(desc_text.startswith(dc) for dc in daemon_cmds) if daemon_cmds else False
-                if tid and not is_daemon:
-                    open_tasks.add(tid)
+            # 检测当前会话真实启动的后台任务（行首锚定，且必须归属当前 conv_id）
+            if etype == "GENERIC":
+                m_task = re.search(r"(?:^|\n)\s*Tool is running as a background task with task id:\s*([^\s<\"']+)", content)
+                if m_task:
+                    tid = m_task.group(1).strip()
+                    belongs_to_conv = (not conv_id) or tid.startswith(f"{conv_id}/")
+                    m_desc = re.search(r"Task Description:\s*(.+)", content, re.DOTALL)
+                    desc_text = (m_desc.group(1).strip() if m_desc else "")
+                    is_daemon = any(desc_text.startswith(dc) for dc in daemon_cmds) if daemon_cmds else False
+                    if tid and belongs_to_conv and not is_daemon:
+                        open_tasks.add(tid)
 
-            # 检测新启动的子代理
-            if "Created the following subagent:" in content:
-                for m_sub in re.finditer(r'"conversationId"\s*:\s*"([0-9a-zA-Z_-]+)"', content):
-                    sub_id = m_sub.group(1).strip()
-                    if sub_id:
-                        open_subagents.add(sub_id)
+                # 检测当前轮次真实创建的子代理（仅在调用过 invoke_subagent 且输出以 Created the following subagent: 块出现时匹配）
+                if has_invoke_subagent and re.search(r"(?:^|\n)\s*Created the following subagent:\s*\r?\n\s*\{", content):
+                    for m_sub in re.finditer(r'"conversationId"\s*:\s*"([0-9a-zA-Z_-]+)"', content):
+                        sub_id = m_sub.group(1).strip()
+                        if sub_id and sub_id != conv_id:
+                            open_subagents.add(sub_id)
 
             # SYSTEM_MESSAGE 交付完成/中断回执后关闭对应任务或子代理
             if etype == "SYSTEM_MESSAGE" or entry.get("source") == "SYSTEM":
@@ -1009,6 +1014,7 @@ class AntigravityMonitor:
             # 防线 2：transcript 级别存在尚未完成/未回收的后台任务或子代理
             has_pending_work, pending_reason = self._has_pending_turn_work(
                 lines,
+                conv_id=conv_id,
                 db_info_fn=self.get_conversation_info if db_exists else None,
             )
             if has_pending_work:
@@ -1054,6 +1060,7 @@ class AntigravityMonitor:
 
             has_pending_work, _ = self._has_pending_turn_work(
                 lines,
+                conv_id=conv_id,
                 db_info_fn=self.get_conversation_info if db_exists else None,
             )
             if has_pending_work:

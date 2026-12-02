@@ -1212,16 +1212,39 @@
     /**
      * 发送通知到 Orbit 守护进程及原生桌面通知
      */
-    function sendOrbitNotification(status, summary) {
-        let projectName = '默认工程';
+    function resolveActiveWorkspaceName() {
         try {
             const titleEl = document.querySelector('[data-testid*="workspace-title"], [class*="project-title"], [data-testid*="project-name"], header h1');
-            if (titleEl && titleEl.textContent.trim()) {
-                projectName = titleEl.textContent.trim();
-            } else if (document.title && !document.title.includes('Antigravity') && !document.title.includes('Untitled')) {
-                projectName = document.title.split('—')[0].split('-')[0].trim();
+            if (titleEl && titleEl.textContent && titleEl.textContent.trim()) {
+                return titleEl.textContent.trim();
+            }
+            // 读取顶部面包屑栏（如 "Antigravity Orbit / Antigravity Orbit 仓库优化"）
+            const topEls = document.querySelectorAll('header span, header div, header a, [role="banner"] span, [role="banner"] div');
+            for (let i = 0; i < topEls.length; i++) {
+                const el = topEls[i];
+                if (!el || el.children.length > 3 || el.offsetParent === null) continue;
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!r || r.top > 70 || r.height > 44) continue;
+                const txt = (el.textContent || '').trim();
+                if (txt.includes(' / ') && txt.length <= 120) {
+                    const firstSeg = txt.split(' / ')[0].trim();
+                    if (firstSeg && !/^(Antigravity|Settings|设置)$/i.test(firstSeg)) {
+                        return firstSeg;
+                    }
+                }
+            }
+            if (document.title) {
+                const cleaned = document.title.replace(/\s*[-—|]\s*Antigravity.*$/i, '').trim();
+                if (cleaned && !/^(Antigravity|Untitled)$/i.test(cleaned)) {
+                    return cleaned;
+                }
             }
         } catch (e) {}
+        return '默认工程';
+    }
+
+    function sendOrbitNotification(status, summary) {
+        const projectName = resolveActiveWorkspaceName();
 
         const payload = JSON.stringify({
             project_name: projectName,
@@ -1274,6 +1297,8 @@
         currentRetryCount: 0,
         isRetrying: false,
         consecutiveWorkingSeconds: 0,
+        consecutiveCleanSeconds: 0,
+        lastRetrySeenTs: 0,
         hasNotifiedQuota: false,
         hasNotifiedMaxRetries: false,
         lastAutoSwitchTs: 0,
@@ -1323,19 +1348,52 @@
         }
     }
 
+    function isElementVisible(el) {
+        if (!el || !el.isConnected) return false;
+        if (el.offsetParent !== null) return true;
+        try {
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function isIgnoredHealingNode(el) {
+        if (!el || !el.closest) return true;
+        return Boolean(el.closest(
+            '#antigravity-orbit-settings-panel, #orbit-embedded-iframe, #orbit-nonblocking-toast-box, #antigravity-orbit-overview-card, pre, code, .monaco-editor, [data-testid="settings-sidebar"]'
+        ));
+    }
+
     function isAgentActivelyWorking() {
         try {
-            // 1. 存在停止按钮 (Stop 生成中)
-            const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[title*="Stop" i], button[data-testid*="stop" i]');
-            if (stopBtn && stopBtn.offsetParent !== null) return true;
+            // 1. 存在停止按钮 (兼容中英文 Stop / 停止 / Cancel / 取消)
+            const stopBtns = document.querySelectorAll(
+                'button[aria-label*="Stop" i], button[title*="Stop" i], button[aria-label*="停止" i], button[title*="停止" i], ' +
+                'button[aria-label*="Cancel" i], button[aria-label*="取消" i], button[data-testid*="stop" i], button[data-testid*="cancel" i]'
+            );
+            for (let i = 0; i < stopBtns.length; i++) {
+                const btn = stopBtns[i];
+                if (!isIgnoredHealingNode(btn) && isElementVisible(btn)) return true;
+            }
 
-            // 2. 思考中 / 工具进度 / 流式输出容器存在
+            // 2. 思考中 / 工具进度 / 流式输出 / 正在运行子代理指示器存在
             const indicators = document.querySelectorAll('.thinking-container, [data-testid*="thinking"], [class*="streaming"], [class*="tool-call-progress"]');
             for (let i = 0; i < indicators.length; i++) {
-                if (indicators[i].offsetParent !== null) return true;
+                if (!isIgnoredHealingNode(indicators[i]) && isElementVisible(indicators[i])) return true;
             }
         } catch (e) {}
         return false;
+    }
+
+    function resetHealingCounters() {
+        healingState.currentRetryCount = 0;
+        healingState.isRetrying = false;
+        healingState.lastRetrySeenTs = 0;
+        healingState.hasNotifiedMaxRetries = false;
     }
 
     function runHealingCheckCycle() {
@@ -1343,17 +1401,18 @@
         if (cfg.auto_retry_on_error === false) return;
 
         const maxRetries = (typeof cfg.max_retry_count === 'number' && cfg.max_retry_count >= 1) ? cfg.max_retry_count : 3;
+        const MODEL_LOAD_TRANSIENT_RE = /(?:Error\s+Loading\s+Models|fetchAvailableModels|加载模型(?:列表)?失败)[\s\S]{0,240}(?:\bEOF\b|context\s+deadline\s+exceeded|i\/o\s+timeout|connection\s+reset|TLS\s+handshake|ECONNRESET|ETIMEDOUT|socket\s+hang\s+up)/i;
+        const MODEL_LOAD_FATAL_AUTH_RE = /(?:\b401\b|unauthenticated|invalid_grant|sign\s*in|re-?authenticate|unauthorized)/i;
 
         const working = isAgentActivelyWorking();
         if (working) {
             healingState.consecutiveWorkingSeconds++;
+            healingState.consecutiveCleanSeconds = 0;
             // 若重试后智能体已连续工作 3 秒以上，严格重置重试次数为 0
             if (healingState.consecutiveWorkingSeconds >= 3) {
-                if (healingState.currentRetryCount > 0) {
+                if (healingState.currentRetryCount > 0 || healingState.hasNotifiedMaxRetries) {
                     console.log(`[AutoHealing] 智能体已恢复正常工作 (持续 ${healingState.consecutiveWorkingSeconds}s)，重置重试计数为 0。`);
-                    healingState.currentRetryCount = 0;
-                    healingState.isRetrying = false;
-                    healingState.hasNotifiedMaxRetries = false;
+                    resetHealingCounters();
                 }
                 if (healingState.hasNotifiedQuota) {
                     healingState.hasNotifiedQuota = false;
@@ -1364,33 +1423,48 @@
             healingState.consecutiveWorkingSeconds = 0;
         }
 
-        // 检测是否有错误卡片或错误提示
+        // 检测是否有错误卡片或错误提示（严格排除 Orbit 面板、代码区、与瞬态模型加载 EOF 横幅）
         try {
             const errorNodes = document.querySelectorAll('[role="alert"], [class*="error-message"], [class*="error-banner"], [class*="error-card"], [data-testid*="error"]');
             let detectedErrorText = '';
             let retryBtn = null;
+            let staleModelAlert = null;
 
             for (let i = 0; i < errorNodes.length; i++) {
                 const el = errorNodes[i];
-                if (el.offsetParent === null) continue; // 不可见元素跳过
+                if (isIgnoredHealingNode(el) || !isElementVisible(el)) continue;
                 const txt = (el.textContent || '').trim();
-                if (txt) {
+                if (!txt) continue;
+                if (txt.length <= 600 && MODEL_LOAD_TRANSIENT_RE.test(txt) && !MODEL_LOAD_FATAL_AUTH_RE.test(txt)) {
+                    if (!staleModelAlert) staleModelAlert = el;
+                    continue;
+                }
+                if (!detectedErrorText) detectedErrorText = txt;
+                const candidateBtn = el.querySelector('button[data-testid*="retry" i], button[aria-label*="retry" i], button[aria-label*="重试" i]') ||
+                                     Array.from(el.querySelectorAll('button')).find(b => /^(Retry|重试|Try again|重新尝试)$/i.test((b.textContent || '').trim()));
+                if (candidateBtn && isElementVisible(candidateBtn)) {
+                    retryBtn = candidateBtn;
                     detectedErrorText = txt;
-                    // 在错误区域内部寻找重试按钮
-                    retryBtn = el.querySelector('button[data-testid*="retry" i], button[aria-label*="retry" i], button[aria-label*="重试" i]') ||
-                               Array.from(el.querySelectorAll('button')).find(b => /^(Retry|重试|Try again|重新尝试)$/i.test((b.textContent || '').trim()));
-                    if (retryBtn) break;
+                    break;
                 }
             }
 
-            // 全局寻找悬挂的重试按钮
+            // 仅扫描主对话区可见的重试按钮，绝不命中隐藏节点/代码区/弹窗设置区
             if (!retryBtn) {
-                retryBtn = document.querySelector('button[data-testid*="retry" i], button[aria-label*="retry" i], button[aria-label*="重试" i]');
+                const retryCandidates = document.querySelectorAll('button[data-testid*="retry" i], button[aria-label*="retry" i], button[aria-label*="重试" i]');
+                for (let i = retryCandidates.length - 1; i >= 0; i--) {
+                    const b = retryCandidates[i];
+                    if (!isIgnoredHealingNode(b) && isElementVisible(b) && !b.closest('[role="dialog"]')) {
+                        retryBtn = b;
+                        break;
+                    }
+                }
                 if (!retryBtn) {
                     const allBtns = document.querySelectorAll('button');
                     for (let i = allBtns.length - 1; i >= 0; i--) {
                         const b = allBtns[i];
-                        if (b.offsetParent !== null && /^(Retry|重试|Try again|重新尝试)$/i.test((b.textContent || '').trim())) {
+                        if (!isIgnoredHealingNode(b) && isElementVisible(b) && !b.closest('[role="dialog"]') &&
+                            /^(Retry|重试|Try again|重新尝试)$/i.test((b.textContent || '').trim())) {
                             retryBtn = b;
                             break;
                         }
@@ -1398,22 +1472,21 @@
                 }
             }
 
-            // 检测是否有模型加载瞬态网络/EOF异常 ("Error Loading Models ... EOF") 并主动刷新模型状态、清除陈旧报错横幅
-            try {
-                const MODEL_LOAD_TRANSIENT_RE = /(?:Error\s+Loading\s+Models|fetchAvailableModels|加载模型(?:列表)?失败)[\s\S]{0,240}(?:\bEOF\b|context\s+deadline\s+exceeded|i\/o\s+timeout|connection\s+reset|TLS\s+handshake|ECONNRESET|ETIMEDOUT|socket\s+hang\s+up)/i;
-                const MODEL_LOAD_FATAL_AUTH_RE = /(?:\b401\b|unauthenticated|invalid_grant|sign\s*in|re-?authenticate|unauthorized)/i;
-                const modelAlertEls = document.querySelectorAll('[role="alert"], [class*="error-message"], [class*="error-banner"], [class*="error-card"], [class*="alert"], [data-testid*="error"]');
-                let staleModelAlert = null;
+            // 若既未命中 staleModelAlert，再检查通用 alert 节点处理 "Error Loading Models ... EOF"
+            if (!staleModelAlert) {
+                const modelAlertEls = document.querySelectorAll('[role="alert"], [class*="alert"]');
                 for (let i = 0; i < modelAlertEls.length; i++) {
                     const el = modelAlertEls[i];
-                    if (!el || el.offsetParent === null) continue;
-                    if (el.closest('#antigravity-orbit-settings-panel, #orbit-embedded-iframe, #orbit-nonblocking-toast-box')) continue;
+                    if (isIgnoredHealingNode(el) || !isElementVisible(el)) continue;
                     const txt = (el.textContent || '').trim();
                     if (txt && txt.length <= 600 && MODEL_LOAD_TRANSIENT_RE.test(txt) && !MODEL_LOAD_FATAL_AUTH_RE.test(txt)) {
                         staleModelAlert = el;
                         break;
                     }
                 }
+            }
+
+            try {
                 if (staleModelAlert) {
                     const nowMs = Date.now();
                     if (nowMs - healingState.lastModelRecoveryTs >= 5000 && healingState.modelRecoveryAttempts < 6) {
@@ -1443,6 +1516,16 @@
                     healingState.modelRecoveryAttempts = 0;
                 }
             } catch (e) {}
+
+            // 若页面持续 10 秒无可见重试按钮且无真实报错卡片，自动清理历史累计重试次数，防止跨时段误累加触发超限告警
+            if (!retryBtn && !detectedErrorText) {
+                healingState.consecutiveCleanSeconds++;
+                if (healingState.consecutiveCleanSeconds >= 10 && (healingState.currentRetryCount > 0 || healingState.hasNotifiedMaxRetries)) {
+                    resetHealingCounters();
+                }
+                return;
+            }
+            healingState.consecutiveCleanSeconds = 0;
 
             if (detectedErrorText || retryBtn) {
                 const errLower = detectedErrorText.toLowerCase();
@@ -1478,14 +1561,14 @@
                                     }, 1500);
                                 } else {
                                     healingState.isRetrying = false;
-                                    if (!healingState.hasNotifiedQuota) {
+                                    if (!healingState.hasNotifiedQuota && cfg.notify_on_quota_exhausted === true) {
                                         healingState.hasNotifiedQuota = true;
                                         sendOrbitNotification('任务中断：额度已耗尽', (res && res.message) || detectedErrorText || '检测到模型额度已耗尽且暂无可用健康备用账号，任务已暂停保护。');
                                     }
                                 }
                             }).catch(() => {
                                 healingState.isRetrying = false;
-                                if (!healingState.hasNotifiedQuota) {
+                                if (!healingState.hasNotifiedQuota && cfg.notify_on_quota_exhausted === true) {
                                     healingState.hasNotifiedQuota = true;
                                     sendOrbitNotification('任务中断：额度已耗尽', detectedErrorText || '检测到模型额度已耗尽或触发 429 请求频控，任务已自动暂停保护。');
                                 }
@@ -1493,7 +1576,7 @@
                             return;
                         }
                     }
-                    if (!healingState.hasNotifiedQuota) {
+                    if (!healingState.hasNotifiedQuota && cfg.notify_on_quota_exhausted === true) {
                         healingState.hasNotifiedQuota = true;
                         console.warn('[AutoHealing] 捕获到模型额度用尽阻断:', detectedErrorText);
                         sendOrbitNotification('任务中断：额度已耗尽', detectedErrorText || '检测到模型额度已耗尽或触发 429 请求频控，任务已自动暂停保护。');
@@ -1504,6 +1587,7 @@
                 // 2. 普通可恢复异常：自动重试
                 if (retryBtn && !retryBtn.disabled) {
                     if (healingState.currentRetryCount < maxRetries) {
+                        healingState.lastRetrySeenTs = 0;
                         if (!healingState.isRetrying) {
                             healingState.isRetrying = true;
                             healingState.currentRetryCount++;
@@ -1513,17 +1597,27 @@
                             // 延时 2.5 秒执行点击，防止服务端高频重放
                             setTimeout(() => {
                                 try {
-                                    retryBtn.click();
-                                    console.log(`[AutoHealing] 已触发重试点击 (${current}/${maxRetries})。`);
+                                    if (retryBtn && retryBtn.isConnected && !retryBtn.disabled) {
+                                        retryBtn.click();
+                                        console.log(`[AutoHealing] 已触发重试点击 (${current}/${maxRetries})。`);
+                                    }
                                 } catch (e) {}
                                 setTimeout(() => {
                                     healingState.isRetrying = false;
                                 }, 3500);
                             }, 2500);
                         }
-                    } else {
-                        // 超过最大重试次数
-                        if (!healingState.hasNotifiedMaxRetries) {
+                    } else if (!healingState.isRetrying) {
+                        // 超过最大重试次数：连续确认 >= 3 秒仍可见报错与重试按钮且任务未恢复运行，且用户明确开启了超限通知时才发送
+                        const nowMs = Date.now();
+                        if (!healingState.lastRetrySeenTs) {
+                            healingState.lastRetrySeenTs = nowMs;
+                            return;
+                        }
+                        if (nowMs - healingState.lastRetrySeenTs < 3000) {
+                            return;
+                        }
+                        if (!healingState.hasNotifiedMaxRetries && cfg.notify_on_max_retry_failed === true) {
                             healingState.hasNotifiedMaxRetries = true;
                             console.error(`[AutoHealing] 任务重试 ${maxRetries} 次仍未恢复，发送失败通知。`);
                             sendOrbitNotification('任务失败：重试次数超限', `任务在执行过程中发生异常，已连续自动重试 ${maxRetries} 次仍未恢复。\n报错摘要: ${detectedErrorText.slice(0, 300)}`);

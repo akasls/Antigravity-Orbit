@@ -496,9 +496,40 @@ class SingleInstanceLock:
                                 length = int(self.headers.get("Content-Length", 0))
                                 body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
                                 data = json.loads(body)
-                                proj = data.get("project_name", "默认工程")
+                                proj = str(data.get("project_name") or "").strip() or "默认工程"
                                 status = data.get("status", "正常完成")
                                 summary = data.get("summary", "")
+                                if proj == "默认工程":
+                                    try:
+                                        from core.config import DB_PATH
+                                        if DB_PATH.exists():
+                                            import sqlite3 as _sqlite3
+                                            import urllib.parse as _up
+                                            _con = _sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)
+                                            _cur = _con.cursor()
+                                            _cols = {r[1] for r in _cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                                            _where = "WHERE COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in _cols else ""
+                                            _row = _cur.execute(
+                                                f"SELECT title, workspace_uris FROM conversation_summaries {_where} ORDER BY last_modified_time DESC LIMIT 1;"
+                                            ).fetchone()
+                                            _con.close()
+                                            if _row:
+                                                _t, _uris = _row[0] or "", _row[1] or ""
+                                                _pname = ""
+                                                if _uris:
+                                                    try:
+                                                        _ul = json.loads(_uris)
+                                                        if _ul and isinstance(_ul, list):
+                                                            _clean = _up.unquote(_ul[0]).replace("file:///", "").replace("/", os.sep)
+                                                            _pname = os.path.basename(os.path.normpath(_clean))
+                                                    except Exception:
+                                                        pass
+                                                if _pname and _t and _pname != _t:
+                                                    proj = f"{_pname} ({_t})"
+                                                elif _pname or _t:
+                                                    proj = _pname or _t
+                                    except Exception:
+                                        pass
                                 callback(proj, status, summary)
                                 self._send_json(200, {"success": True})
                             except Exception as err:

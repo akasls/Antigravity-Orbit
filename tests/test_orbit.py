@@ -3077,8 +3077,9 @@ console.log('OK_EMBED');
                 # 4. transcript 中存在已启动但未回执的 subagent -> 即使父子 DB 暂显 IDLE 也拦截；回执抵达并恢复后正常完成
                 lines_sub_open = [
                     json.dumps({"step_index": 20, "type": "USER_INPUT", "source": "USER"}),
-                    json.dumps({"step_index": 21, "type": "GENERIC", "source": "MODEL", "content": 'Created the following subagent:\n{"conversationId": "sub-wait-1"}'}),
-                    json.dumps({"step_index": 22, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "等待子代理返回审计结果。"}),
+                    json.dumps({"step_index": 21, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "research"}}], "content": ""}),
+                    json.dumps({"step_index": 22, "type": "GENERIC", "source": "MODEL", "content": 'Created the following subagent:\n{"conversationId": "sub-wait-1"}'}),
+                    json.dumps({"step_index": 23, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "等待子代理返回审计结果。"}),
                 ]
                 mon.state["last_seen_steps"]["main-conv"] = 19
                 mon.process_conversation_transcript("main-conv", lines_sub_open, now=200.0)
@@ -3086,8 +3087,8 @@ console.log('OK_EMBED');
                 self.assertEqual(len(sent_events), 0)
 
                 lines_sub_done = lines_sub_open + [
-                    json.dumps({"step_index": 23, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "[Message] sender=sub-wait-1 content=Done"}),
-                    json.dumps({"step_index": 24, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "子代理结果已汇总，任务完成。"}),
+                    json.dumps({"step_index": 24, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "[Message] sender=sub-wait-1 content=Done"}),
+                    json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "子代理结果已汇总，任务完成。"}),
                 ]
                 mon.process_conversation_transcript("main-conv", lines_sub_done, now=220.0)
                 self.assertEqual(len(sent_events), 0)
@@ -3095,6 +3096,15 @@ console.log('OK_EMBED');
                 self.assertEqual(len(sent_events), 1)
                 self.assertEqual(sent_events[0][1], "正常完成")
                 sent_events.clear()
+
+                # 4b. 命令输出中包含其他会话的后台任务日志或源码中的字符串，不得误阻塞当前会话通知
+                lines_quoted_other = [
+                    json.dumps({"step_index": 26, "type": "USER_INPUT", "source": "USER"}),
+                    json.dumps({"step_index": 27, "type": "GENERIC", "source": "MODEL", "content": 'Command output:\nTool is running as a background task with task id: other-conv/task-999\njson.dumps({"content": "Created the following subagent:\\n{\\"conversationId\\": \\"phantom-1\\"}"})'}),
+                    json.dumps({"step_index": 28, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "日志排查完成。"}),
+                ]
+                has_q, _ = AntigravityMonitor._has_pending_turn_work(lines_quoted_other, conv_id="main-conv")
+                self.assertFalse(has_q)
 
                 # 5. IsDaemon=True 后台常驻服务不阻塞完成；且“正常完成”需经过 4.5s 空闲稳定防抖确认
                 lines_daemon_and_done = [
@@ -3116,6 +3126,59 @@ console.log('OK_EMBED');
                 self.assertEqual(sent_events[0][1], "正常完成")
                 self.assertEqual(mon.state["last_seen_steps"]["main-conv"], 33)
             con.close()
+
+        # 6. 验证 runtime_template.js 自愈防误报与工程名解析防护逻辑
+        tpl_js = (Path(__file__).resolve().parent.parent / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn("resolveActiveWorkspaceName", tpl_js)
+        self.assertIn("isIgnoredHealingNode", tpl_js)
+        self.assertIn("consecutiveCleanSeconds", tpl_js)
+        self.assertIn("cfg.notify_on_max_retry_failed === true", tpl_js)
+        self.assertIn("lastRetrySeenTs", tpl_js)
+
+    def test_notify_endpoint_resolves_default_project_name(self):
+        """测试 POST /notify 在收到 '默认工程' 时自动从活跃会话数据库反查真实工程名"""
+        import socket
+        import sqlite3
+        import tempfile
+        import urllib.request
+        from unittest.mock import patch
+        from core.utils import SingleInstanceLock
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "conv.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, last_modified_time TEXT)"
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                ("c-live", "Repository Audit", '["file:///D:/Projects/RealRepo"]', "", "2026-12-02 12:00:00+00:00"),
+            )
+            con.commit()
+            con.close()
+
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+
+            captured = []
+            lock = SingleInstanceLock(port=port, notify_callback=lambda p, st, sm: captured.append((p, st, sm)))
+            self.assertTrue(lock.acquire())
+            try:
+                with patch("core.config.DB_PATH", db_path):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/notify",
+                        data=json.dumps({"project_name": "默认工程", "status": "测试状态", "summary": "ok"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    res = json.loads(urllib.request.urlopen(req, timeout=3).read().decode("utf-8"))
+                    self.assertTrue(res.get("success"))
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], "RealRepo (Repository Audit)")
+            finally:
+                lock.release()
 
 if __name__ == "__main__":
     unittest.main()
