@@ -436,18 +436,19 @@ class AntigravityMonitor:
         self.config = load_config()
         custom_cfg = self.config.get("customization", {})
 
-        # 按通知隐私与截断设置处理正文内容
+        # 按通知隐私与截断设置处理正文内容（系统运维类通知如远程地址变更/额度恢复不含对话正文，绝不隐藏）
         hide_content = bool(custom_cfg.get("notify_hide_content", False))
+        is_system_notice = any(k in str(status or "") for k in ("远程访问地址", "额度恢复可用", "自动切换"))
         try:
             max_chars = int(custom_cfg.get("notify_max_summary_chars", 300))
         except Exception:
             max_chars = 300
 
-        if hide_content:
+        if hide_content and not is_system_notice:
             # 若末尾附带 [本轮统计]，保留统计行但不暴露对话正文
             stats_match = re.search(r"(\[本轮统计\][^\n]*)", str(summary or ""))
             summary = stats_match.group(1) if stats_match else "（已开启隐藏对话内容）"
-        elif max_chars > 0 and len(str(summary or "")) > max_chars:
+        elif (not is_system_notice) and max_chars > 0 and len(str(summary or "")) > max_chars:
             summary = str(summary)[:max_chars].rstrip() + "..."
 
         # 若开启了远程网页控制，附带该任务会话的直达链接
@@ -635,12 +636,13 @@ class AntigravityMonitor:
                 if res.get("success") and res.get("remote_url"):
                     tag = "已复用原公网隧道" if res.get("reused") else "已自动恢复公网隧道"
                     Logger.log(f"[RemoteTunnel] {tag}: {res['remote_url']}")
-                    # 若未配置固定自定义域名，且本次重连导致公网临时域名发生变化，自动推送新地址给用户
+                    # 若未配置固定自定义域名，且本次重连导致公网临时域名发生变化，自动推送新地址给用户（正文中展示并附带快捷直达按钮）
                     if res.get("url_changed") and not str(custom.get("remote_custom_public_url", "")).strip():
+                        new_url = str(res["remote_url"]).strip()
                         self.dispatch_notification(
                             "Antigravity Orbit",
                             "远程访问地址已更新",
-                            f"公网隧道已自动重连，新的远程访问地址如下：\n{res['remote_url']}",
+                            f"公网隧道已自动重连，新的远程访问地址如下：\n{new_url}\n\n远程查看: {new_url}",
                         )
                 else:
                     Logger.log(f"[RemoteTunnel] 自动恢复公网隧道未就绪: {res.get('message', '')}", echo=False)

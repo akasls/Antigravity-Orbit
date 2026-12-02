@@ -589,7 +589,9 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
     if len(summary) > 800:
         summary = summary[:800] + "\n\n... (回复内容较长，已自动截断)"
 
-    if "额度" in status and "恢复" in status:
+    if "远程" in status and "地址" in status:
+        title = "【Antigravity Orbit 远程地址已更新】"
+    elif "额度" in status and "恢复" in status:
         title = "【反重力账号额度已恢复】"
     elif "额度" in status or "耗尽" in status:
         title = "【反重力任务中断：额度已耗尽】"

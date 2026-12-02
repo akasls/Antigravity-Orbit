@@ -2791,6 +2791,34 @@ console.log('OK_EMBED');
                 fake_tm.start.assert_called_once_with(port=49222, auto_download=False)
                 self.assertFalse(mon_tun._tunnel_reconnecting)
 
+        # 6. 验证开启 notify_hide_content 时，「远程访问地址已更新」系统通知仍完整保留新访问地址与专属标题
+        from core.utils import format_notification, extract_remote_url
+        with patch("core.monitor.load_config", return_value={
+            "enabled": True,
+            "customization": {"notify_hide_content": True, "skip_notify_when_foreground": False},
+            "channels": {},
+        }), patch("core.monitor.load_state", return_value={}):
+            mon_url = AntigravityMonitor()
+            captured_msg = []
+            fake_notifier = MagicMock()
+            fake_notifier.name = "telegram"
+            fake_notifier.send.side_effect = lambda p, st, s: captured_msg.append((p, st, s))
+            with patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+                mon_url.dispatch_notification(
+                    "Antigravity Orbit",
+                    "远程访问地址已更新",
+                    "公网隧道已自动重连，新的远程访问地址如下：\nhttps://new-tunnel.trycloudflare.com/remote\n\n远程查看: https://new-tunnel.trycloudflare.com/remote",
+                )
+            self.assertEqual(len(captured_msg), 1)
+            sent_proj, sent_status, sent_summary = captured_msg[0]
+            self.assertIn("https://new-tunnel.trycloudflare.com/remote", sent_summary)
+            self.assertNotIn("已开启隐藏对话内容", sent_summary)
+            cleaned_txt, btn_url = extract_remote_url(sent_summary)
+            self.assertEqual(btn_url, "https://new-tunnel.trycloudflare.com/remote")
+            formatted = format_notification(sent_proj, sent_status, cleaned_txt)
+            self.assertIn("【Antigravity Orbit 远程地址已更新】", formatted)
+            self.assertIn("https://new-tunnel.trycloudflare.com/remote", formatted)
+
 if __name__ == "__main__":
     unittest.main()
 
