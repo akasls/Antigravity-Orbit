@@ -889,7 +889,7 @@ function renderConfigForm() {
   setInput('remote-custom-public-url', custom.remote_custom_public_url || '');
   refreshRemoteTunnelStatusUI();
   loadRemoteSecurityStatus();
-  loadUsageStats();
+  loadUsageDashboard(appState.usageDays || 7, false);
 }
 
 /**
@@ -1672,9 +1672,6 @@ function setupEvents() {
   const btnTestWebhook = document.getElementById('btn-test-webhook');
   if (btnTestWebhook) btnTestWebhook.addEventListener('click', () => handleTestPush('webhook'));
 
-  const btnRefreshUsage = document.getElementById('btn-refresh-usage-stats');
-  if (btnRefreshUsage) btnRefreshUsage.addEventListener('click', loadUsageStats);
-
   const btnRevokeSessions = document.getElementById('btn-revoke-remote-sessions');
   if (btnRevokeSessions) btnRevokeSessions.addEventListener('click', handleRevokeRemoteSessions);
 
@@ -1865,11 +1862,11 @@ function setupEvents() {
 
   const usagePillsWrap = document.getElementById('usage-period-pills');
   if (usagePillsWrap) {
-    usagePillsWrap.querySelectorAll('.filter-pill').forEach(btn => {
+    usagePillsWrap.querySelectorAll('.usage-seg-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const d = parseInt(btn.getAttribute('data-days'), 10) || 7;
         appState.usageDays = d;
-        usagePillsWrap.querySelectorAll('.filter-pill').forEach(b => b.classList.remove('active'));
+        usagePillsWrap.querySelectorAll('.usage-seg-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         loadUsageDashboard(d, false);
       });
@@ -1896,12 +1893,16 @@ function setupEvents() {
   }
 }
 
-function buildUsageTrendSvg(daily) {
-  const list = Array.isArray(daily) ? daily : [];
+function buildUsageTrendSvg(series, isHourly = false) {
+  const list = Array.isArray(series) ? series : [];
   if (!list.length) {
-    return '<div class="usage-empty-tip">选定周期内暂无本地 Token 消耗记录</div>';
+    return `<div class="usage-empty-tip">${isHourly ? '今日暂无本地 Token 消耗记录' : '选定周期内暂无本地 Token 消耗记录'}</div>`;
   }
-  const W = 640, H = 185, padL = 38, padR = 34, padT = 14, padB = 26;
+  const hasAny = list.some(d => ((d.input_tokens || 0) + (d.output_tokens || 0)) > 0);
+  if (!hasAny && isHourly) {
+    return '<div class="usage-empty-tip">今日暂无本地 Token 消耗记录</div>';
+  }
+  const W = 640, H = 196, padL = 40, padR = 36, padT = 16, padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const maxTok = Math.max(1, ...list.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
@@ -1912,15 +1913,15 @@ function buildUsageTrendSvg(daily) {
     return String(Math.round(n));
   };
   const stepX = plotW / list.length;
-  const barW = Math.max(4, Math.min(24, stepX * 0.56));
-  const labelStride = list.length > 14 ? Math.ceil(list.length / 7) : (list.length > 8 ? 2 : 1);
+  const barW = Math.max(4, Math.min(22, stepX * 0.58));
+  const labelStride = isHourly ? 4 : (list.length > 14 ? Math.ceil(list.length / 7) : (list.length > 8 ? 2 : 1));
 
   let gridSvg = '';
   for (let g = 0; g <= 2; g++) {
     const gy = padT + (plotH * g) / 2;
     const val = Math.round(maxTok * (1 - g / 2));
-    gridSvg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--border-card)" stroke-dasharray="3 3" />`;
-    gridSvg += `<text x="${padL - 5}" y="${gy + 3}" text-anchor="end" font-size="9.5" fill="var(--text-dim)">${fmtCompact(val)}</text>`;
+    gridSvg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--border-subtle)" stroke-dasharray="${g === 2 ? 'none' : '3 3'}" />`;
+    gridSvg += `<text x="${padL - 6}" y="${gy + 3}" text-anchor="end" font-size="9.5" fill="var(--text-dim)">${fmtCompact(val)}</text>`;
   }
 
   let barsSvg = '';
@@ -1944,20 +1945,22 @@ function buildUsageTrendSvg(daily) {
     if (total > 0) {
       if (hNew > 0.5) {
         curY -= hNew;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" rx="1.5" fill="var(--text-main)"><title>${escapeHtml(tip)}</title></rect>`;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" rx="2.5" fill="var(--text-main)"><title>${escapeHtml(tip)}</title></rect>`;
       }
       if (hCache > 0.5) {
         curY -= hCache;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" rx="1.5" fill="var(--text-dim)" opacity="0.65"><title>${escapeHtml(tip)}</title></rect>`;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" rx="2.5" fill="var(--text-dim)" opacity="0.58"><title>${escapeHtml(tip)}</title></rect>`;
       }
       if (hOut > 0.5) {
         curY -= hOut;
-        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" rx="1.5" fill="#2563eb"><title>${escapeHtml(tip)}</title></rect>`;
+        barsSvg += `<rect x="${bx.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" rx="2.5" fill="#2563eb"><title>${escapeHtml(tip)}</title></rect>`;
       }
       const hitPct = Math.max(0, Math.min(100, Number(d.cache_hit_pct || 0)));
       const hy = padT + plotH - (hitPct / 100) * plotH;
       linePts.push(`${cx.toFixed(1)},${hy.toFixed(1)}`);
-      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${hy.toFixed(1)}" r="2.6" fill="#10b981"><title>${escapeHtml(tip)}</title></circle>`;
+      dotsSvg += `<circle cx="${cx.toFixed(1)}" cy="${hy.toFixed(1)}" r="3" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.8"><title>${escapeHtml(tip)}</title></circle>`;
+    } else {
+      barsSvg += `<rect x="${bx.toFixed(1)}" y="${(padT + plotH - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="var(--border-subtle)"></rect>`;
     }
     if (idx % labelStride === 0 || idx === list.length - 1) {
       barsSvg += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-dim)">${escapeHtml(d.label || '')}</text>`;
@@ -1965,7 +1968,7 @@ function buildUsageTrendSvg(daily) {
   });
 
   const polySvg = linePts.length >= 2
-    ? `<polyline fill="none" stroke="#10b981" stroke-width="1.6" points="${linePts.join(' ')}" />`
+    ? `<polyline fill="none" stroke="#10b981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${linePts.join(' ')}" />`
     : '';
   const rightAxis = `<text x="${W - padR + 5}" y="${padT + 4}" font-size="9" fill="#10b981">100%</text>`
     + `<text x="${W - padR + 5}" y="${padT + plotH}" font-size="9" fill="#10b981">0%</text>`;
@@ -1976,9 +1979,13 @@ function buildUsageTrendSvg(daily) {
 function renderUsageDashboard() {
   const data = appState.usageStats;
   if (!data) return;
+  const daysNum = Number(data.days || appState.usageDays || 7);
+  const isToday = daysNum === 1;
   const t = data.today || {};
-  const p = data.period || {};
-  const models = Array.isArray(data.models) ? data.models : [];
+  const p = isToday ? t : (data.period || {});
+  const models = isToday && Array.isArray(data.today_models)
+    ? data.today_models
+    : (Array.isArray(data.models) ? data.models : []);
   const selectedModel = appState.usageModel || 'all';
 
   const selEl = document.getElementById('usage-model-filter');
@@ -1997,18 +2004,28 @@ function renderUsageDashboard() {
   const shown = focusModel || p;
 
   const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setTxt('usage-m-period-tag', isToday ? 'TODAY' : `${daysNum}D`);
+  setTxt('usage-m-input-label', isToday ? '今日总输入' : `近 ${daysNum} 天总输入`);
+  setTxt('usage-m-output-label', isToday ? '今日总输出' : `近 ${daysNum} 天总输出`);
+  setTxt('usage-chart-title', isToday ? '今日 24 小时 Token 消耗趋势与缓存命中率' : '每日 Token 消耗趋势与缓存命中率');
+  setTxt('usage-models-title', isToday ? '今日按模型消耗分布' : '按模型消耗分布');
+
   setTxt('usage-m-today-val', `${t.turns || 0} 轮`);
-  setTxt('usage-m-today-sub', `今日输入 ${t.input_str || '0'} · 输出 ${t.output_str || '0'}`);
+  setTxt('usage-m-today-sub', `输入 ${t.input_str || '0'} · 输出 ${t.output_str || '0'} · ${t.duration_str || '0s'}`);
   setTxt('usage-m-input-val', shown.input_str || '0');
   setTxt('usage-m-input-sub', `新输入 ${shown.new_input_str || '0'} · 缓存 ${shown.cache_str || '0'}`);
   setTxt('usage-m-output-val', shown.output_str || '0');
   setTxt('usage-m-output-sub', `累计 ${shown.turns || 0} 轮 · 耗时 ${shown.duration_str || '0s'}`);
-  setTxt('usage-m-hit-val', `${shown.cache_hit_pct || 0}%`);
-  setTxt('usage-m-hit-sub', focusModel ? `已筛选模型: ${focusModel.model}` : `今日缓存命中率 ${t.cache_hit_pct || 0}%`);
+  const hitVal = Math.max(0, Math.min(100, Number(shown.cache_hit_pct || 0)));
+  setTxt('usage-m-hit-val', `${hitVal}%`);
+  setTxt('usage-m-hit-sub', focusModel ? `已筛选模型: ${focusModel.model}` : `今日命中率 ${t.cache_hit_pct || 0}%`);
+  const hitBar = document.getElementById('usage-m-hit-bar');
+  if (hitBar) hitBar.style.width = `${hitVal}%`;
 
   const chartBox = document.getElementById('usage-daily-chart');
   if (chartBox) {
-    chartBox.innerHTML = buildUsageTrendSvg(data.daily || []);
+    const series = isToday && Array.isArray(data.today_hourly) ? data.today_hourly : (data.daily || []);
+    chartBox.innerHTML = buildUsageTrendSvg(series, isToday);
   }
 
   const listBox = document.getElementById('usage-models-list');
@@ -2017,20 +2034,31 @@ function renderUsageDashboard() {
   if (countEl) countEl.textContent = `${filteredModels.length} 个模型`;
   if (listBox) {
     if (!filteredModels.length) {
-      listBox.innerHTML = '<div class="usage-empty-tip">暂无模型消耗记录</div>';
+      listBox.innerHTML = `<div class="usage-empty-tip">${isToday ? '今日暂无模型消耗记录' : '暂无模型消耗记录'}</div>`;
     } else {
+      const grandTot = Math.max(1, models.reduce((acc, m) => acc + (m.input_tokens || 0) + (m.output_tokens || 0), 0));
       const maxM = Math.max(1, ...models.map(m => (m.input_tokens || 0) + (m.output_tokens || 0)));
       listBox.innerHTML = filteredModels.map(m => {
         const tot = (m.input_tokens || 0) + (m.output_tokens || 0);
-        const pctW = Math.max(2, Math.round((tot / maxM) * 100));
+        const sharePct = Math.max(1, Math.round((tot / grandTot) * 100));
+        const barPct = Math.max(2, Math.round((tot / maxM) * 100));
+        const safeTot = Math.max(1, tot);
+        const wNew = ((Number(m.new_input_tokens || 0) / safeTot) * barPct).toFixed(2);
+        const wCache = ((Number(m.cache_read_tokens || 0) / safeTot) * barPct).toFixed(2);
+        const wOut = ((Number(m.output_tokens || 0) / safeTot) * barPct).toFixed(2);
         return `
           <div class="usage-model-row">
             <div class="usage-model-top">
-              <span class="usage-model-name">${escapeHtml(m.model)}</span>
-              <span class="usage-model-meta">${m.turns || 0} 轮 · 输入 ${m.input_str || '0'} (缓存命中 ${m.cache_hit_pct || 0}%) · 输出 ${m.output_str || '0'} · ${m.duration_str || '0s'}</span>
+              <div class="usage-model-title-wrap">
+                <span class="usage-model-name">${escapeHtml(m.model)}</span>
+                <span class="usage-model-share">${sharePct}%</span>
+              </div>
+              <span class="usage-model-meta">${m.turns || 0} 轮 · 输入 ${m.input_str || '0'} (命中 ${m.cache_hit_pct || 0}%) · 输出 ${m.output_str || '0'} · ${m.duration_str || '0s'}</span>
             </div>
             <div class="usage-model-bar-track">
-              <div class="usage-model-bar-fill" style="width: ${pctW}%;"></div>
+              <div class="usage-model-seg-new" style="width: ${wNew}%;"></div>
+              <div class="usage-model-seg-cache" style="width: ${wCache}%;"></div>
+              <div class="usage-model-seg-out" style="width: ${wOut}%;"></div>
             </div>
           </div>
         `;
@@ -2046,26 +2074,6 @@ async function loadUsageDashboard(days = 7, forceRefresh = false) {
     if (!res || !res.success) return;
     appState.usageStats = res;
     renderUsageDashboard();
-  } catch (_) {}
-}
-
-async function loadUsageStats() {
-  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_usage_stats) return;
-  try {
-    const res = await window.pywebview.api.get_usage_stats(7);
-    if (!res || !res.success) return;
-    appState.usageStats = res;
-    renderUsageDashboard();
-    const t = res.today || {};
-    const p = res.period || {};
-    const tEl = document.getElementById('usage-stats-today-line');
-    const pEl = document.getElementById('usage-stats-period-line');
-    if (tEl) {
-      tEl.textContent = `今日完成 ${t.turns || 0} 轮 · 耗时 ${t.duration_str || '0s'} · 输入 ${t.input_str || '0'} (缓存命中 ${t.cache_hit_pct || 0}%) · 输出 ${t.output_str || '0'}`;
-    }
-    if (pEl) {
-      pEl.textContent = `近 ${res.days || 7} 天累计 ${p.turns || 0} 轮 · 耗时 ${p.duration_str || '0s'} · 输入 ${p.input_str || '0'} (缓存命中 ${p.cache_hit_pct || 0}%) · 输出 ${p.output_str || '0'}`;
-    }
   } catch (_) {}
 }
 
@@ -3516,9 +3524,16 @@ function renderMockData() {
       { date: "2026-12-01", label: "12-01", turns: 12, input_tokens: 73500, new_input_tokens: 10800, cache_read_tokens: 62700, output_tokens: 9100, cache_hit_pct: 85, input_str: "73.5K", new_input_str: "10.8K", cache_str: "62.7K", output_str: "9.1K" },
       { date: "2026-12-02", label: "12-02", turns: 4, input_tokens: 18500, new_input_tokens: 3200, cache_read_tokens: 15300, output_tokens: 2100, cache_hit_pct: 83, input_str: "18.5K", new_input_str: "3.2K", cache_str: "15.3K", output_str: "2.1K" }
     ],
+    today_hourly: [
+      { date: "2026-12-02 10:00", label: "10:00", turns: 2, input_tokens: 9200, new_input_tokens: 1600, cache_read_tokens: 7600, output_tokens: 1050, cache_hit_pct: 83, input_str: "9.2K", new_input_str: "1.6K", cache_str: "7.6K", output_str: "1.1K" },
+      { date: "2026-12-02 11:00", label: "11:00", turns: 2, input_tokens: 9300, new_input_tokens: 1600, cache_read_tokens: 7700, output_tokens: 1050, cache_hit_pct: 83, input_str: "9.3K", new_input_str: "1.6K", cache_str: "7.7K", output_str: "1.1K" }
+    ],
     models: [
       { model: "gemini-4-neon-high", turns: 12, input_tokens: 68000, new_input_tokens: 10000, cache_read_tokens: 58000, output_tokens: 8400, cache_hit_pct: 85, input_str: "68.0K", output_str: "8.4K", duration_str: "5m10s" },
       { model: "claude-3.7-sonnet", turns: 4, input_tokens: 24000, new_input_tokens: 4000, cache_read_tokens: 20000, output_tokens: 2800, cache_hit_pct: 83, input_str: "24.0K", output_str: "2.8K", duration_str: "1m50s" }
+    ],
+    today_models: [
+      { model: "gemini-4-neon-high", turns: 4, input_tokens: 18500, new_input_tokens: 3200, cache_read_tokens: 15300, output_tokens: 2100, cache_hit_pct: 83, input_str: "18.5K", output_str: "2.1K", duration_str: "1m35s" }
     ]
   };
   renderAll();

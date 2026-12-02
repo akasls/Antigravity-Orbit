@@ -193,67 +193,65 @@
         <div class="pane-header">
           <div class="pane-header-left">
             <h1 class="pane-title">用量统计</h1>
-            <div class="pane-desc">零外网请求解析本地会话日志，汇总每日 Token 消耗趋势、缓存命中率与模型分布</div>
+            <div class="pane-desc">零外网请求解析本地会话日志，汇总今日时段分布、每日趋势与模型消耗明细</div>
           </div>
           <div class="pane-header-actions">
-            <div class="account-filter-pills" id="usage-period-pills">
-              <button type="button" class="filter-pill active" data-days="7">近 7 天</button>
-              <button type="button" class="filter-pill" data-days="30">近 30 天</button>
+            <div class="usage-segmented" id="usage-period-pills">
+              <button type="button" class="usage-seg-btn" data-days="1">今日</button>
+              <button type="button" class="usage-seg-btn active" data-days="7">近 7 天</button>
+              <button type="button" class="usage-seg-btn" data-days="30">近 30 天</button>
             </div>
-            <select class="select-clean" id="usage-model-filter" style="min-width: 140px; height: 30px; font-size: 12px;">
+            <select class="select-clean" id="usage-model-filter" style="min-width: 148px; height: 32px; font-size: 12px; border-radius: 8px;">
               <option value="all">全部模型</option>
             </select>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-usage">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-usage" style="height: 32px; border-radius: 8px;">
               <svg style="width: 14px; height: 14px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
               <span>刷新</span>
             </button>
           </div>
         </div>
 
-        <!-- 核心统计指标卡片 -->
-        <div class="metrics-row">
-          <div class="metric-card">
-            <div class="metric-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <!-- 现代统计 KPI 网格 -->
+        <div class="usage-kpi-grid">
+          <div class="usage-kpi-card">
+            <div class="usage-kpi-top">
+              <span class="usage-kpi-label">今日完成</span>
+              <span class="usage-kpi-tag">TODAY</span>
             </div>
-            <div class="metric-content">
-              <div class="metric-val" id="usage-m-today-val">0 轮</div>
-              <div class="metric-label" id="usage-m-today-sub">今日输入 0 · 输出 0</div>
-            </div>
+            <div class="usage-kpi-val" id="usage-m-today-val">0 轮</div>
+            <div class="usage-kpi-sub" id="usage-m-today-sub">输入 0 · 输出 0</div>
           </div>
-          <div class="metric-card">
-            <div class="metric-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <div class="usage-kpi-card">
+            <div class="usage-kpi-top">
+              <span class="usage-kpi-label" id="usage-m-input-label">周期总输入</span>
+              <span class="usage-kpi-tag" id="usage-m-period-tag">7D</span>
             </div>
-            <div class="metric-content">
-              <div class="metric-val" id="usage-m-input-val">0</div>
-              <div class="metric-label" id="usage-m-input-sub">新输入 0 · 缓存读取 0</div>
-            </div>
+            <div class="usage-kpi-val" id="usage-m-input-val">0</div>
+            <div class="usage-kpi-sub" id="usage-m-input-sub">新输入 0 · 缓存 0</div>
           </div>
-          <div class="metric-card">
-            <div class="metric-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <div class="usage-kpi-card">
+            <div class="usage-kpi-top">
+              <span class="usage-kpi-label" id="usage-m-output-label">周期总输出</span>
+              <span class="usage-kpi-tag">OUTPUT</span>
             </div>
-            <div class="metric-content">
-              <div class="metric-val" id="usage-m-output-val">0</div>
-              <div class="metric-label" id="usage-m-output-sub">累计 0 轮 · 耗时 0s</div>
-            </div>
+            <div class="usage-kpi-val" id="usage-m-output-val">0</div>
+            <div class="usage-kpi-sub" id="usage-m-output-sub">累计 0 轮 · 耗时 0s</div>
           </div>
-          <div class="metric-card">
-            <div class="metric-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <div class="usage-kpi-card">
+            <div class="usage-kpi-top">
+              <span class="usage-kpi-label">缓存命中率</span>
+              <span class="usage-kpi-tag usage-kpi-tag-accent">CACHE</span>
             </div>
-            <div class="metric-content">
-              <div class="metric-val" id="usage-m-hit-val">0%</div>
-              <div class="metric-label" id="usage-m-hit-sub">今日缓存命中率 0%</div>
-            </div>
+            <div class="usage-kpi-val" id="usage-m-hit-val">0%</div>
+            <div class="usage-kpi-meter"><div class="usage-kpi-meter-fill" id="usage-m-hit-bar" style="width: 0%;"></div></div>
+            <div class="usage-kpi-sub" id="usage-m-hit-sub">今日命中率 0%</div>
           </div>
         </div>
 
-        <!-- 每日趋势可视化卡片 -->
-        <div class="card">
+        <!-- 趋势可视化卡片 -->
+        <div class="card usage-panel-card">
           <div class="card-header">
-            <div class="card-title">每日 Token 消耗趋势与缓存命中率</div>
+            <div class="card-title" id="usage-chart-title">每日 Token 消耗趋势与缓存命中率</div>
             <div class="usage-legend">
               <span class="usage-legend-item"><i class="usage-dot usage-dot-new"></i>新输入</span>
               <span class="usage-legend-item"><i class="usage-dot usage-dot-cache"></i>缓存读取</span>
@@ -261,7 +259,7 @@
               <span class="usage-legend-item"><i class="usage-line-dot"></i>命中率%</span>
             </div>
           </div>
-          <div class="card-body" style="padding: 14px 16px;">
+          <div class="card-body" style="padding: 16px 18px;">
             <div id="usage-daily-chart" class="usage-chart-wrap">
               <div class="usage-empty-tip">正在分析本地会话日志...</div>
             </div>
@@ -269,12 +267,12 @@
         </div>
 
         <!-- 按模型拆分明细 -->
-        <div class="card">
+        <div class="card usage-panel-card">
           <div class="card-header">
-            <div class="card-title">按模型消耗分布</div>
+            <div class="card-title" id="usage-models-title">按模型消耗分布</div>
             <span class="usage-sub-count" id="usage-models-count">0 个模型</span>
           </div>
-          <div class="card-body" style="padding: 8px 16px 14px;">
+          <div class="card-body" style="padding: 10px 16px 16px;">
             <div id="usage-models-list" class="usage-models-list">
               <div class="usage-empty-tip">暂无模型消耗记录</div>
             </div>
@@ -1040,22 +1038,6 @@
                   <label>自定义请求头 JSON (可选)</label>
                   <input type="text" class="input-clean" id="webhook-headers-json" placeholder='{"Authorization":"Bearer xxx"}'>
                 </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 本地 Token 消耗与效率日报 -->
-        <div class="card">
-          <div class="card-header">
-            <div class="card-title">本地 Token 消耗与效率日报</div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-usage-stats">刷新统计</button>
-          </div>
-          <div class="card-body">
-            <div class="setting-row">
-              <div class="row-info" style="width: 100%;">
-                <div class="row-title" id="usage-stats-today-line">今日完成：加载中...</div>
-                <div class="row-desc" id="usage-stats-period-line">近 7 天累计：完全基于本机会话日志零外网统计</div>
               </div>
             </div>
           </div>

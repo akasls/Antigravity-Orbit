@@ -461,13 +461,22 @@ class AntigravityMonitor:
         def _empty_bucket():
             return {"turns": 0, "input": 0, "cache": 0, "output": 0, "duration": 0.0}
 
+        def _add_bucket(b: dict, t_in: int, t_cache: int, t_out: int, dur: float):
+            b["turns"] += 1
+            b["input"] += t_in
+            b["cache"] += t_cache
+            b["output"] += t_out
+            b["duration"] += dur
+
         today_b = _empty_bucket()
         period_b = _empty_bucket()
         daily_map: dict[str, dict] = {}
         for offset in range(days - 1, -1, -1):
             d_str = time.strftime("%Y-%m-%d", time.localtime(today_start_ts - offset * 86400))
             daily_map[d_str] = _empty_bucket()
+        hourly_map: dict[str, dict] = {f"{h:02d}": _empty_bucket() for h in range(24)}
         model_map: dict[str, dict] = {}
+        today_model_map: dict[str, dict] = {}
 
         for p in candidate_files:
             try:
@@ -525,34 +534,21 @@ class AntigravityMonitor:
                     if not turn_model:
                         turn_model = "unknown"
 
-                    period_b["turns"] += 1
-                    period_b["input"] += t_in
-                    period_b["cache"] += t_cache
-                    period_b["output"] += t_out
-                    period_b["duration"] += dur
+                    end_tm = time.localtime(end_ts)
+                    _add_bucket(period_b, t_in, t_cache, t_out, dur)
 
-                    d_key = time.strftime("%Y-%m-%d", time.localtime(end_ts))
+                    d_key = time.strftime("%Y-%m-%d", end_tm)
                     if d_key in daily_map:
-                        db = daily_map[d_key]
-                        db["turns"] += 1
-                        db["input"] += t_in
-                        db["cache"] += t_cache
-                        db["output"] += t_out
-                        db["duration"] += dur
+                        _add_bucket(daily_map[d_key], t_in, t_cache, t_out, dur)
 
-                    mb = model_map.setdefault(turn_model, _empty_bucket())
-                    mb["turns"] += 1
-                    mb["input"] += t_in
-                    mb["cache"] += t_cache
-                    mb["output"] += t_out
-                    mb["duration"] += dur
+                    _add_bucket(model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
 
                     if end_ts >= today_start_ts:
-                        today_b["turns"] += 1
-                        today_b["input"] += t_in
-                        today_b["cache"] += t_cache
-                        today_b["output"] += t_out
-                        today_b["duration"] += dur
+                        _add_bucket(today_b, t_in, t_cache, t_out, dur)
+                        h_key = f"{end_tm.tm_hour:02d}"
+                        if h_key in hourly_map:
+                            _add_bucket(hourly_map[h_key], t_in, t_cache, t_out, dur)
+                        _add_bucket(today_model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
             except Exception:
                 continue
 
@@ -578,8 +574,17 @@ class AntigravityMonitor:
             {"date": d_str, "label": d_str[5:], **_finalize(daily_map[d_str])}
             for d_str in sorted(daily_map.keys())
         ]
+        hourly_list = [
+            {"date": f"{today_str} {h_key}:00", "label": f"{h_key}:00", **_finalize(hourly_map[h_key])}
+            for h_key in sorted(hourly_map.keys())
+        ]
         models_list = sorted(
             [{"model": m, **_finalize(mb)} for m, mb in model_map.items()],
+            key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
+            reverse=True,
+        )
+        today_models_list = sorted(
+            [{"model": m, **_finalize(mb)} for m, mb in today_model_map.items()],
             key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
             reverse=True,
         )
@@ -589,7 +594,9 @@ class AntigravityMonitor:
             "today": _finalize(today_b),
             "period": _finalize(period_b),
             "daily": daily_list,
+            "today_hourly": hourly_list,
             "models": models_list,
+            "today_models": today_models_list,
         }
         with cls._usage_cache_lock:
             cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))

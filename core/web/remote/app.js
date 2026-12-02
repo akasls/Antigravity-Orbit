@@ -1489,20 +1489,22 @@
     try {
       const res = await api(`/api/remote/usage_stats?days=${remoteUsageDays}`);
       if (!res || !res.success) throw new Error((res && res.error) || '加载失败');
+      const isToday = Number(res.days || remoteUsageDays) === 1;
       const t = res.today || {};
-      const p = res.period || {};
+      const p = isToday ? t : (res.period || {});
       if (kpiBox) {
         kpiBox.innerHTML = `
           <div class="remote-kpi"><div class="remote-kpi-val">${t.turns || 0} 轮</div><div class="remote-kpi-lbl">今日 (${t.input_str || '0'} / ${t.output_str || '0'})</div></div>
-          <div class="remote-kpi"><div class="remote-kpi-val">${p.input_str || '0'}</div><div class="remote-kpi-lbl">近 ${res.days || 7} 天总输入</div></div>
+          <div class="remote-kpi"><div class="remote-kpi-val">${p.input_str || '0'}</div><div class="remote-kpi-lbl">${isToday ? '今日总输入' : `近 ${res.days || 7} 天总输入`}</div></div>
           <div class="remote-kpi"><div class="remote-kpi-val">${p.output_str || '0'}</div><div class="remote-kpi-lbl">总输出 · ${p.turns || 0} 轮 (${p.duration_str || '0s'})</div></div>
           <div class="remote-kpi"><div class="remote-kpi-val">${p.cache_hit_pct || 0}%</div><div class="remote-kpi-lbl">缓存命中率 (今日 ${t.cache_hit_pct || 0}%)</div></div>
         `;
       }
-      const daily = Array.isArray(res.daily) ? res.daily : [];
+      const daily = isToday && Array.isArray(res.today_hourly) ? res.today_hourly : (Array.isArray(res.daily) ? res.daily : []);
       if (chartBox) {
-        if (!daily.length) {
-          chartBox.innerHTML = '<div class="picker-empty">暂无按日数据</div>';
+        const hasAny = daily.some(d => ((d.input_tokens || 0) + (d.output_tokens || 0)) > 0);
+        if (!daily.length || (isToday && !hasAny)) {
+          chartBox.innerHTML = `<div class="picker-empty">${isToday ? '今日暂无消耗数据' : '暂无按日数据'}</div>`;
         } else {
           const maxT = Math.max(1, ...daily.map(d => (d.input_tokens || 0) + (d.output_tokens || 0)));
           const W = 440, H = 96, step = W / daily.length, bw = Math.max(4, Math.min(18, step * 0.56));
@@ -1511,14 +1513,14 @@
             const h = tot > 0 ? Math.max(3, Math.round((tot / maxT) * (H - 22))) : 0;
             const x = (i * step + step / 2 - bw / 2).toFixed(1);
             const y = (H - 16 - h).toFixed(1);
-            const lbl = (i === 0 || i === daily.length - 1 || daily.length <= 8 || i % Math.ceil(daily.length / 5) === 0)
+            const lbl = (i === 0 || i === daily.length - 1 || (!isToday && daily.length <= 8) || i % (isToday ? 6 : Math.ceil(daily.length / 5)) === 0)
               ? `<text x="${(i * step + step / 2).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.6">${esc(d.label || '')}</text>` : '';
             return `<rect x="${x}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="2" fill="currentColor" opacity="${tot > 0 ? '0.78' : '0.1'}"><title>${esc(d.date || '')}: ${d.turns || 0} 轮 / ${d.input_str || '0'} / 命中 ${d.cache_hit_pct || 0}%</title></rect>${lbl}`;
           }).join('');
           chartBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;display:block;color:var(--text);">${bars}</svg>`;
         }
       }
-      const models = Array.isArray(res.models) ? res.models : [];
+      const models = isToday && Array.isArray(res.today_models) ? res.today_models : (Array.isArray(res.models) ? res.models : []);
       if (modelsBox) {
         modelsBox.innerHTML = models.length
           ? models.map(m => `<div class="remote-model-item"><div class="remote-model-top"><span>${esc(m.model)}</span><span>${m.turns || 0} 轮</span></div><div class="remote-model-sub">输入 ${m.input_str || '0'} (命中 ${m.cache_hit_pct || 0}%) · 输出 ${m.output_str || '0'} · ${m.duration_str || '0s'}</div></div>`).join('')
