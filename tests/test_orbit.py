@@ -2994,6 +2994,118 @@ console.log('OK_EMBED');
         self.assertIn("antigravity-orbit-overview-card", tpl_js)
         self.assertIn("data-orbit-overview-guard", tpl_js)
 
+    def test_completion_guard_subagents_background_tasks_and_debounce(self):
+        """测试任务完成防误报：递归子代理、未完成后台任务、DB断链 Fail-Closed 及空闲稳定防抖窗口"""
+        import sqlite3
+        import tempfile
+        from unittest.mock import patch
+        from core.monitor import AntigravityMonitor
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "conversation_summaries.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, "
+                "workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, agent_name TEXT, killed INTEGER DEFAULT 0)"
+            )
+            con.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)")
+            # 主会话与直接子代理看似 IDLE，但后代孙子代理 grandchild-1 通过 conversation_parents 仍在 RUNNING
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                ("main-conv", "Main Audit", "CASCADE_RUN_STATUS_IDLE", 0, '["file:///D:/DemoProj"]', "", 0, ""),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                ("child-conv", "", "CASCADE_RUN_STATUS_IDLE", 0, '["file:///D:/DemoProj"]', "main-conv", 1, "research"),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                ("grandchild-1", "", "CASCADE_RUN_STATUS_RUNNING", 1, '["file:///D:/DemoProj"]', "", 2, "worker"),
+            )
+            con.execute("INSERT INTO conversation_parents VALUES ('grandchild-1', 'child-conv')")
+            con.commit()
+
+            mon = AntigravityMonitor()
+            sent_events = []
+            mon.dispatch_notification = lambda p, st, s, **kw: sent_events.append((p, st, s, kw))
+
+            with patch("core.monitor.DB_PATH", db_path), patch("core.monitor.save_state"):
+                # 1. 递归后代子代理运行中，主会话必须判定为 is_idle=False
+                info_nested = mon.get_conversation_info("main-conv")
+                self.assertFalse(info_nested["is_idle"])
+                self.assertTrue(info_nested["has_running_children"])
+                # conversation_parents 中的孙子代理也必须识别为 is_subagent=True
+                self.assertTrue(mon.get_conversation_info("grandchild-1")["is_subagent"])
+
+                # 结束 grandchild-1 后主会话 DB 状态恢复 idle
+                con.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='grandchild-1'")
+                con.commit()
+                self.assertTrue(mon.get_conversation_info("main-conv")["is_idle"])
+
+                # 2. DB 存在但目标会话暂时查不到 (info is None) -> Fail-Closed，严禁提前发完成
+                lines_missing_db = [
+                    json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER"}),
+                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "已处理完成。"}),
+                ]
+                mon.process_conversation_transcript("unregistered-conv", lines_missing_db, now=100.0)
+                mon.process_conversation_transcript("unregistered-conv", lines_missing_db, now=110.0)
+                self.assertEqual(len(sent_events), 0)
+
+                # 3. DB 状态已为 IDLE，但 transcript 中仍有未闭合后台任务 (run_command) -> 必须拦截
+                lines_bg_running = [
+                    json.dumps({"step_index": 10, "type": "USER_INPUT", "source": "USER"}),
+                    json.dumps({"step_index": 11, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "go build"}}], "content": ""}),
+                    json.dumps({"step_index": 12, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "Tool is running as a background task with task id: main-conv/task-12\nTask Description: go build"}),
+                    json.dumps({"step_index": 13, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "正在编译 Go 二进制，继续等待构建结束。"}),
+                ]
+                mon.process_conversation_transcript("main-conv", lines_bg_running, now=100.0)
+                mon.process_conversation_transcript("main-conv", lines_bg_running, now=110.0)
+                self.assertEqual(len(sent_events), 0)
+
+                # 4. transcript 中存在已启动但未回执的 subagent -> 即使父子 DB 暂显 IDLE 也拦截；回执抵达并恢复后正常完成
+                lines_sub_open = [
+                    json.dumps({"step_index": 20, "type": "USER_INPUT", "source": "USER"}),
+                    json.dumps({"step_index": 21, "type": "GENERIC", "source": "MODEL", "content": 'Created the following subagent:\n{"conversationId": "sub-wait-1"}'}),
+                    json.dumps({"step_index": 22, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "等待子代理返回审计结果。"}),
+                ]
+                mon.state["last_seen_steps"]["main-conv"] = 19
+                mon.process_conversation_transcript("main-conv", lines_sub_open, now=200.0)
+                mon.process_conversation_transcript("main-conv", lines_sub_open, now=210.0)
+                self.assertEqual(len(sent_events), 0)
+
+                lines_sub_done = lines_sub_open + [
+                    json.dumps({"step_index": 23, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "[Message] sender=sub-wait-1 content=Done"}),
+                    json.dumps({"step_index": 24, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "子代理结果已汇总，任务完成。"}),
+                ]
+                mon.process_conversation_transcript("main-conv", lines_sub_done, now=220.0)
+                self.assertEqual(len(sent_events), 0)
+                mon.process_conversation_transcript("main-conv", lines_sub_done, now=225.0)
+                self.assertEqual(len(sent_events), 1)
+                self.assertEqual(sent_events[0][1], "正常完成")
+                sent_events.clear()
+
+                # 5. IsDaemon=True 后台常驻服务不阻塞完成；且“正常完成”需经过 4.5s 空闲稳定防抖确认
+                lines_daemon_and_done = [
+                    json.dumps({"step_index": 30, "type": "USER_INPUT", "source": "USER", "created_at": "2026-12-02T03:00:00Z"}),
+                    json.dumps({"step_index": 31, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "npm run dev", "IsDaemon": True}}], "content": "", "created_at": "2026-12-02T03:00:01Z"}),
+                    json.dumps({"step_index": 32, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "Tool is running as a background task with task id: main-conv/task-32\nTask Description: npm run dev"}),
+                    json.dumps({"step_index": 33, "type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [], "content": "开发服务器已在后台就绪，所有变更已完成。", "created_at": "2026-12-02T03:00:05Z"}),
+                ]
+                mon.state["last_seen_steps"]["main-conv"] = 29
+                # 首次命中：进入防抖等待，不通知
+                mon.process_conversation_transcript("main-conv", lines_daemon_and_done, now=300.0)
+                self.assertEqual(len(sent_events), 0)
+                # 间隔 2s (<4.5s)：继续等待，不通知
+                mon.process_conversation_transcript("main-conv", lines_daemon_and_done, now=302.0)
+                self.assertEqual(len(sent_events), 0)
+                # 满 5s (>=4.5s) 且 step 与 idle 均未变化：确认发射一次“正常完成”
+                mon.process_conversation_transcript("main-conv", lines_daemon_and_done, now=305.0)
+                self.assertEqual(len(sent_events), 1)
+                self.assertEqual(sent_events[0][1], "正常完成")
+                self.assertEqual(mon.state["last_seen_steps"]["main-conv"], 33)
+            con.close()
+
 if __name__ == "__main__":
     unittest.main()
 

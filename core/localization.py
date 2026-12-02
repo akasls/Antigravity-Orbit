@@ -320,8 +320,8 @@ class LocalizationManager:
     @classmethod
     def is_any_task_running(cls) -> bool:
         """
-        探测当前 Antigravity 客户端是否有长任务/智能体正在活跃执行中。
-        通过只读模式查询 conversation_summaries.db，若存在 RUNNING 状态或未完全空闲的会话，返回 True。
+        探测当前 Antigravity 客户端是否有长任务/子代理/后台任务正在活跃执行中。
+        通过只读模式查询 conversation_summaries.db，忽略已 killed 会话。
         """
         try:
             from core.config import DB_PATH
@@ -330,8 +330,10 @@ class LocalizationManager:
             import sqlite3
             con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
             cur = con.cursor()
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
             cur.execute(
-                "SELECT 1 FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1 LIMIT 1;"
+                f"SELECT 1 FROM conversation_summaries WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;"
             )
             row = cur.fetchone()
             con.close()
@@ -341,7 +343,7 @@ class LocalizationManager:
 
     @classmethod
     def is_task_running_for_conv(cls, conv_id: str) -> bool:
-        """检查指定会话是否正在运行长任务"""
+        """检查指定会话或其派生子代理是否正在运行长任务"""
         try:
             from core.config import DB_PATH
             if not DB_PATH.exists():
@@ -349,11 +351,29 @@ class LocalizationManager:
             import sqlite3
             con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
             cur = con.cursor()
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
             cur.execute(
-                "SELECT 1 FROM conversation_summaries WHERE conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1) LIMIT 1;",
+                f"SELECT 1 FROM conversation_summaries WHERE conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
                 (conv_id,)
             )
             row = cur.fetchone()
+            if not row and "parent_conversation_id" in cols:
+                cur.execute(
+                    f"SELECT 1 FROM conversation_summaries WHERE parent_conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
+                    (conv_id,)
+                )
+                row = cur.fetchone()
+            if not row:
+                try:
+                    cur.execute(
+                        f"SELECT 1 FROM conversation_parents p JOIN conversation_summaries s ON p.conversation_id = s.conversation_id "
+                        f"WHERE p.parent_id = ? AND (s.status != 'CASCADE_RUN_STATUS_IDLE' OR s.not_fully_idle = 1) {killed_clause} LIMIT 1;",
+                        (conv_id,)
+                    )
+                    row = cur.fetchone()
+                except sqlite3.OperationalError:
+                    pass
             con.close()
             return bool(row)
         except Exception:

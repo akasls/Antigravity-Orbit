@@ -36,7 +36,8 @@ class AntigravityMonitor:
         self._last_orbit_auto_update_check = 0.0
         self._prev_orbit_auto_update = bool((self.config.get("customization") or {}).get("orbit_auto_update", False))
         self._orbit_started_at = time.time()
-
+        # 待确认空闲稳定的主任务完成缓存: conv_id -> (max_step, first_idle_ts)
+        self._pending_completions: dict[str, tuple[int, float]] = {}
 
     def get_conversation_info(self, conv_id: str) -> dict | None:
         if not DB_PATH.exists():
@@ -45,32 +46,31 @@ class AntigravityMonitor:
             # 使用只读模式连接 SQLite，避免与正在写入的反重力产生文件锁冲突
             con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
             cur = con.cursor()
-            # 兼容不同版本表结构：优先读取子代理层级字段 (parent_conversation_id / nesting_depth / agent_name)
-            try:
-                cur.execute(
-                    "SELECT title, status, not_fully_idle, workspace_uris, parent_conversation_id, nesting_depth, agent_name "
-                    "FROM conversation_summaries WHERE conversation_id = ?;",
-                    (conv_id,)
-                )
-                row = cur.fetchone()
-                has_hierarchy = True
-            except sqlite3.OperationalError:
-                cur.execute(
-                    "SELECT title, status, not_fully_idle, workspace_uris "
-                    "FROM conversation_summaries WHERE conversation_id = ?;",
-                    (conv_id,)
-                )
-                row = cur.fetchone()
-                has_hierarchy = False
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            has_hierarchy = {"parent_conversation_id", "nesting_depth", "agent_name"}.issubset(cols)
+            has_killed = "killed" in cols
 
+            select_fields = ["title", "status", "not_fully_idle", "workspace_uris"]
+            if has_hierarchy:
+                select_fields.extend(["parent_conversation_id", "nesting_depth", "agent_name"])
+            if has_killed:
+                select_fields.append("killed")
+
+            cur.execute(
+                f"SELECT {', '.join(select_fields)} FROM conversation_summaries WHERE conversation_id = ?;",
+                (conv_id,)
+            )
+            row = cur.fetchone()
             if not row:
                 con.close()
                 return None
 
+            idx = 4
+            title, status, not_fully_idle, workspace_uris = row[:4]
             if has_hierarchy:
-                title, status, not_fully_idle, workspace_uris, parent_conv_id, nesting_depth, agent_name = row
+                parent_conv_id, nesting_depth, agent_name = row[idx:idx + 3]
+                idx += 3
             else:
-                title, status, not_fully_idle, workspace_uris = row
                 parent_conv_id, nesting_depth, agent_name = "", 0, ""
 
             is_subagent = bool(
@@ -86,19 +86,55 @@ class AntigravityMonitor:
                 except sqlite3.OperationalError:
                     pass
 
-            # 检查该主会话是否存在仍在运行的子代理，避免主代理等待子代理期间误发“任务完成”
+            # 递归检查该主会话及其全部后代子代理（兼顾 parent_conversation_id 与 conversation_parents 表）
             has_running_children = False
-            if not is_subagent and has_hierarchy:
+            if not is_subagent:
+                children_map: dict[str, set[str]] = {}
+                state_map: dict[str, tuple[str, int, int]] = {}
                 try:
-                    cur.execute(
-                        "SELECT 1 FROM conversation_summaries "
-                        "WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1) LIMIT 1;",
-                        (conv_id,)
-                    )
-                    if cur.fetchone():
-                        has_running_children = True
+                    sum_cols = "conversation_id, status, not_fully_idle"
+                    if has_hierarchy:
+                        sum_cols += ", parent_conversation_id"
+                    if has_killed:
+                        sum_cols += ", killed"
+                    for s_row in cur.execute(f"SELECT {sum_cols} FROM conversation_summaries;").fetchall():
+                        c_id = s_row[0]
+                        c_status = s_row[1] or ""
+                        c_nfi = int(s_row[2] or 0)
+                        c_idx = 3
+                        c_parent = ""
+                        if has_hierarchy:
+                            c_parent = str(s_row[c_idx] or "").strip()
+                            c_idx += 1
+                        c_killed = int(s_row[c_idx] or 0) if has_killed else 0
+                        state_map[c_id] = (c_status, c_nfi, c_killed)
+                        if c_parent:
+                            children_map.setdefault(c_parent, set()).add(c_id)
                 except sqlite3.OperationalError:
                     pass
+                try:
+                    for p_cid, p_pid in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
+                        if p_pid:
+                            children_map.setdefault(str(p_pid).strip(), set()).add(p_cid)
+                except sqlite3.OperationalError:
+                    pass
+
+                visited_desc: set[str] = {conv_id}
+                queue = list(children_map.get(conv_id, ()))
+                while queue:
+                    child_id = queue.pop(0)
+                    if not child_id or child_id in visited_desc:
+                        continue
+                    visited_desc.add(child_id)
+                    c_state = state_map.get(child_id)
+                    if c_state is not None:
+                        c_status, c_nfi, c_killed = c_state
+                        if not c_killed and (c_status != "CASCADE_RUN_STATUS_IDLE" or bool(c_nfi)):
+                            has_running_children = True
+                            break
+                    for nxt in children_map.get(child_id, ()):
+                        if nxt not in visited_desc:
+                            queue.append(nxt)
 
             con.close()
             proj_name = ""
@@ -282,6 +318,112 @@ class AntigravityMonitor:
         if not parts:
             return ""
         return "[本轮统计] " + " | ".join(parts)
+
+    @classmethod
+    def _has_pending_turn_work(cls, lines: list[str], db_info_fn=None) -> tuple[bool, str]:
+        """
+        从 transcript.jsonl 当前用户轮次中识别尚未收尾的后台任务 (run_command/run_workflow) 与子代理 (invoke_subagent)。
+        即使数据库 WAL 同步延迟或状态短暂抖动，也能阻止主任务提前误发“正常完成”。
+        """
+        if not lines:
+            return False, ""
+
+        parsed: list[dict] = []
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                parsed.append(json.loads(raw))
+            except Exception:
+                continue
+        if not parsed:
+            return False, ""
+
+        start_idx = 0
+        for i in range(len(parsed) - 1, -1, -1):
+            if parsed[i].get("type") == "USER_INPUT" or parsed[i].get("source") == "USER":
+                start_idx = i
+                break
+
+        turn_entries = parsed[start_idx:]
+        open_tasks: set[str] = set()
+        open_subagents: set[str] = set()
+        daemon_cmds: set[str] = set()
+
+        for entry in turn_entries:
+            etype = entry.get("type") or ""
+            content = entry.get("content") or ""
+            calls = entry.get("tool_calls") or []
+
+            for tc in calls:
+                if not isinstance(tc, dict):
+                    continue
+                tname = tc.get("name") or ""
+                targs = tc.get("args") or {}
+                if not isinstance(targs, dict):
+                    continue
+                if tname == "run_command" and targs.get("IsDaemon"):
+                    cmd_str = str(targs.get("CommandLine") or "").strip()
+                    if cmd_str:
+                        daemon_cmds.add(cmd_str)
+                elif tname == "manage_task" and targs.get("Action") == "kill":
+                    tid = str(targs.get("TaskId") or "").strip()
+                    if tid:
+                        for ot in list(open_tasks):
+                            if ot == tid or ot.endswith(f"/{tid}") or tid.endswith(f"/{ot}"):
+                                open_tasks.discard(ot)
+                elif tname == "manage_subagents":
+                    act = targs.get("Action")
+                    if act == "kill_all":
+                        open_subagents.clear()
+                    elif act == "kill":
+                        for cid in (targs.get("ConversationIds") or []):
+                            if cid:
+                                open_subagents.discard(str(cid).strip())
+
+            # 检测新启动的后台任务
+            m_task = re.search(r"Tool is running as a background task with task id:\s*([^\s<\"']+)", content)
+            if m_task:
+                tid = m_task.group(1).strip()
+                m_desc = re.search(r"Task Description:\s*(.+)", content, re.DOTALL)
+                desc_text = (m_desc.group(1).strip() if m_desc else "")
+                is_daemon = any(desc_text.startswith(dc) for dc in daemon_cmds) if daemon_cmds else False
+                if tid and not is_daemon:
+                    open_tasks.add(tid)
+
+            # 检测新启动的子代理
+            if "Created the following subagent:" in content:
+                for m_sub in re.finditer(r'"conversationId"\s*:\s*"([0-9a-zA-Z_-]+)"', content):
+                    sub_id = m_sub.group(1).strip()
+                    if sub_id:
+                        open_subagents.add(sub_id)
+
+            # SYSTEM_MESSAGE 交付完成/中断回执后关闭对应任务或子代理
+            if etype == "SYSTEM_MESSAGE" or entry.get("source") == "SYSTEM":
+                for ot in list(open_tasks):
+                    if f"sender={ot}" in content or f'Task id "{ot}" finished' in content or (ot in content and "finished with result:" in content):
+                        open_tasks.discard(ot)
+                for os_id in list(open_subagents):
+                    if f"sender={os_id}" in content or f'with id "{os_id}"' in content:
+                        open_subagents.discard(os_id)
+
+        if open_tasks:
+            return True, f"background task(s) running: {', '.join(sorted(open_tasks))}"
+
+        if open_subagents:
+            still_running = []
+            for sub_id in sorted(open_subagents):
+                if callable(db_info_fn):
+                    sub_info = db_info_fn(sub_id)
+                    # 只有数据库明确证实该子代理已 IDLE 且无后代运行才可视为结束；否则保守继续等待
+                    if sub_info is not None and sub_info.get("is_idle") and not sub_info.get("has_running_children"):
+                        continue
+                still_running.append(sub_id)
+            if still_running:
+                return True, f"subagent(s) running: {', '.join(still_running)}"
+
+        return False, ""
 
     @classmethod
     def compute_usage_stats(cls, days: int = 7, force_refresh: bool = False) -> dict:
@@ -781,6 +923,168 @@ class AntigravityMonitor:
 
         threading.Thread(target=_worker, name="OrbitAutoUpdater", daemon=True).start()
 
+    def process_conversation_transcript(self, conv_id: str, lines: list[str], now: float | None = None):
+        """
+        单会话增量状态机：
+        - 严格过滤子代理会话；
+        - 数据库存在但临时查询失败/未就绪 (info is None) 时按非空闲处理 (Fail-Closed)；
+        - 双重校验 DB 递归子代理状态与 transcript 未闭合后台任务/子代理；
+        - “正常完成”通知需满足空闲稳定确认窗口 (默认 4.5s)，防止子代理/后台任务唤醒间隙误发完成。
+        """
+        if not lines:
+            return
+
+        now_ts = time.time() if now is None else float(now)
+        last_seen = self.state.get("last_seen_steps", {}).get(conv_id, -1)
+
+        new_entries = []
+        for line in reversed(lines):
+            try:
+                obj = json.loads(line.strip())
+                s_idx = obj.get("step_index")
+                if s_idx is not None and s_idx > last_seen:
+                    new_entries.append(obj)
+                else:
+                    break
+            except Exception:
+                continue
+
+        if not new_entries:
+            return
+
+        max_step = new_entries[0].get("step_index", last_seen)
+
+        # 优先查询会话元数据，严格过滤子代理会话 (nesting_depth > 0 / parent_conversation_id / agent_name / conversation_parents)
+        info = self.get_conversation_info(conv_id)
+        if info and info.get("is_subagent"):
+            self._pending_completions.pop(conv_id, None)
+            self.state["last_seen_steps"][conv_id] = max_step
+            save_state(self.state)
+            return
+
+        db_exists = DB_PATH.exists()
+        # 仅当数据库不存在时才降级默认空闲；若数据库存在但读取失败/未命中记录，保守判定为未空闲 (Fail-Closed)
+        is_idle = bool(info["is_idle"]) if info is not None else (not db_exists)
+        proj_display = self._format_proj_display(info)
+
+        # 1. 优先识别“等待用户提交信息 / 确认”事件 (ask_question 阻塞提问或 RequestFeedback 待审批方案)
+        needs_input, input_summary = self._extract_user_input_request(new_entries, is_idle=is_idle)
+        if needs_input:
+            self._pending_completions.pop(conv_id, None)
+            Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+            self.dispatch_notification(proj_display, "等待您提交信息", input_summary, conv_id=conv_id)
+            self.state["last_seen_steps"][conv_id] = max_step
+            save_state(self.state)
+            return
+
+        # 2. 仅在最近一次 USER_INPUT 之后寻找主任务模型最终的无工具纯文本回复
+        target_response = None
+        for entry in new_entries:
+            src = entry.get("source")
+            mtype = entry.get("type")
+            if mtype == "USER_INPUT" or src == "USER":
+                break
+            calls = entry.get("tool_calls", [])
+            cnt = entry.get("content", "").strip()
+            if src == "MODEL" and mtype == "PLANNER_RESPONSE" and len(calls) == 0 and len(cnt) >= 2:
+                target_response = cnt
+                break
+
+        custom = self.config.get("customization", {}) or {}
+        auto_switch_enabled = custom.get("auto_switch_on_low_quota", True)
+
+        if target_response:
+            # 防线 1：数据库级别未完全空闲或存在活跃后代子代理
+            if not is_idle:
+                self._pending_completions.pop(conv_id, None)
+                return
+
+            # 防线 2：transcript 级别存在尚未完成/未回收的后台任务或子代理
+            has_pending_work, pending_reason = self._has_pending_turn_work(
+                lines,
+                db_info_fn=self.get_conversation_info if db_exists else None,
+            )
+            if has_pending_work:
+                self._pending_completions.pop(conv_id, None)
+                Logger.log(f"跳过完成通知（仍有未结束子代理或后台任务）: 会话={conv_id[:8]}, {pending_reason}", echo=False)
+                return
+
+            # 若主回复内容明确提示需要用户登录/确认/提交信息（且以问号或确认请求结尾），立即归类为“等待您提交信息”
+            tail_txt = target_response[-180:]
+            asks_user_action = bool(re.search(
+                r'(?:请(?:您)?(?:提供|提交|输入|确认|选择|登录|完成(?:登录|验证|支付)|回复|告知)|需要(?:您|你)(?:提供|提交|确认|登录|完成))',
+                tail_txt
+            )) and (tail_txt.rstrip().endswith(("？", "?", "：")) or "登录" in tail_txt or "验证码" in tail_txt or "确认" in tail_txt)
+
+            if asks_user_action:
+                self._pending_completions.pop(conv_id, None)
+                Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+                self.dispatch_notification(proj_display, "等待您提交信息", target_response, conv_id=conv_id)
+            else:
+                # 防线 3：空闲稳定确认窗口（防 /goal、子代理消息唤醒或后台任务启动瞬间的短暂空闲抖动）
+                confirm_sec = max(0.0, float(custom.get("completion_confirm_sec", 4.5)))
+                if confirm_sec > 0:
+                    pend = self._pending_completions.get(conv_id)
+                    if pend is None or pend[0] != max_step:
+                        self._pending_completions[conv_id] = (max_step, now_ts)
+                        return
+                    if (now_ts - pend[1]) < confirm_sec:
+                        return
+                self._pending_completions.pop(conv_id, None)
+
+                Logger.log(f"检测到主任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
+                stats_line = self._compute_turn_stats(lines, max_step)
+                final_summary = f"{target_response}\n\n{stats_line}" if stats_line else target_response
+                self.dispatch_notification(proj_display, "正常完成", final_summary, conv_id=conv_id)
+
+            self.state["last_seen_steps"][conv_id] = max_step
+            save_state(self.state)
+        else:
+            # 如果主会话或子代理仍处于活跃执行中，切勿打扰，等待完全结束或中断
+            if not is_idle:
+                self._pending_completions.pop(conv_id, None)
+                return
+
+            has_pending_work, _ = self._has_pending_turn_work(
+                lines,
+                db_info_fn=self.get_conversation_info if db_exists else None,
+            )
+            if has_pending_work:
+                self._pending_completions.pop(conv_id, None)
+                return
+
+            error_entries = [
+                e for e in new_entries
+                if e.get("status") == "ERROR" or e.get("type") == "ERROR_MESSAGE"
+            ]
+
+            if error_entries:
+                is_quota = False
+                error_text = ""
+                for entry in error_entries:
+                    cnt = (entry.get("content") or "")
+                    if QUOTA_ERROR_REGEX.search(cnt):
+                        is_quota = True
+                        error_text = cnt
+                        break
+                    elif not error_text:
+                        error_text = cnt
+
+                p_name = (info.get("project_name") or info.get("title") or "默认工程") if info else "默认工程"
+
+                if is_quota and (self.config.get("notify_on_quota_exhausted", False) or custom.get("notify_on_quota_exhausted", False) or auto_switch_enabled):
+                    if now_ts - self.last_quota_alerts.get(conv_id, 0) >= 600:
+                        self.last_quota_alerts[conv_id] = now_ts
+                        Logger.log(f"检测到额度耗尽！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
+                        self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。")
+                elif error_text and (self.config.get("notify_on_error", False) or custom.get("notify_on_error", False)):
+                    Logger.log(f"检测到任务执行异常！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
+                    self.dispatch_notification(p_name, "任务中断：执行异常", error_text[:300])
+
+            self._pending_completions.pop(conv_id, None)
+            self.state["last_seen_steps"][conv_id] = max_step
+            save_state(self.state)
+
     def run_loop(self):
         lock_port = self.config.get("lock_port", 49222)
         api_bridge = None
@@ -934,129 +1238,11 @@ class AntigravityMonitor:
                             if len(parts) < 4:
                                 continue
                             conv_id = parts[-4]
-                            last_seen = self.state["last_seen_steps"].get(conv_id, -1)
-
                             with open(p, "r", encoding="utf-8") as f:
                                 lines = f.readlines()
                             if not lines:
                                 continue
-
-                            # 获取所有比 last_seen 新的行
-                            new_entries = []
-                            for line in reversed(lines):
-                                try:
-                                    obj = json.loads(line.strip())
-                                    s_idx = obj.get("step_index")
-                                    if s_idx is not None and s_idx > last_seen:
-                                        new_entries.append(obj)
-                                    else:
-                                        break
-                                except Exception:
-                                    continue
-
-                            if not new_entries:
-                                continue
-
-                            max_step = new_entries[0].get("step_index", last_seen)
-
-                            # 优先查询会话元数据，严格过滤子代理会话 (nesting_depth > 0 / parent_conversation_id / agent_name)
-                            info = self.get_conversation_info(conv_id)
-                            if info and info.get("is_subagent"):
-                                # 子代理内部完成绝不推送“任务完成”通知，仅静默推进步数
-                                self.state["last_seen_steps"][conv_id] = max_step
-                                save_state(self.state)
-                                continue
-
-                            is_idle = bool(info["is_idle"]) if info else True
-                            proj_display = self._format_proj_display(info)
-
-                            # 1. 优先识别“等待用户提交信息 / 确认”事件 (ask_question 阻塞提问或 RequestFeedback 待审批方案)
-                            needs_input, input_summary = self._extract_user_input_request(new_entries, is_idle=is_idle)
-                            if needs_input:
-                                Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                                self.dispatch_notification(proj_display, "等待您提交信息", input_summary, conv_id=conv_id)
-                                self.state["last_seen_steps"][conv_id] = max_step
-                                save_state(self.state)
-                                continue
-
-                            # 2. 寻找主任务模型最终的文本回复
-                            target_response = None
-                            for entry in new_entries:
-                                src = entry.get("source")
-                                mtype = entry.get("type")
-                                calls = entry.get("tool_calls", [])
-                                cnt = entry.get("content", "").strip()
-
-                                if src == "MODEL" and mtype == "PLANNER_RESPONSE" and len(calls) == 0 and len(cnt) >= 2:
-                                    target_response = cnt
-                                    break
-
-                            if target_response:
-                                # 核心防误发机制：检查主会话及其所有子代理是否彻底进入 IDLE 状态
-                                if info and not info["is_idle"]:
-                                    # 主任务或子代理仍在运行中，等待全部结束
-                                    continue
-
-                                # 若主回复内容明确提示需要用户登录/确认/提交信息（且以问号或确认请求结尾），归类为“等待您提交信息”
-                                tail_txt = target_response[-180:]
-                                asks_user_action = bool(re.search(
-                                    r'(?:请(?:您)?(?:提供|提交|输入|确认|选择|登录|完成(?:登录|验证|支付)|回复|告知)|需要(?:您|你)(?:提供|提交|确认|登录|完成))',
-                                    tail_txt
-                                )) and (tail_txt.rstrip().endswith(("？", "?", "：")) or "登录" in tail_txt or "验证码" in tail_txt or "确认" in tail_txt)
-
-                                if asks_user_action:
-                                    Logger.log(f"检测到需要用户提交信息！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                                    self.dispatch_notification(proj_display, "等待您提交信息", target_response, conv_id=conv_id)
-                                else:
-                                    Logger.log(f"检测到主任务完成！会话={conv_id[:8]}, 工程={proj_display}, Step={max_step}")
-                                    stats_line = self._compute_turn_stats(lines, max_step)
-                                    final_summary = f"{target_response}\n\n{stats_line}" if stats_line else target_response
-                                    self.dispatch_notification(proj_display, "正常完成", final_summary, conv_id=conv_id)
-
-                                # 更新状态
-                                self.state["last_seen_steps"][conv_id] = max_step
-                                save_state(self.state)
-                            else:
-                                # 如果主会话或子代理仍处于活跃执行中，切勿打扰，等待完全结束或中断
-                                if info and not info["is_idle"]:
-                                    continue
-
-                                # 会话已结束/空闲，但没有最终回复 target_response，此时严格检查是否发生了系统级报错或额度熔断
-                                # 1. 过滤：只检查真正的系统报错步骤 (status == 'ERROR' 或 type == 'ERROR_MESSAGE')
-                                # 严禁将正常的工具调用结果、代码阅读输出 (status == 'DONE' / 'SUCCESS') 误判为报错
-                                error_entries = [
-                                    e for e in new_entries
-                                    if e.get("status") == "ERROR" or e.get("type") == "ERROR_MESSAGE"
-                                ]
-
-                                if error_entries:
-                                    is_quota = False
-                                    error_text = ""
-                                    for entry in error_entries:
-                                        cnt = (entry.get("content") or "")
-                                        if QUOTA_ERROR_REGEX.search(cnt):
-                                            is_quota = True
-                                            error_text = cnt
-                                            break
-                                        elif not error_text:
-                                            error_text = cnt
-
-                                    p_name = (info.get("project_name") or info.get("title") or "默认工程") if info else "默认工程"
-                                    now_ts = time.time()
-
-                                    if is_quota and (self.config.get("notify_on_quota_exhausted", False) or custom.get("notify_on_quota_exhausted", False) or auto_switch_enabled):
-                                        # 10 分钟告警冷却防连续轰炸
-                                        if now_ts - self.last_quota_alerts.get(conv_id, 0) >= 600:
-                                            self.last_quota_alerts[conv_id] = now_ts
-                                            Logger.log(f"检测到额度耗尽！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
-                                            self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。")
-                                    elif error_text and (self.config.get("notify_on_error", False) or custom.get("notify_on_error", False)):
-                                        Logger.log(f"检测到任务执行异常！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
-                                        self.dispatch_notification(p_name, "任务中断：执行异常", error_text[:300])
-
-                                # 推进该会话已检查的步数，避免重复分析已处理步骤
-                                self.state["last_seen_steps"][conv_id] = max_step
-                                save_state(self.state)
+                            self.process_conversation_transcript(conv_id, lines, now=now)
 
                         except Exception as e:
                             Logger.log(f"扫描异常: {e}", echo=False)
