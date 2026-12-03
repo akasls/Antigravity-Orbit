@@ -3660,6 +3660,223 @@ console.log('OK_EMBED');
         self.assertIn("btn-scroll-bottom", remote_html)
         self.assertIn("offline-banner", remote_html)
 
+    def test_tun_free_proxy_cross_device_compatibility(self):
+        """测试免 TUN 代理全平台兼容性：配置清洗、Electron 全分区/禁 QUIC/绕过合并注入、协议自识别回退与多客户端探测"""
+        import os
+        import socket
+        import subprocess
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from core.config import normalize_proxy_settings
+        from core.account_pool import AccountPoolManager
+        from core.api_bridge import OrbitApi
+
+        # 1. 配置清洗（误贴协议头、socks5h 别名、IPv6）
+        c1 = normalize_proxy_settings({"proxy_type": "socks5", "proxy_host": "http://127.0.0.1:7897/", "proxy_port": 10808})
+        self.assertEqual(c1["proxy_type"], "http")
+        self.assertEqual(c1["proxy_host"], "127.0.0.1")
+        self.assertEqual(c1["proxy_port"], 7897)
+        self.assertEqual(c1["proxy_url"], "http://127.0.0.1:7897")
+
+        c2 = normalize_proxy_settings({"proxy_type": "socks5h", "proxy_host": "::1", "proxy_port": 10808})
+        self.assertEqual(c2["proxy_type"], "socks5")
+        self.assertEqual(c2["proxy_url"], "socks5://[::1]:10808")
+
+        # 2. 真实 Node.js 执行 asar_patcher.js 注入 main.js 与 languageServer.js 并运行校验
+        node_test = r"""
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const vm = require('vm');
+const { AsarPatcher } = require('./localization/core/asar_patcher');
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-proxy-test-'));
+const cfgDir = path.join(tmpDir, 'cfg');
+fs.mkdirSync(cfgDir, { recursive: true });
+fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
+    customization: {
+        proxy_enabled: true,
+        proxy_type: 'http',
+        proxy_host: 'http://127.0.0.1:7897/',
+        proxy_port: 10808,
+        proxy_bypass: 'corp.internal, 10.0.0.0/8'
+    }
+}), 'utf8');
+
+const resDir = path.join(tmpDir, 'resources');
+fs.mkdirSync(resDir, { recursive: true });
+const patcher = new AsarPatcher(resDir, { customConfig: { proxy_enabled: true } });
+fs.mkdirSync(path.join(patcher.tempDir, 'dist'), { recursive: true });
+
+const fakeMain = [
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const electron_1 = global.__MOCK_ELECTRON__;",
+    "const gotTheLock = electron_1.app.requestSingleInstanceLock();",
+    "electron_1.app\n    .whenReady()\n    .then(async () => {",
+    "    global.__READY_RAN__ = true;",
+    "});"
+].join('\n');
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'main.js'), fakeMain, 'utf8');
+
+const fakeLs = [
+    "const fs = require('fs');",
+    "const path_1 = { default: require('path') };",
+    "function buildEnv(loginShellEnv) {",
+    "    const env = { ...process.env, ...loginShellEnv };",
+    "    return env;",
+    "}",
+    "module.exports = { buildEnv };"
+].join('\n');
+fs.writeFileSync(path.join(patcher.tempDir, 'dist', 'languageServer.js'), fakeLs, 'utf8');
+
+patcher._patchPerformanceAndTelemetry();
+const patchedMain = fs.readFileSync(path.join(patcher.tempDir, 'dist', 'main.js'), 'utf8');
+const patchedLs = fs.readFileSync(path.join(patcher.tempDir, 'dist', 'languageServer.js'), 'utf8');
+
+if (!patchedMain.includes("'disable-quic'")) throw new Error('missing disable-quic');
+if (!patchedMain.includes("session-created")) throw new Error('missing session-created hook');
+if (!patchedMain.includes("NODE_USE_ENV_PROXY")) throw new Error('missing NODE_USE_ENV_PROXY');
+if (!patchedLs.includes("ANTIGRAVITY_PROXY_INJECT")) throw new Error('missing LS proxy inject');
+
+// 执行注入后的 main.js（沙箱模拟 Electron API）
+const switches = [];
+const proxyCalls = [];
+const listeners = {};
+const makeSess = (name) => ({
+    name,
+    setProxy: (opts) => { proxyCalls.push({ name, opts }); return Promise.resolve(); },
+    closeAllConnections: () => {}
+});
+const defaultSess = makeSess('default');
+const anonSess = makeSess('anon');
+const dynSess = makeSess('oauth-webview');
+
+const envCopy = { ...process.env, ORBIT_CONFIG_DIR: cfgDir };
+const sandbox = {
+    require,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    process: { ...process, env: envCopy, platform: process.platform },
+    setInterval: () => 1,
+    setTimeout,
+    URL,
+    globalThis: null,
+    global: {}
+};
+sandbox.globalThis = sandbox;
+sandbox.global.__MOCK_ELECTRON__ = {
+    app: {
+        commandLine: {
+            appendSwitch: (k, v) => switches.push([k, v || '']),
+            hasSwitch: () => false
+        },
+        requestSingleInstanceLock: () => true,
+        whenReady: () => ({ then: (fn) => { sandbox.__readyPromise = fn(); } }),
+        on: (ev, fn) => { listeners[ev] = fn; }
+    },
+    session: {
+        defaultSession: defaultSess,
+        fromPartition: () => anonSess
+    },
+    ipcMain: { handle: () => {} }
+};
+
+vm.runInNewContext(patchedMain, sandbox);
+if (!switches.some(([k, v]) => k === 'proxy-server' && v === 'http://127.0.0.1:7897')) {
+    throw new Error('unexpected proxy-server switch: ' + JSON.stringify(switches));
+}
+if (!switches.some(([k]) => k === 'disable-quic')) {
+    throw new Error('disable-quic switch not appended');
+}
+if (!String(envCopy.NO_PROXY || '').includes('corp.internal') || !String(envCopy.NO_PROXY || '').includes('127.0.0.1')) {
+    throw new Error('NO_PROXY missing custom bypass or loopback: ' + envCopy.NO_PROXY);
+}
+if (!String(envCopy.GODEBUG || '').includes('http2client=0')) {
+    throw new Error('GODEBUG http2client=0 missing for HTTP proxy');
+}
+// 触发动态新建的 OAuth / Webview Session
+if (typeof listeners['session-created'] !== 'function') throw new Error('session-created listener not registered');
+listeners['session-created'](dynSess);
+if (!proxyCalls.some(c => c.name === 'oauth-webview' && c.opts.proxyRules === 'http://127.0.0.1:7897')) {
+    throw new Error('dynamic session did not receive proxy rules: ' + JSON.stringify(proxyCalls));
+}
+
+// 执行注入后的 languageServer.js buildEnv
+process.env.ORBIT_CONFIG_DIR = cfgDir;
+const lsMod = require(path.join(patcher.tempDir, 'dist', 'languageServer.js'));
+const builtEnv = lsMod.buildEnv({ HTTP_PROXY: 'http://stale-shell:9999' });
+if (builtEnv.HTTP_PROXY !== 'http://127.0.0.1:7897') throw new Error('LS HTTP_PROXY mismatch: ' + builtEnv.HTTP_PROXY);
+if (!builtEnv.NO_PROXY.includes('corp.internal') || builtEnv.NO_PROXY.includes('<local>')) {
+    throw new Error('LS NO_PROXY invalid: ' + builtEnv.NO_PROXY);
+}
+if (!String(builtEnv.GODEBUG || '').includes('http2client=0')) throw new Error('LS GODEBUG missing');
+if (builtEnv.NODE_USE_ENV_PROXY !== '1') throw new Error('LS NODE_USE_ENV_PROXY missing');
+
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log('NODE_PROXY_PATCH_OK');
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_test],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node proxy test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("NODE_PROXY_PATCH_OK", proc.stdout)
+
+        # 3. 测试 AccountPoolManager._probe_port_protocol 区分纯 HTTP 端口与 SOCKS5 端口
+        http_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        http_srv.bind(("127.0.0.1", 0))
+        http_port = http_srv.getsockname()[1]
+        http_srv.listen(2)
+
+        socks_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        socks_srv.bind(("127.0.0.1", 0))
+        socks_port = socks_srv.getsockname()[1]
+        socks_srv.listen(2)
+
+        def _serve_http_once():
+            try:
+                conn, _ = http_srv.accept()
+                conn.recv(16)
+                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                conn.close()
+            except Exception:
+                pass
+
+        def _serve_socks_once():
+            try:
+                conn, _ = socks_srv.accept()
+                req = conn.recv(16)
+                if req.startswith(b"\x05"):
+                    conn.sendall(b"\x05\x00")
+                conn.close()
+            except Exception:
+                pass
+
+        t1 = threading.Thread(target=_serve_http_once, daemon=True)
+        t2 = threading.Thread(target=_serve_socks_once, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            # 配置为 socks5 但端口实际为纯 HTTP -> 自动识别并降级为 http，不再误拼 socks5h://
+            self.assertEqual(AccountPoolManager._probe_port_protocol("127.0.0.1", http_port, "socks5", timeout=1.0), "http")
+            # 端口响应 SOCKS5 \x05\x00 -> 识别为 socks5h
+            self.assertEqual(AccountPoolManager._probe_port_protocol("127.0.0.1", socks_port, "socks5", timeout=1.0), "socks5h")
+        finally:
+            http_srv.close()
+            socks_srv.close()
+
+        # 4. 测试 detect_local_proxy 识别 ALL_PROXY 环境变量与扩展端口
+        api = OrbitApi()
+        with patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:20170"}, clear=False), \
+             patch("urllib.request.getproxies", return_value={}), \
+             patch("socket.create_connection", side_effect=OSError("refused")):
+            res_det = api.detect_local_proxy()
+            self.assertFalse(res_det["detected"])
+
 if __name__ == "__main__":
     unittest.main()
 

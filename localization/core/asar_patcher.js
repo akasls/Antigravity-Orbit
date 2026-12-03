@@ -685,49 +685,117 @@ try {
                 );
             }
 
-            // 6. Antigravity 专属网络代理与实时动态接管引擎 (彻底取代 Proxifier，直通本地与后台进程)
+            // 6. Antigravity 专属网络代理与实时动态接管引擎 (全平台免 TUN 兼容：Electron 全分区 + 禁 QUIC + Go LS + 子进程)
             const dynamicProxyHeader = `
 /* === ANTIGRAVITY_DYNAMIC_PROXY_START === */
+function _resolveOrbitConfigCandidates() {
+    const out = [];
+    try {
+        if (process.env.ORBIT_CONFIG_DIR) {
+            out.push(path.join(process.env.ORBIT_CONFIG_DIR, 'config.json'));
+        }
+        const home = process.env.USERPROFILE || process.env.HOME || '';
+        if (process.platform === 'win32') {
+            const appdata = process.env.APPDATA || (home ? path.join(home, 'AppData', 'Roaming') : '');
+            if (appdata) out.push(path.join(appdata, 'Antigravity-Orbit', 'config.json'));
+            if (home) out.push(path.join(home, '.antigravity-orbit', 'config.json'));
+        } else {
+            if (home) out.push(path.join(home, '.antigravity-orbit', 'config.json'));
+            const xdg = process.env.XDG_CONFIG_HOME || (home ? path.join(home, '.config') : '');
+            if (xdg) out.push(path.join(xdg, 'Antigravity-Orbit', 'config.json'));
+        }
+    } catch (e) {}
+    return out.filter(Boolean);
+}
+function _normalizeOrbitProxy(custom) {
+    const c = custom || {};
+    let pType = String(c.proxy_type || 'socks5').trim().toLowerCase();
+    let host = String(c.proxy_host || '127.0.0.1').trim();
+    let port = parseInt(c.proxy_port, 10) || 10808;
+    let rawUrl = String(c.proxy_url || '').trim();
+    const parseCandidate = (str) => {
+        if (!str || !str.includes('://')) return false;
+        try {
+            const u = new URL(str);
+            if (u.protocol) pType = u.protocol.replace(':', '').toLowerCase();
+            if (u.hostname) host = u.hostname;
+            if (u.port) port = parseInt(u.port, 10) || port;
+            return true;
+        } catch (e) { return false; }
+    };
+    if (!parseCandidate(host) && !c.proxy_host && rawUrl) {
+        parseCandidate(rawUrl);
+    } else if (rawUrl && !c.proxy_host && !c.proxy_port) {
+        parseCandidate(rawUrl);
+    }
+    host = host.replace(/^\\[|\\]$/g, '').replace(/\\/+$/, '') || '127.0.0.1';
+    const hostFmt = host.includes(':') ? ('[' + host + ']') : host;
+    if (pType === 'socks' || pType === 'socks5h') pType = 'socks5';
+    if (!['http', 'https', 'socks5', 'socks4'].includes(pType)) pType = 'socks5';
+    const electronProxyUrl = pType + '://' + hostFmt + ':' + port;
+    const envProxyUrl = electronProxyUrl;
+
+    const rawBypass = String(c.proxy_bypass || '').trim();
+    const userTokens = rawBypass ? rawBypass.split(/[;,\\s]+/).map(s => s.trim()).filter(Boolean) : [];
+    const elSeen = new Set();
+    const elList = [];
+    for (const tok of ['<local>', 'localhost', '127.0.0.1', '[::1]', '127.0.0.0/8', '*.local', ...userTokens]) {
+        const k = tok.toLowerCase();
+        if (!elSeen.has(k)) { elSeen.add(k); elList.push(tok); }
+    }
+    const npSeen = new Set();
+    const npList = [];
+    for (const tok of ['localhost', '127.0.0.1', '::1', '127.0.0.0/8', '*.local', ...userTokens]) {
+        const clean = tok.replace(/^\\[|\\]$/g, '');
+        if (!clean || clean.toLowerCase() === '<local>') continue;
+        const k = clean.toLowerCase();
+        if (!npSeen.has(k)) { npSeen.add(k); npList.push(clean); }
+    }
+    return {
+        enabled: !!c.proxy_enabled,
+        proxyType: pType,
+        proxyUrl: electronProxyUrl,
+        electronProxyUrl: electronProxyUrl,
+        envProxyUrl: envProxyUrl,
+        bypass: elList.join(';'),
+        electronBypass: elList.join(';'),
+        noProxyEnv: npList.join(','),
+        custom: c
+    };
+}
 function _getOrbitProxyConfig() {
     try {
-        const home = process.env.USERPROFILE || process.env.HOME || '';
-        const appdata = process.env.APPDATA || (home ? path.join(home, 'AppData', 'Roaming') : '');
-        const candidatePaths = [
-            appdata ? path.join(appdata, 'Antigravity-Orbit', 'config.json') : '',
-            home ? path.join(home, '.antigravity-orbit', 'config.json') : ''
-        ].filter(Boolean);
-        for (const cp of candidatePaths) {
+        for (const cp of _resolveOrbitConfigCandidates()) {
             if (fs.existsSync(cp)) {
                 const raw = JSON.parse(fs.readFileSync(cp, 'utf8'));
-                const custom = raw.customization || {};
-                let pType = (custom.proxy_type || 'socks5').toLowerCase();
-                let host = (custom.proxy_host || '127.0.0.1').trim();
-                let port = parseInt(custom.proxy_port, 10) || 10808;
-                let proxyUrl = (custom.proxy_url || '').trim() || (pType + '://' + host + ':' + port);
-                let bypass = (custom.proxy_bypass || '<local>;localhost;127.0.0.1;::1;127.0.0.0/8;*.local').trim();
-                return {
-                    enabled: !!custom.proxy_enabled,
-                    proxyUrl: proxyUrl,
-                    bypass: bypass,
-                    custom: custom
-                };
+                return _normalizeOrbitProxy(raw && raw.customization ? raw.customization : {});
             }
         }
     } catch (e) {}
-    return { enabled: false, proxyUrl: '', bypass: '', custom: {} };
+    return { enabled: false, proxyType: 'socks5', proxyUrl: '', electronProxyUrl: '', envProxyUrl: '', bypass: '', electronBypass: '', noProxyEnv: '', custom: {} };
 }
 const _initProxy = _getOrbitProxyConfig();
-if (_initProxy.enabled && _initProxy.proxyUrl) {
-    electron_1.app.commandLine.appendSwitch('proxy-server', _initProxy.proxyUrl);
-    electron_1.app.commandLine.appendSwitch('proxy-bypass-list', _initProxy.bypass);
-    process.env['HTTP_PROXY'] = _initProxy.proxyUrl;
-    process.env['HTTPS_PROXY'] = _initProxy.proxyUrl;
-    process.env['ALL_PROXY'] = _initProxy.proxyUrl;
-    process.env['http_proxy'] = _initProxy.proxyUrl;
-    process.env['https_proxy'] = _initProxy.proxyUrl;
-    process.env['all_proxy'] = _initProxy.proxyUrl;
-    process.env['NO_PROXY'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';
-    process.env['no_proxy'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';
+if (_initProxy.enabled && _initProxy.electronProxyUrl) {
+    electron_1.app.commandLine.appendSwitch('proxy-server', _initProxy.electronProxyUrl);
+    electron_1.app.commandLine.appendSwitch('proxy-bypass-list', _initProxy.electronBypass);
+    // 免 TUN 模式下禁用 HTTP/3 QUIC，防止 Chromium 对 Google 域名走 UDP 直连绕过代理或卡死
+    electron_1.app.commandLine.appendSwitch('disable-quic');
+    process.env['HTTP_PROXY'] = _initProxy.envProxyUrl;
+    process.env['HTTPS_PROXY'] = _initProxy.envProxyUrl;
+    process.env['ALL_PROXY'] = _initProxy.envProxyUrl;
+    process.env['http_proxy'] = _initProxy.envProxyUrl;
+    process.env['https_proxy'] = _initProxy.envProxyUrl;
+    process.env['all_proxy'] = _initProxy.envProxyUrl;
+    process.env['NO_PROXY'] = _initProxy.noProxyEnv;
+    process.env['no_proxy'] = _initProxy.noProxyEnv;
+    process.env['NODE_USE_ENV_PROXY'] = '1';
+    process.env['__ORBIT_PROXY_MANAGED'] = '1';
+    if (_initProxy.proxyType === 'http' || _initProxy.proxyType === 'https') {
+        const _curGd = String(process.env['GODEBUG'] || '').trim();
+        if (!_curGd.includes('http2client=')) {
+            process.env['GODEBUG'] = _curGd ? (_curGd + ',http2client=0') : 'http2client=0';
+        }
+    }
 }
 if (_initProxy.custom && (_initProxy.custom.opt_gpu || _initProxy.custom.enable_gpu_acceleration)) {
     electron_1.app.commandLine.appendSwitch('enable-gpu-rasterization');
@@ -791,42 +859,69 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                 const sessionProxyCode = `${sessionHook}\n    /* === ANTIGRAVITY_SESSION_PROXY === */\n` +
                     `    try {\n` +
                     `        let _lastAppliedProxyKey = null;\n` +
+                    `        const _orbitManagedSessions = new Set();\n` +
+                    `        const _applyProxyToSingleSession = (sess, curP) => {\n` +
+                    `            try {\n` +
+                    `                if (!sess || typeof sess.setProxy !== 'function') return;\n` +
+                    `                const p = (curP && curP.enabled && curP.electronProxyUrl)\n` +
+                    `                    ? sess.setProxy({\n` +
+                    `                        mode: 'fixed_servers',\n` +
+                    `                        proxyRules: curP.electronProxyUrl,\n` +
+                    `                        proxyBypassRules: curP.electronBypass || '<local>;localhost;127.0.0.1;[::1];127.0.0.0/8;*.local'\n` +
+                    `                    })\n` +
+                    `                    : sess.setProxy({ mode: 'system' });\n` +
+                    `                if (p && typeof p.then === 'function') {\n` +
+                    `                    p.then(() => { try { if (typeof sess.closeAllConnections === 'function') sess.closeAllConnections(); } catch (_) {} }).catch(() => {});\n` +
+                    `                }\n` +
+                    `            } catch (e) {}\n` +
+                    `        };\n` +
+                    `        try {\n` +
+                    `            electron_1.app.on('session-created', (sess) => {\n` +
+                    `                try {\n` +
+                    `                    _orbitManagedSessions.add(sess);\n` +
+                    `                    const curP = typeof _getOrbitProxyConfig === 'function' ? _getOrbitProxyConfig() : { enabled: false };\n` +
+                    `                    if (curP.enabled && curP.electronProxyUrl) _applyProxyToSingleSession(sess, curP);\n` +
+                    `                } catch (e) {}\n` +
+                    `            });\n` +
+                    `        } catch (e) {}\n` +
                     `        globalThis.__applyOrbitDynamicProxy = function() {\n` +
                     `            try {\n` +
                     `                if (!electron_1.session || !electron_1.session.defaultSession) return;\n` +
+                    `                _orbitManagedSessions.add(electron_1.session.defaultSession);\n` +
+                    `                try {\n` +
+                    `                    if (typeof electron_1.session.fromPartition === 'function') {\n` +
+                    `                        _orbitManagedSessions.add(electron_1.session.fromPartition('persist:hub-browser-anonymous'));\n` +
+                    `                    }\n` +
+                    `                } catch (e) {}\n` +
                     `                const curP = typeof _getOrbitProxyConfig === 'function' ? _getOrbitProxyConfig() : { enabled: false };\n` +
-                    `                const key = curP.enabled ? curP.proxyUrl + '|' + curP.bypass : 'DISABLED';\n` +
+                    `                const key = curP.enabled ? curP.electronProxyUrl + '|' + curP.electronBypass : 'DISABLED';\n` +
                     `                if (key === _lastAppliedProxyKey) return;\n` +
                     `                _lastAppliedProxyKey = key;\n` +
-                    `                if (curP.enabled && curP.proxyUrl) {\n` +
-                    `                    electron_1.session.defaultSession.setProxy({\n` +
-                    `                        mode: 'fixed_servers',\n` +
-                    `                        proxyRules: curP.proxyUrl,\n` +
-                    `                        proxyBypassRules: curP.bypass || '<local>;localhost;127.0.0.1;::1;127.0.0.0/8;*.local'\n` +
-                    `                    });\n` +
-                    `                    try {\n` +
-                    `                        if (typeof electron_1.session.fromPartition === 'function') {\n` +
-                    `                            electron_1.session.fromPartition('persist:hub-browser-anonymous').setProxy({\n` +
-                    `                                mode: 'fixed_servers',\n` +
-                    `                                proxyRules: curP.proxyUrl,\n` +
-                    `                                proxyBypassRules: curP.bypass || '<local>;localhost;127.0.0.1;::1;127.0.0.0/8;*.local'\n` +
-                    `                            });\n` +
-                    `                        }\n` +
-                    `                    } catch (e) {}\n` +
-                    `                    process.env['HTTP_PROXY'] = curP.proxyUrl;\n` +
-                    `                    process.env['HTTPS_PROXY'] = curP.proxyUrl;\n` +
-                    `                    process.env['ALL_PROXY'] = curP.proxyUrl;\n` +
-                    `                    console.log('[Orbit 专属代理] Electron Session 动态生效: ' + curP.proxyUrl);\n` +
+                    `                for (const s of _orbitManagedSessions) {\n` +
+                    `                    _applyProxyToSingleSession(s, curP);\n` +
+                    `                }\n` +
+                    `                if (curP.enabled && curP.envProxyUrl) {\n` +
+                    `                    process.env['HTTP_PROXY'] = curP.envProxyUrl;\n` +
+                    `                    process.env['HTTPS_PROXY'] = curP.envProxyUrl;\n` +
+                    `                    process.env['ALL_PROXY'] = curP.envProxyUrl;\n` +
+                    `                    process.env['http_proxy'] = curP.envProxyUrl;\n` +
+                    `                    process.env['https_proxy'] = curP.envProxyUrl;\n` +
+                    `                    process.env['all_proxy'] = curP.envProxyUrl;\n` +
+                    `                    process.env['NO_PROXY'] = curP.noProxyEnv || 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
+                    `                    process.env['no_proxy'] = curP.noProxyEnv || 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
+                    `                    process.env['NODE_USE_ENV_PROXY'] = '1';\n` +
+                    `                    process.env['__ORBIT_PROXY_MANAGED'] = '1';\n` +
+                    `                    console.log('[Orbit 专属代理] Electron 全分区 Session 动态生效: ' + curP.electronProxyUrl);\n` +
                     `                } else {\n` +
-                    `                    electron_1.session.defaultSession.setProxy({ mode: 'system' });\n` +
-                    `                    try {\n` +
-                    `                        if (typeof electron_1.session.fromPartition === 'function') {\n` +
-                    `                            electron_1.session.fromPartition('persist:hub-browser-anonymous').setProxy({ mode: 'system' });\n` +
-                    `                        }\n` +
-                    `                    } catch (e) {}\n` +
-                    `                    delete process.env['HTTP_PROXY'];\n` +
-                    `                    delete process.env['HTTPS_PROXY'];\n` +
-                    `                    delete process.env['ALL_PROXY'];\n` +
+                    `                    if (process.env['__ORBIT_PROXY_MANAGED'] === '1') {\n` +
+                    `                        delete process.env['HTTP_PROXY'];\n` +
+                    `                        delete process.env['HTTPS_PROXY'];\n` +
+                    `                        delete process.env['ALL_PROXY'];\n` +
+                    `                        delete process.env['http_proxy'];\n` +
+                    `                        delete process.env['https_proxy'];\n` +
+                    `                        delete process.env['all_proxy'];\n` +
+                    `                        delete process.env['__ORBIT_PROXY_MANAGED'];\n` +
+                    `                    }\n` +
                     `                    console.log('[Orbit 专属代理] Electron Session 恢复系统直连');\n` +
                     `                }\n` +
                     `            } catch (e) {}\n` +
@@ -839,8 +934,15 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                     `        let _orbitSpawnPromise = null;\n` +
                     `        const _resolveOrbitPaths = () => {\n` +
                     `            const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
-                    `            const _appdata = process.env.APPDATA || (_home ? path.join(_home, 'AppData', 'Roaming') : '');\n` +
-                    `            const _dir = _appdata ? path.join(_appdata, 'Antigravity-Orbit') : (_home ? path.join(_home, '.antigravity-orbit') : '');\n` +
+                    `            let _dir = process.env.ORBIT_CONFIG_DIR || '';\n` +
+                    `            if (!_dir) {\n` +
+                    `                if (process.platform === 'win32') {\n` +
+                    `                    const _appdata = process.env.APPDATA || (_home ? path.join(_home, 'AppData', 'Roaming') : '');\n` +
+                    `                    _dir = _appdata ? path.join(_appdata, 'Antigravity-Orbit') : (_home ? path.join(_home, '.antigravity-orbit') : '');\n` +
+                    `                } else {\n` +
+                    `                    _dir = _home ? path.join(_home, '.antigravity-orbit') : '';\n` +
+                    `                }\n` +
+                    `            }\n` +
                     `            return {\n` +
                     `                dir: _dir,\n` +
                     `                launchFile: _dir ? path.join(_dir, '.orbit_launch.json') : '',\n` +
@@ -985,43 +1087,75 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                 lsContent = lsContent.replace(proxyInjectRegex, "");
             }
 
-            // 兼容 2.36+ (const env = { ...process.env, ...loginShellEnv };) 与旧版 (shell_env_1.shellEnvSync)
-            const targetEnvRegex = /const\s+env\s*=\s*\{\s*\.\.\.process\.env\s*,\s*\.\.\.(?:loginShellEnv|\(0,\s*shell_env_1\.shellEnvSync\)\(\))\s*\};/;
+            // 兼容 2.36+ (const env = { ...process.env, ...loginShellEnv };) 与旧版 (shell_env_1.shellEnvSync) 以及跨平台变体
+            const targetEnvRegex = /const\s+env\s*=\s*\{\s*\.\.\.process\.env\s*,\s*\.\.\.(?:loginShellEnv|\(0,\s*shell_env_1\.shellEnvSync\)\(\)|[A-Za-z0-9_$.()]+)\s*\};/;
             const dynamicLsProxyBody =
                 `\n        /* === ANTIGRAVITY_PROXY_INJECT === */\n` +
                 `        try {\n` +
                 `            const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
-                `            const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
-                `            const _candidatePaths = [\n` +
-                `                _appdata ? path_1.default.join(_appdata, 'Antigravity-Orbit', 'config.json') : '',\n` +
-                `                _home ? path_1.default.join(_home, '.antigravity-orbit', 'config.json') : ''\n` +
-                `            ].filter(Boolean);\n` +
+                `            const _candidatePaths = [];\n` +
+                `            if (process.env.ORBIT_CONFIG_DIR) _candidatePaths.push(path_1.default.join(process.env.ORBIT_CONFIG_DIR, 'config.json'));\n` +
+                `            if (process.platform === 'win32') {\n` +
+                `                const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
+                `                if (_appdata) _candidatePaths.push(path_1.default.join(_appdata, 'Antigravity-Orbit', 'config.json'));\n` +
+                `                if (_home) _candidatePaths.push(path_1.default.join(_home, '.antigravity-orbit', 'config.json'));\n` +
+                `            } else {\n` +
+                `                if (_home) _candidatePaths.push(path_1.default.join(_home, '.antigravity-orbit', 'config.json'));\n` +
+                `                const _xdg = process.env.XDG_CONFIG_HOME || (_home ? path_1.default.join(_home, '.config') : '');\n` +
+                `                if (_xdg) _candidatePaths.push(path_1.default.join(_xdg, 'Antigravity-Orbit', 'config.json'));\n` +
+                `            }\n` +
                 `            for (const _cp of _candidatePaths) {\n` +
                 `                if (fs.existsSync(_cp)) {\n` +
                 `                    const _raw = JSON.parse(fs.readFileSync(_cp, 'utf8'));\n` +
                 `                    const _cust = _raw.customization || {};\n` +
                 `                    if (_cust.proxy_enabled) {\n` +
-                `                        const _pType = (_cust.proxy_type || 'socks5').toLowerCase();\n` +
-                `                        const _host = (_cust.proxy_host || '127.0.0.1').trim();\n` +
-                `                        const _port = parseInt(_cust.proxy_port, 10) || 10808;\n` +
-                `                        const _pUrl = (_cust.proxy_url || '').trim() || (_pType + '://' + _host + ':' + _port);\n` +
+                `                        let _pType = String(_cust.proxy_type || 'socks5').trim().toLowerCase();\n` +
+                `                        let _host = String(_cust.proxy_host || '127.0.0.1').trim();\n` +
+                `                        let _port = parseInt(_cust.proxy_port, 10) || 10808;\n` +
+                `                        if (_host.includes('://')) {\n` +
+                `                            try { const _u = new URL(_host); _pType = _u.protocol.replace(':', '').toLowerCase(); _host = _u.hostname || _host; _port = parseInt(_u.port, 10) || _port; } catch (_) {}\n` +
+                `                        } else if (!_cust.proxy_host && _cust.proxy_url && String(_cust.proxy_url).includes('://')) {\n` +
+                `                            try { const _u = new URL(String(_cust.proxy_url).trim()); _pType = _u.protocol.replace(':', '').toLowerCase(); _host = _u.hostname || _host; _port = parseInt(_u.port, 10) || _port; } catch (_) {}\n` +
+                `                        }\n` +
+                `                        _host = _host.replace(/^\\[|\\]$/g, '').replace(/\\/+$/, '') || '127.0.0.1';\n` +
+                `                        const _hostFmt = _host.includes(':') ? ('[' + _host + ']') : _host;\n` +
+                `                        if (_pType === 'socks' || _pType === 'socks5h') _pType = 'socks5';\n` +
+                `                        if (!['http', 'https', 'socks5', 'socks4'].includes(_pType)) _pType = 'socks5';\n` +
+                `                        const _pUrl = _pType + '://' + _hostFmt + ':' + _port;\n` +
+                `                        const _rawBp = String(_cust.proxy_bypass || '').trim();\n` +
+                `                        const _bpTokens = _rawBp ? _rawBp.split(/[;,\\s]+/).map(s => s.trim()).filter(Boolean) : [];\n` +
+                `                        const _npSet = new Set();\n` +
+                `                        const _npList = [];\n` +
+                `                        for (const _t of ['localhost', '127.0.0.1', '::1', '127.0.0.0/8', '*.local', ..._bpTokens]) {\n` +
+                `                            const _cl = _t.replace(/^\\[|\\]$/g, '');\n` +
+                `                            if (!_cl || _cl.toLowerCase() === '<local>') continue;\n` +
+                `                            const _k = _cl.toLowerCase();\n` +
+                `                            if (!_npSet.has(_k)) { _npSet.add(_k); _npList.push(_cl); }\n` +
+                `                        }\n` +
+                `                        const _noProxy = _npList.join(',');\n` +
                 `                        env['HTTP_PROXY'] = _pUrl;\n` +
                 `                        env['HTTPS_PROXY'] = _pUrl;\n` +
                 `                        env['ALL_PROXY'] = _pUrl;\n` +
                 `                        env['http_proxy'] = _pUrl;\n` +
                 `                        env['https_proxy'] = _pUrl;\n` +
                 `                        env['all_proxy'] = _pUrl;\n` +
-                `                        env['NO_PROXY'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
-                `                        env['no_proxy'] = 'localhost,127.0.0.1,::1,127.0.0.0/8';\n` +
-                `                        if (_pUrl.startsWith('http://') || _pUrl.startsWith('https://')) {\n` +
+                `                        env['NO_PROXY'] = _noProxy;\n` +
+                `                        env['no_proxy'] = _noProxy;\n` +
+                `                        env['NODE_USE_ENV_PROXY'] = '1';\n` +
+                `                        env['__ORBIT_PROXY_MANAGED'] = '1';\n` +
+                `                        if (_pType === 'http' || _pType === 'https') {\n` +
                 `                            const _curGodebug = String(env['GODEBUG'] || '').trim();\n` +
                 `                            if (!_curGodebug.includes('http2client=')) {\n` +
                 `                                env['GODEBUG'] = _curGodebug ? (_curGodebug + ',http2client=0') : 'http2client=0';\n` +
                 `                            }\n` +
                 `                        }\n` +
                 `                        console.log('[Orbit 专属代理] Language Server 已自动注入动态代理环境: ' + _pUrl);\n` +
-                `                        break;\n` +
+                `                    } else if (env['__ORBIT_PROXY_MANAGED'] === '1') {\n` +
+                `                        delete env['HTTP_PROXY']; delete env['HTTPS_PROXY']; delete env['ALL_PROXY'];\n` +
+                `                        delete env['http_proxy']; delete env['https_proxy']; delete env['all_proxy'];\n` +
+                `                        delete env['__ORBIT_PROXY_MANAGED'];\n` +
                 `                    }\n` +
+                `                    break;\n` +
                 `                }\n` +
                 `            }\n` +
                 `        } catch (e) {}\n` +
@@ -1042,8 +1176,15 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                 `                    /* === ORBIT_LS_RUNTIME_EXPORT_START === */\n` +
                 `                    try {\n` +
                 `                        const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
-                `                        const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
-                `                        const _orbitDir = _appdata ? path_1.default.join(_appdata, 'Antigravity-Orbit') : (_home ? path_1.default.join(_home, '.antigravity-orbit') : '');\n` +
+                `                        let _orbitDir = process.env.ORBIT_CONFIG_DIR || '';\n` +
+                `                        if (!_orbitDir) {\n` +
+                `                            if (process.platform === 'win32') {\n` +
+                `                                const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
+                `                                _orbitDir = _appdata ? path_1.default.join(_appdata, 'Antigravity-Orbit') : (_home ? path_1.default.join(_home, '.antigravity-orbit') : '');\n` +
+                `                            } else {\n` +
+                `                                _orbitDir = _home ? path_1.default.join(_home, '.antigravity-orbit') : '';\n` +
+                `                            }\n` +
+                `                        }\n` +
                 `                        if (_orbitDir) {\n` +
                 `                            fs.mkdirSync(_orbitDir, { recursive: true });\n` +
                 `                            const _rtFile = path_1.default.join(_orbitDir, '.ls_runtime.json');\n` +

@@ -198,6 +198,11 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 
 ## 更新日志 (Changelog)
 
+### v3.7.2 (2026-12-03) — 免 TUN 专属代理全平台与多设备兼容性增强
+- 🌐 **Electron 全分区动态接管与防 QUIC 泄漏**：`asar_patcher.js` 新增 `app.on('session-created')` 全局钩子，确保 OAuth 登录窗、Webview、浏览器子代理等全部动态分区自动应用免 TUN 代理并在切换时关闭旧连接池；启用代理时自动追加 `--disable-quic` 彻底避免 Chromium HTTP/3 UDP 直连绕过代理或超时，并注入 `NODE_USE_ENV_PROXY=1`。
+- 🛠️ **跨平台路径、绕过列表与 Go Language Server 强化**：修复 macOS / Linux 下 Electron 主进程与 `.ls_runtime.json` 路径解析偏向 Windows `AppData/Roaming` 的问题（兼容 `ORBIT_CONFIG_DIR` / `XDG_CONFIG_HOME` / `~/.antigravity-orbit`）；将用户自定义 `proxy_bypass` 同步转换为 Electron（`;` 分隔 + 强制 `<local>` 与回环地址）和 Go `NO_PROXY`（`,` 分隔 + 强制回环地址），同时兼容多版本 `languageServer.js` 环境构造写法、关闭代理时自动清理 Orbit 残留代理环境变量。
+- 🔍 **全平台代理客户端探测与协议自识别**：`detect_local_proxy` 扩展系统代理（`http`/`https`/`socks` + 环境变量）及 Windows / macOS / Linux 主流客户端常用端口（Clash / Clash Verge Rev / Mihomo / FlClash / v2rayN / v2rayA / NekoBox / Sing-box / Hiddify / Karing / Surge / Shadowsocks / Privoxy），支持 IPv4 / IPv6 双栈、`google.com` + `gstatic.com` 双 204 探测点、误贴协议头自动清洗与 `AccountPoolManager` 备用端口 SOCKS5/HTTP 协议握手自识别降级。
+
 ### v3.7.1 (2026-12-03) — 远程网页控制台全面优化：运行中排队、桌面端折叠同步、实时进度与性能提速
 - 📨 **任务进行中消息排队与持久化队列**：解除运行态对发送按钮的隐藏限制（停止与发送按钮并存），支持在任务执行过程中直接发送消息并自动入队（优先调用 `language_server` 原生 `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` 队列，拒绝或不可达时无缝回退至持久化到 `.remote_ui_state.json` 的 Orbit 服务端 FIFO 队列并在空闲时自动投递）；输入框上方实时展示排队浮层卡片，支持单条取消（`DeleteQueuedUserInputStep` / Orbit 队列）与一键立即发送（`SendAllQueuedMessages`）。
 - 📂 **项目折叠状态同步与初始未读修复**：自动读取 Antigravity 桌面端 `app_storage.json` 的 `sidebar_collapsed_sections`（兼容 UUID 与编码后 `file://` URI）并与网页端折叠操作进行时间戳冲突消解及服务端持久化；每次新打开 `/remote` 自动对存量空闲会话做已读基线同步，避免跨端或更换隧道域名后满屏未读蓝点。

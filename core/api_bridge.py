@@ -11,6 +11,7 @@ import socket
 import platform
 import threading
 import subprocess
+import urllib.parse
 import webbrowser
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from core.config import (
     load_config,
     save_config,
     deep_merge,
+    normalize_proxy_settings,
 )
 from core.localization import LocalizationManager
 from core.autostart import AutostartManager
@@ -160,11 +162,10 @@ class OrbitApi:
             cfg = load_config()
             deep_merge(cfg, new_cfg)
 
-            # 自动维护 proxy_url
+            # 自动维护并规范化代理地址（兼容误贴协议头、IPv6 及协议别名）
             custom = cfg.get("customization", {})
-            if custom.get("proxy_host") and custom.get("proxy_port"):
-                p_type = (custom.get("proxy_type") or "socks5").lower()
-                custom["proxy_url"] = f"{p_type}://{custom['proxy_host']}:{custom['proxy_port']}"
+            if isinstance(custom, dict):
+                normalize_proxy_settings(custom)
 
             save_config(cfg)
 
@@ -282,9 +283,8 @@ class OrbitApi:
             deep_merge(cfg, new_cfg)
 
             custom = cfg.get("customization", {})
-            if custom.get("proxy_host") and custom.get("proxy_port"):
-                p_type = (custom.get("proxy_type") or "http").lower()
-                custom["proxy_url"] = f"{p_type}://{custom['proxy_host']}:{custom['proxy_port']}"
+            if isinstance(custom, dict):
+                normalize_proxy_settings(custom)
 
             save_config(cfg)
 
@@ -1138,8 +1138,8 @@ class OrbitApi:
             return {"success": False, "message": str(e)}
 
     def test_proxy(self, a: str = "127.0.0.1", b=10808, c: str = "socks5") -> dict:
-        """真实探测指定代理节点连通性并测试访问 Google (严格校验协议握手与回传延迟)"""
-        if str(a).lower() in ("http", "https", "socks5", "socks5h"):
+        """真实探测指定代理节点连通性并测试访问 Google (支持 IPv4/IPv6、自动清洗协议头、校验握手与双探测点)"""
+        if str(a).lower() in ("http", "https", "socks5", "socks5h", "socks"):
             p_type = str(a).lower()
             host = str(b).strip()
             port = int(c)
@@ -1148,23 +1148,37 @@ class OrbitApi:
             port = int(b)
             p_type = str(c).lower()
 
+        if "://" in host:
+            try:
+                u = urllib.parse.urlparse(host)
+                if u.scheme:
+                    p_type = u.scheme.lower()
+                if u.hostname:
+                    host = u.hostname
+                if u.port:
+                    port = int(u.port)
+            except Exception:
+                pass
+        host = host.strip("[]/ ") or "127.0.0.1"
+        if p_type == "socks":
+            p_type = "socks5"
+
         import socket
         import time
 
-        # 1. TCP 端口物理连通性
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2.5)
-        res = sock.connect_ex((host, port))
-        if res != 0:
-            sock.close()
+        # 1. TCP 端口物理连通性（支持 IPv4 / IPv6 / 主机名）
+        try:
+            sock = socket.create_connection((host, port), timeout=2.5)
+        except Exception as e:
             return {
                 "success": False,
-                "message": f"无法连接到代理目标端口 {host}:{port} (错误码: {res})。请确认代理工具 (如 v2rayN/Clash/Xray) 是否正在运行。"
+                "message": f"无法连接到代理目标端口 {host}:{port} ({e})。请确认代理工具 (如 Clash/v2rayN/NekoBox/Hiddify/Surge) 是否正在运行。"
             }
 
         # 2. 若配置为 SOCKS5，校验底层 SOCKS5 握手协议 (杜绝将 HTTP 端口误设为 SOCKS5)
         if p_type in ("socks5", "socks5h"):
             try:
+                sock.settimeout(2.0)
                 sock.sendall(b"\x05\x01\x00")
                 reply = sock.recv(2)
                 if len(reply) < 2 or reply[0] != 0x05 or reply[1] != 0x00:
@@ -1179,50 +1193,64 @@ class OrbitApi:
                     "success": False,
                     "message": f"SOCKS5 协议握手失败: {e}"
                 }
-        sock.close()
+        try:
+            sock.close()
+        except Exception:
+            pass
 
-        # 3. 真实通过代理访问 Google 204 测试跨境网络连通性与节点质量
+        # 3. 真实通过代理访问 Google / GStatic 204 测试跨境网络连通性与节点质量
         scheme = "socks5h" if p_type in ("socks5", "socks5h") else "http"
-        proxy_addr = f"{scheme}://{host}:{port}"
+        host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+        proxy_addr = f"{scheme}://{host_fmt}:{port}"
+        probe_urls = (
+            "https://www.google.com/generate_204",
+            "https://connectivitycheck.gstatic.com/generate_204",
+        )
         start_t = time.time()
         google_err = None
 
         try:
             import requests
-            resp = requests.get(
-                "https://www.google.com/generate_204",
-                proxies={"http": proxy_addr, "https": proxy_addr},
-                timeout=4.5
-            )
-            latency_ms = int((time.time() - start_t) * 1000)
-            if resp.status_code in (200, 204):
-                return {
-                    "success": True,
-                    "message": f"代理连通成功！Google 延迟: {latency_ms}ms ({p_type.upper()} {host}:{port})",
-                    "latency_ms": latency_ms
-                }
-            google_err = f"状态码: {resp.status_code}"
+            for probe_url in probe_urls:
+                try:
+                    resp = requests.get(
+                        probe_url,
+                        proxies={"http": proxy_addr, "https": proxy_addr},
+                        timeout=4.5,
+                    )
+                    latency_ms = int((time.time() - start_t) * 1000)
+                    if resp.status_code in (200, 204):
+                        return {
+                            "success": True,
+                            "message": f"代理连通成功！Google 延迟: {latency_ms}ms ({p_type.upper()} {host}:{port})",
+                            "latency_ms": latency_ms,
+                        }
+                    google_err = f"状态码: {resp.status_code}"
+                except Exception as e:
+                    google_err = str(e)
         except Exception as e:
             google_err = str(e)
 
-        # urllib 兜底测试
-        try:
-            import urllib.request
-            u_addr = f"http://{host}:{port}" if p_type == "http" else proxy_addr
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": u_addr, "https": u_addr})
-            )
-            resp = opener.open("https://www.google.com/generate_204", timeout=3.5)
-            latency_ms = int((time.time() - start_t) * 1000)
-            if resp.status in (200, 204):
-                return {
-                    "success": True,
-                    "message": f"代理连通成功！Google 延迟: {latency_ms}ms ({p_type.upper()} {host}:{port})",
-                    "latency_ms": latency_ms
-                }
-        except Exception as e:
-            if not google_err:
-                google_err = str(e)
+        # urllib 兜底测试（仅 HTTP/HTTPS）
+        if p_type in ("http", "https"):
+            for probe_url in probe_urls:
+                try:
+                    import urllib.request
+                    u_addr = f"http://{host_fmt}:{port}"
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({"http": u_addr, "https": u_addr})
+                    )
+                    resp = opener.open(probe_url, timeout=3.5)
+                    latency_ms = int((time.time() - start_t) * 1000)
+                    if resp.status in (200, 204):
+                        return {
+                            "success": True,
+                            "message": f"代理连通成功！Google 延迟: {latency_ms}ms ({p_type.upper()} {host}:{port})",
+                            "latency_ms": latency_ms,
+                        }
+                except Exception as e:
+                    if not google_err:
+                        google_err = str(e)
 
         return {
             "success": False,
@@ -1230,64 +1258,102 @@ class OrbitApi:
         }
 
     def detect_local_proxy(self) -> dict:
-        """自动扫描并探测本机常用代理端口与系统代理 (优先探测系统代理与 10808/7890/7897/10809)"""
+        """跨平台自动扫描并探测本机常用代理端口与系统代理 (兼容 Windows/macOS/Linux 及 Clash/v2rayN/NekoBox/Hiddify/Surge/v2rayA/Karing)"""
         candidates = []
         import urllib.request
         import socket
-        import time
 
-        # 1. 优先提取当前操作系统设置中生效的系统代理 (如 Windows Internet Settings)
+        def _add_cand(h: str, p: int, pt: str):
+            item = (str(h).strip("[]/ ") or "127.0.0.1", int(p), str(pt).lower())
+            if item[1] > 0 and item not in candidates:
+                candidates.append(item)
+
+        # 1. 优先提取系统代理 (Windows 注册表 / macOS 系统设置 / Linux gsettings) 与环境变量代理
+        raw_env_urls = []
         try:
-            sys_proxies = urllib.request.getproxies()
-            for proto in ("http", "https"):
+            sys_proxies = urllib.request.getproxies() or {}
+            for proto in ("http", "https", "socks", "socks5", "all"):
                 p_val = sys_proxies.get(proto, "")
                 if p_val:
-                    parsed = urllib.parse.urlparse(p_val if "//" in p_val else f"http://{p_val}")
-                    h = parsed.hostname or "127.0.0.1"
-                    p = parsed.port
-                    if p and (h, p, "http") not in candidates:
-                        candidates.append((h, p, "http"))
-                        candidates.append((h, p, "socks5"))
+                    raw_env_urls.append((proto, p_val))
         except Exception:
             pass
+        for env_k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+            v = os.environ.get(env_k, "").strip()
+            if v:
+                raw_env_urls.append((env_k.lower(), v))
 
-        # 2. 补充常见客户端预置默认端口
-        default_candidates = [
-            ("127.0.0.1", 10808, "socks5"),
-            ("127.0.0.1", 10808, "http"),
-            ("127.0.0.1", 7890, "socks5"),
-            ("127.0.0.1", 7890, "http"),
-            ("127.0.0.1", 7897, "http"),
-            ("127.0.0.1", 10809, "http"),
-            ("127.0.0.1", 1080, "socks5"),
-        ]
-        for c in default_candidates:
-            if c not in candidates:
-                candidates.append(c)
-
-        for host, port, p_type in candidates:
+        for proto_hint, p_val in raw_env_urls:
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(0.4)
-                res = sock.connect_ex((host, port))
-                if res != 0:
-                    sock.close()
-                    continue
+                parsed = urllib.parse.urlparse(p_val if "://" in p_val else f"http://{p_val}")
+                h = parsed.hostname or "127.0.0.1"
+                p = parsed.port
+                if p:
+                    sch = (parsed.scheme or "").lower()
+                    if "socks" in sch or "socks" in proto_hint:
+                        _add_cand(h, p, "socks5")
+                        _add_cand(h, p, "http")
+                    else:
+                        _add_cand(h, p, "http")
+                        _add_cand(h, p, "socks5")
+            except Exception:
+                pass
 
-                # 若是 SOCKS5，做握手校验
+        # 2. 补充全平台主流代理客户端常见端口（混合端口优先 HTTP 兼容性最高，纯 SOCKS5 端口自动兜底）
+        default_candidates = [
+            ("127.0.0.1", 10808, "http"),    # v2rayN 6/7+ 混合端口
+            ("127.0.0.1", 10808, "socks5"),  # v2rayN SOCKS5
+            ("127.0.0.1", 7897, "http"),     # Clash Verge Rev / Mihomo 混合端口
+            ("127.0.0.1", 7897, "socks5"),
+            ("127.0.0.1", 7890, "http"),     # Clash / FlClash 混合端口
+            ("127.0.0.1", 7890, "socks5"),
+            ("127.0.0.1", 7891, "socks5"),   # Clash 独立 SOCKS5 端口
+            ("127.0.0.1", 7898, "http"),     # FlClash / Mihomo 备用端口
+            ("127.0.0.1", 10809, "http"),    # v2rayN 旧版 HTTP 端口
+            ("127.0.0.1", 2080, "socks5"),   # NekoBox / NekoRay / Sing-box
+            ("127.0.0.1", 2081, "http"),     # NekoBox HTTP
+            ("127.0.0.1", 12334, "http"),    # Hiddify 混合端口
+            ("127.0.0.1", 12334, "socks5"),
+            ("127.0.0.1", 2334, "http"),     # Hiddify 备用端口
+            ("127.0.0.1", 3067, "http"),     # Karing 混合端口
+            ("127.0.0.1", 6152, "http"),     # Surge macOS HTTP
+            ("127.0.0.1", 6153, "socks5"),   # Surge macOS SOCKS5
+            ("127.0.0.1", 20171, "http"),    # v2rayA Linux HTTP
+            ("127.0.0.1", 20170, "socks5"),  # v2rayA Linux SOCKS5
+            ("127.0.0.1", 1087, "http"),     # ShadowsocksX-NG macOS HTTP
+            ("127.0.0.1", 1086, "socks5"),   # ShadowsocksX-NG macOS SOCKS5
+            ("127.0.0.1", 1080, "socks5"),   # 通用 SOCKS5
+            ("127.0.0.1", 8118, "http"),     # Privoxy HTTP
+        ]
+        for h, p, pt in default_candidates:
+            _add_cand(h, p, pt)
+
+        # 快速 TCP 存活预筛选（避免对未监听端口重复做协议握手和超时等待）
+        open_ports_cache = {}
+        for host, port, p_type in candidates:
+            hp = (host, port)
+            if hp not in open_ports_cache:
+                try:
+                    s = socket.create_connection(hp, timeout=0.18)
+                    s.close()
+                    open_ports_cache[hp] = True
+                except Exception:
+                    open_ports_cache[hp] = False
+            if not open_ports_cache[hp]:
+                continue
+
+            try:
                 if p_type == "socks5":
+                    sock = socket.create_connection(hp, timeout=0.4)
                     try:
+                        sock.settimeout(0.4)
                         sock.sendall(b"\x05\x01\x00")
                         rep = sock.recv(2)
                         if len(rep) < 2 or rep[0] != 0x05 or rep[1] != 0x00:
-                            sock.close()
                             continue
-                    except Exception:
+                    finally:
                         sock.close()
-                        continue
-                sock.close()
 
-                # 测试 Google 真实连通性
                 test_res = self.test_proxy(host, port, p_type)
                 if test_res.get("success"):
                     lat = test_res.get("latency_ms", 0)
@@ -1302,7 +1368,7 @@ class OrbitApi:
             except Exception:
                 continue
 
-        return {"detected": False, "message": "未扫描到本机运行的可用代理服务 (请确认 v2rayN/Clash 等代理已开启)"}
+        return {"detected": False, "message": "未扫描到本机运行的可用代理服务 (请确认 Clash/v2rayN/NekoBox/Hiddify/Surge 等代理已开启)"}
 
     def export_accounts_data(self, format_type: str = "cockpit") -> dict:
         """导出账号池所有凭据为 JSON 格式 (支持 cockpit / cpa / full)"""

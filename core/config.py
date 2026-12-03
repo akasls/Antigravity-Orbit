@@ -436,16 +436,66 @@ def load_config() -> dict:
     return merged
 
 
+def normalize_proxy_settings(custom: dict) -> dict:
+    """规范化代理配置：清洗误填协议头/斜杠、兼容 IPv6、统一协议别名并同步 proxy_url"""
+    if not isinstance(custom, dict):
+        return custom
+    import urllib.parse
+
+    p_type = str(custom.get("proxy_type") or "socks5").strip().lower()
+    raw_host = str(custom.get("proxy_host") or "").strip()
+    raw_port = custom.get("proxy_port")
+    raw_url = str(custom.get("proxy_url") or "").strip()
+
+    parsed_from_str = None
+    if raw_host and "://" in raw_host:
+        parsed_from_str = raw_host
+    elif not raw_host and raw_url and "://" in raw_url:
+        parsed_from_str = raw_url
+
+    if parsed_from_str:
+        try:
+            u = urllib.parse.urlparse(parsed_from_str)
+            if u.scheme:
+                p_type = u.scheme.lower()
+            if u.hostname:
+                raw_host = u.hostname
+            if u.port:
+                raw_port = u.port
+        except Exception:
+            pass
+
+    if raw_host:
+        raw_host = raw_host.strip("[]/ ")
+    if p_type in ("socks", "socks5h"):
+        p_type = "socks5"
+    if p_type not in ("http", "https", "socks5", "socks4"):
+        p_type = "socks5"
+
+    try:
+        port_int = int(raw_port) if raw_port is not None and str(raw_port).strip() != "" else 0
+    except Exception:
+        port_int = 0
+
+    custom["proxy_type"] = p_type
+    if raw_host:
+        custom["proxy_host"] = raw_host
+    if port_int > 0:
+        custom["proxy_port"] = port_int
+    if custom.get("proxy_host") and custom.get("proxy_port"):
+        host_s = str(custom["proxy_host"]).strip()
+        host_fmt = f"[{host_s}]" if (":" in host_s and not host_s.startswith("[")) else host_s
+        custom["proxy_url"] = f"{p_type}://{host_fmt}:{int(custom['proxy_port'])}"
+    return custom
+
+
 def save_config(cfg: dict):
     # 自动保障 proxy_url 与别名格式完整
     allow_clear_channels = bool(cfg.pop("_allow_clear_channels", False))
     _sync_config_aliases(cfg)
     custom = cfg.get("customization", {})
-    if custom.get("proxy_host") and custom.get("proxy_port"):
-        p_type = (custom.get("proxy_type") or "http").lower()
-        p_host = custom.get("proxy_host")
-        p_port = custom.get("proxy_port")
-        custom["proxy_url"] = f"{p_type}://{p_host}:{p_port}"
+    if isinstance(custom, dict):
+        normalize_proxy_settings(custom)
 
     canonical_file = get_canonical_config_file()
 

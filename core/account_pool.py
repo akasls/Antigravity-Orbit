@@ -623,35 +623,58 @@ class AccountPoolManager:
     # Google API 网络交互与专属代理适配器
     # ------------------------------------------------------------------
     @staticmethod
-    def _get_proxy_url() -> Optional[str]:
-        """动态探测并获取当前系统最适合的代理地址 (支持 SOCKS5 / HTTP 自动回退)"""
+    def _probe_port_protocol(host: str, port: int, preferred_type: str = "socks5", timeout: float = 0.25) -> Optional[str]:
+        """快速探测端口连通性并识别协议类型（支持 IPv4/IPv6 与混合端口协议自识别）"""
         try:
-            from core.config import load_config
+            sock = socket.create_connection((host, int(port)), timeout=timeout)
+        except Exception:
+            return None
+        try:
+            sock.settimeout(timeout)
+            # 先验证是否响应 SOCKS5 握手（混合端口及纯 SOCKS5 均响应 \x05\x00）
+            if preferred_type in ("socks5", "socks5h"):
+                sock.sendall(b"\x05\x01\x00")
+                rep = sock.recv(2)
+                if len(rep) >= 2 and rep[0] == 0x05 and rep[1] == 0x00:
+                    return "socks5h"
+                # 端口开放但不响应 SOCKS5，自动降级为 HTTP 代理协议
+                return "http"
+            return "https" if preferred_type == "https" else "http"
+        except Exception:
+            return "http"
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    @classmethod
+    def _get_proxy_url(cls) -> Optional[str]:
+        """动态探测并获取当前系统最适合的代理地址 (跨设备支持 IPv4/IPv6 与 SOCKS5/HTTP 协议自识别回退)"""
+        try:
+            from core.config import load_config, normalize_proxy_settings
             cfg = load_config()
-            custom = cfg.get("customization", {})
+            custom = normalize_proxy_settings(dict(cfg.get("customization", {})))
             if custom.get("proxy_enabled"):
                 p_type = (custom.get("proxy_type") or "http").lower()
-                p_host = custom.get("proxy_host") or "127.0.0.1"
+                p_host = str(custom.get("proxy_host") or "127.0.0.1").strip()
                 p_port = int(custom.get("proxy_port") or 10808)
+                host_fmt = f"[{p_host}]" if (":" in p_host and not p_host.startswith("[")) else p_host
 
-                # 优先测试配置端口，若未开放则检测备用常用端口 (10808, 7890, 7897, 10809)
+                # 优先检测用户配置端口（保留用户协议偏好），失败再按主流代理客户端端口智能回退并探测协议
                 candidate_ports = [p_port]
-                for alt in [10808, 7890, 7897, 10809]:
+                for alt in (10808, 7897, 7890, 7891, 10809, 2080, 2081, 12334, 3067, 6152, 20171, 1080):
                     if alt not in candidate_ports:
                         candidate_ports.append(alt)
 
-                scheme = "socks5h" if p_type == "socks5" else p_type
-                for port in candidate_ports:
-                    try:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.settimeout(0.2)
-                        res = s.connect_ex((p_host, port))
-                        s.close()
-                        if res == 0:
-                            return f"{scheme}://{p_host}:{port}"
-                    except Exception:
-                        pass
-                return f"{scheme}://{p_host}:{p_port}"
+                for idx, port in enumerate(candidate_ports):
+                    pref = p_type if idx == 0 else ("socks5" if port in (1080, 7891, 2080) else p_type)
+                    detected_scheme = cls._probe_port_protocol(p_host, port, preferred_type=pref, timeout=0.22)
+                    if detected_scheme:
+                        return f"{detected_scheme}://{host_fmt}:{port}"
+
+                scheme = "socks5h" if p_type in ("socks5", "socks5h") else p_type
+                return f"{scheme}://{host_fmt}:{p_port}"
         except Exception:
             pass
         return None
