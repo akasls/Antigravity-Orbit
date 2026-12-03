@@ -3195,6 +3195,471 @@ console.log('OK_EMBED');
             finally:
                 lock.release()
 
+    def test_remote_ui_state_collapse_and_read_sync(self):
+        """测试远程端项目折叠状态与桌面端 app_storage.json 同步、冲突消解及跨端已读基线持久化"""
+        import os
+        import tempfile
+        import time
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_file = td_path / "config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+            app_storage = td_path / "app_storage.json"
+
+            # 1. 构造桌面端 app_storage.json：包含 UUID 形式与百分号编码 file:// URI 形式的折叠项
+            app_storage.write_text(
+                json.dumps({
+                    "sidebar_collapsed_sections": json.dumps([
+                        "proj-uuid-artex",
+                        "file:///d%3A/%E5%BC%80%E5%8F%91/ZenLink",
+                    ])
+                }),
+                encoding="utf-8",
+            )
+            fake_convs = [
+                {
+                    "id": "conv-1",
+                    "title": "Orbit Opt",
+                    "project_name": "Antigravity Orbit",
+                    "project_id": "proj-uuid-orbit",
+                    "workspace_path": "d:\\开发\\Antigravity Orbit",
+                    "is_running": True,
+                    "mtime": 1796200010,
+                },
+                {
+                    "id": "conv-2",
+                    "title": "ARTEX Audit",
+                    "project_name": "ARTEX",
+                    "project_id": "proj-uuid-artex",
+                    "workspace_path": "d:\\开发\\ARTEX",
+                    "is_running": False,
+                    "mtime": 1796200005,
+                },
+                {
+                    "id": "conv-3",
+                    "title": "ZenLink UI",
+                    "project_name": "ZenLink",
+                    "project_id": "",
+                    "workspace_path": "d:\\开发\\ZenLink",
+                    "is_running": False,
+                    "mtime": 1796199999,
+                },
+            ]
+
+            with patch("core.remote_control.get_canonical_config_file", return_value=cfg_file), \
+                 patch.object(RemoteController, "_get_antigravity_app_storage_path", return_value=app_storage), \
+                 patch.object(RemoteController, "list_conversations", return_value=fake_convs):
+                st0 = RemoteController.get_remote_ui_state(conversations=fake_convs)
+                self.assertTrue(st0["desktop_synced"])
+                self.assertEqual(set(st0["collapsed_projects"]), {"ARTEX", "ZenLink"})
+                self.assertEqual(st0["read_mtimes"], {})
+
+                # 2. 网页端将 ARTEX 展开、并将 Antigravity Orbit 折叠
+                res1 = RemoteController.update_remote_ui_state({"action": "toggle_project", "project_name": "ARTEX", "collapsed": False})
+                self.assertTrue(res1["success"])
+                res2 = RemoteController.update_remote_ui_state({"action": "toggle_project", "project_name": "Antigravity Orbit", "collapsed": True})
+                self.assertEqual(set(res2["collapsed_projects"]), {"Antigravity Orbit", "ZenLink"})
+
+                # 3. 桌面端写入了无关配置（mtime 更新，但 ARTEX/Orbit 折叠状态未变）-> 网页端覆盖应保持生效
+                future_ts = time.time() + 5.0
+                app_storage.write_text(
+                    json.dumps({
+                        "lastCreatedProjectId": "other",
+                        "sidebar_collapsed_sections": json.dumps([
+                            "proj-uuid-artex",
+                            "file:///d%3A/%E5%BC%80%E5%8F%91/ZenLink",
+                        ]),
+                    }),
+                    encoding="utf-8",
+                )
+                os.utime(app_storage, (future_ts, future_ts))
+                st1 = RemoteController.get_remote_ui_state(conversations=fake_convs)
+                self.assertEqual(set(st1["collapsed_projects"]), {"Antigravity Orbit", "ZenLink"})
+
+                # 4. 桌面端显式折叠 Antigravity Orbit 后，与桌面端一致的冗余 web override 应自动消解，
+                #    而桌面端新展开 ZenLink 且时间戳晚于 web 端时应以桌面端为准
+                future_ts2 = time.time() + 10.0
+                app_storage.write_text(
+                    json.dumps({
+                        "sidebar_collapsed_sections": json.dumps([
+                            "proj-uuid-orbit",
+                        ]),
+                    }),
+                    encoding="utf-8",
+                )
+                os.utime(app_storage, (future_ts2, future_ts2))
+                st2 = RemoteController.get_remote_ui_state(conversations=fake_convs)
+                # ARTEX 此前被 web 覆盖为 False 且桌面端新移除了它 (desktop_now=False)，两者归于一致；ZenLink 桌面端展开 -> False
+                self.assertEqual(set(st2["collapsed_projects"]), {"Antigravity Orbit"})
+
+                # 5. 测试单条与批量 mark_read 单调递增更新（旧时间戳不能回退新时间戳）
+                RemoteController.update_remote_ui_state({"action": "mark_read_batch", "read_mtimes": {"conv-2": 1796200005, "conv-3": 1796199999}})
+                RemoteController.update_remote_ui_state({"action": "mark_read", "conv_id": "conv-2", "mtime": 100})
+                st3 = RemoteController.get_remote_ui_state(conversations=fake_convs)
+                self.assertEqual(st3["read_mtimes"]["conv-2"], 1796200005)
+                self.assertEqual(st3["read_mtimes"]["conv-3"], 1796199999)
+
+    def test_remote_ui_state_http_endpoints(self):
+        """测试 /api/remote/conversations 与 GET/POST /api/remote/ui_state 接口鉴权、响应与静态前端标识"""
+        import socket
+        import tempfile
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        from core.remote_control import RemoteController, get_auth_manager
+        from core.utils import SingleInstanceLock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_file = td_path / "config.json"
+            cfg_file.write_text(
+                json.dumps({"customization": {"remote_access_enabled": True, "remote_access_password": "secret-pw"}}),
+                encoding="utf-8",
+            )
+            app_storage = td_path / "app_storage.json"
+            app_storage.write_text(
+                json.dumps({"sidebar_collapsed_sections": json.dumps(["pid-collapsed"])}),
+                encoding="utf-8",
+            )
+
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+
+            mock_convs = [
+                {
+                    "id": "cid-a",
+                    "title": "Task A",
+                    "project_name": "ProjCollapsed",
+                    "project_id": "pid-collapsed",
+                    "workspace_path": "",
+                    "is_running": False,
+                    "mtime": 1796200100,
+                }
+            ]
+            cfg_obj = {"customization": {"remote_access_enabled": True, "remote_access_password": "secret-pw"}}
+            lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+            self.assertTrue(lock.acquire())
+            try:
+                with patch("core.config.load_config", return_value=cfg_obj), \
+                     patch("core.remote_control.get_canonical_config_file", return_value=cfg_file), \
+                     patch.object(RemoteController, "_get_antigravity_app_storage_path", return_value=app_storage), \
+                     patch.object(RemoteController, "list_conversations", return_value=mock_convs):
+                    # 未携带凭证访问 /api/remote/ui_state 应被拦截返回 401
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/remote/ui_state", timeout=3)
+                    self.assertEqual(ctx_401.exception.code, 401)
+
+                    tok = get_auth_manager().issue_session_token("secret-pw")
+                    headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+
+                    req_conv = urllib.request.Request(f"http://127.0.0.1:{port}/api/remote/conversations", headers=headers)
+                    res_conv = json.loads(urllib.request.urlopen(req_conv, timeout=3).read().decode("utf-8"))
+                    self.assertTrue(res_conv["success"])
+                    self.assertEqual(res_conv["collapsed_projects"], ["ProjCollapsed"])
+                    self.assertIsInstance(res_conv["read_mtimes"], dict)
+
+                    req_post = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/remote/ui_state",
+                        data=json.dumps({"action": "mark_read_batch", "read_mtimes": {"cid-a": 1796200100}}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    res_post = json.loads(urllib.request.urlopen(req_post, timeout=3).read().decode("utf-8"))
+                    self.assertTrue(res_post["success"])
+                    self.assertEqual(res_post["read_mtimes"].get("cid-a"), 1796200100)
+            finally:
+                lock.release()
+
+        remote_js = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        remote_html = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        remote_css = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("readBaselineSeeded", remote_js)
+        self.assertIn("COLLAPSED_KEY", remote_js)
+        self.assertIn("/api/remote/ui_state", remote_js)
+        self.assertIn("mark_read_batch", remote_js)
+        self.assertIn("toggle_project", remote_js)
+        self.assertNotIn("btn-export-conv-md", remote_html)
+        self.assertNotIn("btn-export-conv-md", remote_js)
+        self.assertIn('data-ctx="export"', remote_html)
+        self.assertNotIn(".remote-usage-models { display: flex; flex-direction: column; gap: 6px; max-height:", remote_css)
+
+    def test_remote_queued_messaging_and_ls_fallback(self):
+        """测试远程控制网页端在任务进行中发送消息的原生排队、Orbit 兜底 FIFO 队列、删除与立即发送接口"""
+        import socket
+        import tempfile
+        import urllib.request
+        from unittest.mock import patch
+        from core.remote_control import RemoteController, get_auth_manager
+        from core.utils import SingleInstanceLock
+
+        with RemoteController._queue_lock:
+            RemoteController._pending_send_queue.clear()
+
+        try:
+            # 1. 原生 language_server 运行中排队（WHEN_IDLE + GetCascadeTrajectorySteps QUEUED 提取 + Delete + SendAll）
+            rpc_calls = []
+            ls_queued_steps = []
+
+            def fake_ls_native(method, payload, timeout=2.0):
+                rpc_calls.append((method, payload))
+                if method.endswith("GetAllCascadeTrajectories"):
+                    return 200, {"trajectorySummaries": {"c-run": {"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 5}}}, ""
+                if method.endswith("GetCascadeTrajectorySteps"):
+                    return 200, {"steps": list(ls_queued_steps)}, ""
+                if method.endswith("SendUserCascadeMessage"):
+                    self.assertEqual(payload.get("deliveryStrategy"), "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE")
+                    txt = payload["items"][0]["text"]
+                    ls_queued_steps.append({
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_QUEUED",
+                        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 5}, "createdAt": "2026-12-03T03:30:00Z"},
+                        "userInput": {"items": [{"text": txt}]},
+                    })
+                    return 200, {}, ""
+                if method.endswith("DeleteQueuedUserInputStep"):
+                    ls_queued_steps[:] = [s for s in ls_queued_steps if s["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] != payload.get("stepIndex")]
+                    return 200, {}, ""
+                if method.endswith("SendAllQueuedMessages"):
+                    ls_queued_steps.clear()
+                    return 200, {}, ""
+                return 404, None, "unknown"
+
+            with tempfile.TemporaryDirectory() as td:
+                fake_brain = Path(td) / "brain"
+                log_dir = fake_brain / "c-run" / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                (log_dir / "transcript.jsonl").write_text(
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER", "content": "初始任务"}) + "\n",
+                    encoding="utf-8",
+                )
+                with patch("core.remote_control.BRAIN_DIR", fake_brain), \
+                     patch.object(RemoteController, "_call_ls_rpc", side_effect=fake_ls_native):
+                    res_send = RemoteController.send_message("排队测试消息", conv_id="c-run")
+                    self.assertTrue(res_send["success"])
+                    self.assertTrue(res_send["queued"])
+                    self.assertEqual(res_send["queue_source"], "ls")
+                    self.assertEqual(len(res_send["queued_messages"]), 1)
+                    self.assertEqual(res_send["queued_messages"][0]["text"], "排队测试消息")
+
+                    msg_res = RemoteController.get_conversation_messages("c-run")
+                    self.assertTrue(msg_res["is_running"])
+                    self.assertEqual(len(msg_res["queued_messages"]), 1)
+
+                    del_res = RemoteController.delete_queued_message("c-run", queue_id="ls:5")
+                    self.assertTrue(del_res["success"])
+                    self.assertEqual(del_res["queued_messages"], [])
+
+                    # 再次排队并触发 SendAllQueuedMessages
+                    RemoteController.send_message("插队消息", conv_id="c-run")
+                    flush_res = RemoteController.flush_queued_messages("c-run")
+                    self.assertTrue(flush_res["success"])
+                    self.assertTrue(any(m.endswith("SendAllQueuedMessages") for m, _ in rpc_calls))
+
+            # 2. Orbit 兜底队列：当 LS 运行中拒绝直发 (HTTP 400 busy)，自动入队按 FIFO 保持顺序，空闲后可投递
+            ls_state = {"running": True}
+            sent_texts = []
+
+            def fake_ls_busy(method, payload, timeout=2.0):
+                if method.endswith("GetAllCascadeTrajectories"):
+                    st = "CASCADE_RUN_STATUS_RUNNING" if ls_state["running"] else "CASCADE_RUN_STATUS_IDLE"
+                    return 200, {"trajectorySummaries": {
+                        "c-busy": {"status": st, "stepCount": 3},
+                        "c-http": {"status": st, "stepCount": 3},
+                    }}, ""
+                if method.endswith("GetCascadeTrajectorySteps"):
+                    return 200, {"steps": []}, ""
+                if method.endswith("SendUserCascadeMessage"):
+                    if ls_state["running"]:
+                        return 400, None, "cascade is busy"
+                    sent_texts.append(payload["items"][0]["text"])
+                    return 200, {}, ""
+                return 404, None, "unknown"
+
+            with patch.object(RemoteController, "_call_ls_rpc", side_effect=fake_ls_busy), \
+                 patch.object(RemoteController, "_ensure_queue_worker"):
+                r1 = RemoteController.send_message("排队一", conv_id="c-busy")
+                r2 = RemoteController.send_message("排队二", conv_id="c-busy")
+                self.assertTrue(r1["success"] and r1["queued"] and r1["queue_source"] == "orbit")
+                self.assertTrue(r2["success"] and r2["queued"] and r2["queue_source"] == "orbit")
+                self.assertEqual([x["text"] for x in r2["queued_messages"]], ["排队一", "排队二"])
+
+                # 删除第一条后，剩余仅「排队二」
+                d1 = RemoteController.delete_queued_message("c-busy", queue_id=r1["queued_messages"][0]["id"])
+                self.assertTrue(d1["success"])
+                self.assertEqual([x["text"] for x in d1["queued_messages"]], ["排队二"])
+
+                # 任务变为空闲，触发 flush，自动发送「排队二」
+                ls_state["running"] = False
+                fl = RemoteController.flush_queued_messages("c-busy")
+                self.assertTrue(fl["success"])
+                self.assertEqual(sent_texts, ["排队二"])
+                self.assertEqual(fl["queued_messages"], [])
+
+            # 3. 验证 /api/remote/queue/delete 与 /api/remote/queue/send_all HTTP 路由与前端资产
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                cfg_file = td_path / "config.json"
+                cfg_obj = {"customization": {"remote_access_enabled": True, "remote_access_password": "pw-q"}}
+                cfg_file.write_text(json.dumps(cfg_obj), encoding="utf-8")
+
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+                s.close()
+
+                lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+                self.assertTrue(lock.acquire())
+                try:
+                    with patch("core.config.load_config", return_value=cfg_obj), \
+                         patch("core.remote_control.get_canonical_config_file", return_value=cfg_file), \
+                         patch.object(RemoteController, "_call_ls_rpc", side_effect=fake_ls_busy), \
+                         patch.object(RemoteController, "_ensure_queue_worker"):
+                        ls_state["running"] = True
+                        tok = get_auth_manager().issue_session_token("pw-q")
+                        headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+
+                        req_s = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/remote/send",
+                            data=json.dumps({"text": "HTTP排队测试", "conv_id": "c-http"}).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        res_s = json.loads(urllib.request.urlopen(req_s, timeout=3).read().decode("utf-8"))
+                        self.assertTrue(res_s["success"] and res_s["queued"])
+                        qid = res_s["queued_messages"][0]["id"]
+
+                        req_d = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/remote/queue/delete",
+                            data=json.dumps({"conv_id": "c-http", "queue_id": qid}).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        res_d = json.loads(urllib.request.urlopen(req_d, timeout=3).read().decode("utf-8"))
+                        self.assertTrue(res_d["success"])
+                        self.assertEqual(res_d["queued_messages"], [])
+                finally:
+                    lock.release()
+        finally:
+            with RemoteController._queue_lock:
+                RemoteController._pending_send_queue.clear()
+
+        remote_js = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        remote_html = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("queued-panel", remote_html)
+        self.assertIn("renderQueuedPanel", remote_js)
+        self.assertIn("/api/remote/queue/delete", remote_js)
+        self.assertIn("/api/remote/queue/send_all", remote_js)
+
+    def test_remote_perf_cache_live_progress_and_durable_queue(self):
+        """测试 transcript 增量偏移缓存、轨迹摘要短缓存、实时运行步骤文案、Orbit 排队持久化与前端省电/断连/滚动标识"""
+        import tempfile
+        import time
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+
+        with RemoteController._transcript_cache_lock:
+            RemoteController._transcript_cache.clear()
+        RemoteController._invalidate_trajectory_cache()
+        with RemoteController._queue_lock:
+            RemoteController._pending_send_queue.clear()
+            RemoteController._queue_loaded_path = ""
+
+        try:
+            # 1. transcript.jsonl 增量偏移缓存 + 截断重置测试
+            with tempfile.TemporaryDirectory() as td:
+                fake_brain = Path(td) / "brain"
+                cfg_file = Path(td) / "config.json"
+                cfg_file.write_text("{}", encoding="utf-8")
+                log_dir = fake_brain / "c-cache" / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                t_path = log_dir / "transcript.jsonl"
+                t_path.write_text(
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER", "content": "问题一"}) + "\n"
+                    + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "回答一"}) + "\n",
+                    encoding="utf-8",
+                )
+
+                traj_calls = []
+
+                def fake_ls_progress(method, payload, timeout=2.0):
+                    if method.endswith("GetAllCascadeTrajectories"):
+                        traj_calls.append(1)
+                        return 200, {"trajectorySummaries": {"c-cache": {"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 10}}}, ""
+                    if method.endswith("GetCascadeTrajectorySteps"):
+                        return 200, {"steps": [
+                            {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING"},
+                        ]}, ""
+                    return 404, None, "unknown"
+
+                with patch("core.remote_control.BRAIN_DIR", fake_brain), \
+                     patch("core.remote_control.get_canonical_config_file", return_value=cfg_file), \
+                     patch.object(RemoteController, "_call_ls_rpc", side_effect=fake_ls_progress):
+                    r0 = RemoteController.get_conversation_messages("c-cache")
+                    self.assertTrue(r0["success"] and r0["is_running"])
+                    self.assertEqual(len(r0["messages"]), 2)
+                    self.assertEqual(r0["running_status_text"], "正在执行终端命令...")
+                    self.assertEqual(len(traj_calls), 1)
+
+                    # 二次同文件无变化命中轨迹 TTL 缓存，不重复调用 GetAllCascadeTrajectories
+                    r1 = RemoteController.get_conversation_messages("c-cache", after_step=1)
+                    self.assertEqual(r1["messages"], [])
+                    self.assertEqual(len(traj_calls), 1)
+
+                    # 追加新行 -> 增量 seek 解析仅追加步骤 2
+                    with open(t_path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "新增回答二"}) + "\n")
+                    r2 = RemoteController.get_conversation_messages("c-cache", after_step=1)
+                    self.assertEqual(len(r2["messages"]), 1)
+                    self.assertEqual(r2["messages"][0]["text"], "新增回答二")
+
+                    # 文件被截断重写 -> 自动清空旧缓存全量重解析
+                    t_path.write_text(
+                        json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER", "content": "全新会话"}) + "\n",
+                        encoding="utf-8",
+                    )
+                    r3 = RemoteController.get_conversation_messages("c-cache")
+                    self.assertEqual(len(r3["messages"]), 1)
+                    self.assertEqual(r3["messages"][0]["text"], "全新会话")
+
+                # 2. 验证多种步骤文案映射
+                self.assertEqual(RemoteController._format_running_step_status([{"type": "CORTEX_STEP_TYPE_EDIT_FILE", "status": "CORTEX_STEP_STATUS_RUNNING"}]), "正在编写与修改代码...")
+                self.assertEqual(RemoteController._format_running_step_status([{"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_RUNNING"}]), "正在阅读文件...")
+                self.assertEqual(RemoteController._format_running_step_status([{"type": "CORTEX_STEP_TYPE_INVOKE_SUBAGENT", "status": "CORTEX_STEP_STATUS_RUNNING"}]), "正在运行子代理...")
+
+                # 3. Orbit 兜底队列持久化与重启恢复测试
+                with patch("core.remote_control.get_canonical_config_file", return_value=cfg_file), \
+                     patch.object(RemoteController, "_ensure_queue_worker"), \
+                     patch.object(RemoteController, "_call_ls_rpc", return_value=(400, None, "busy")):
+                    RemoteController._enqueue_local_message("c-persist", "重启不丢排队", {"cascadeId": "c-persist", "items": [{"text": "重启不丢排队"}]})
+                    # 模拟进程重启清空内存队列与加载标记
+                    with RemoteController._queue_lock:
+                        RemoteController._pending_send_queue.clear()
+                        RemoteController._queue_loaded_path = ""
+                    restored = RemoteController.list_queued_messages("c-persist", ls_queued=[])
+                    self.assertEqual(len(restored), 1)
+                    self.assertEqual(restored[0]["text"], "重启不丢排队")
+                    self.assertEqual(restored[0]["source"], "orbit")
+        finally:
+            with RemoteController._transcript_cache_lock:
+                RemoteController._transcript_cache.clear()
+            RemoteController._invalidate_trajectory_cache()
+            with RemoteController._queue_lock:
+                RemoteController._pending_send_queue.clear()
+                RemoteController._queue_loaded_path = ""
+
+        remote_js = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        remote_html = (Path(__file__).resolve().parent.parent / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("visibilitychange", remote_js)
+        self.assertIn("MODEL_KEY", remote_js)
+        self.assertIn("running_status_text", remote_js)
+        self.assertIn("btn-scroll-bottom", remote_html)
+        self.assertIn("offline-banner", remote_html)
+
 if __name__ == "__main__":
     unittest.main()
 

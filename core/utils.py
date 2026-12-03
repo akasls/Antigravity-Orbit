@@ -231,7 +231,14 @@ class SingleInstanceLock:
                                 return
                             if req_path == "/api/remote/conversations":
                                 only_arch = (qs.get("archived") or [""])[0].strip().lower() in ("1", "true", "yes")
-                                self._send_json(200, {"success": True, "conversations": RemoteController.list_conversations(limit=40, only_archived=only_arch)})
+                                convs = RemoteController.list_conversations(limit=40, only_archived=only_arch)
+                                payload = {"success": True, "conversations": convs}
+                                if not only_arch:
+                                    payload.update(RemoteController.get_remote_ui_state(conversations=convs))
+                                self._send_json(200, payload)
+                                return
+                            if req_path == "/api/remote/ui_state":
+                                self._send_json(200, {"success": True, **RemoteController.get_remote_ui_state()})
                                 return
                             if req_path == "/api/remote/models":
                                 self._send_json(200, RemoteController.list_models())
@@ -483,6 +490,22 @@ class SingleInstanceLock:
                                     return
                                 if req_path == "/api/remote/delete_conversation":
                                     res = RemoteController.delete_conversation(conv_id=req_json.get("conv_id", ""))
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/ui_state":
+                                    res = RemoteController.update_remote_ui_state(req_json)
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/queue/delete":
+                                    res = RemoteController.delete_queued_message(
+                                        conv_id=req_json.get("conv_id", ""),
+                                        queue_id=req_json.get("queue_id", ""),
+                                        step_index=req_json.get("step_index"),
+                                    )
+                                    self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/queue/send_all":
+                                    res = RemoteController.flush_queued_messages(conv_id=req_json.get("conv_id", ""))
                                     self._send_json(200, res)
                                     return
                                 self._send_json(404, {"success": False, "message": "未知远程接口"})

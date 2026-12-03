@@ -579,6 +579,273 @@ class RemoteController:
     _ls_cache_lock = threading.Lock()
     _ls_cache_ts: float = 0.0
     _ls_cache_info: Optional[Dict[str, Any]] = None
+    _ui_state_lock = threading.Lock()
+    _queue_lock = threading.Lock()
+    _queue_cond = threading.Condition(_queue_lock)
+    _pending_send_queue: Dict[str, List[Dict[str, Any]]] = {}
+    _queue_worker_started: bool = False
+    _queue_loaded_path: str = ""
+    _traj_sum_cache_lock = threading.Lock()
+    _traj_sum_cache_ts: float = 0.0
+    _traj_sum_cache_data: Optional[Dict[str, Any]] = None
+    _transcript_cache_lock = threading.Lock()
+    _transcript_cache: Dict[str, Dict[str, Any]] = {}
+    _TRANSCRIPT_CACHE_MAX = 16
+
+    @staticmethod
+    def _get_antigravity_app_storage_path() -> Optional[Path]:
+        """定位 Antigravity 桌面端 app_storage.json（跨平台）"""
+        candidates: List[Path] = []
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                candidates.append(Path(appdata) / "Antigravity" / "app_storage.json")
+            candidates.append(Path.home() / "AppData" / "Roaming" / "Antigravity" / "app_storage.json")
+        elif sys_name == "darwin":
+            candidates.append(Path.home() / "Library" / "Application Support" / "Antigravity" / "app_storage.json")
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            if xdg:
+                candidates.append(Path(xdg) / "Antigravity" / "app_storage.json")
+            candidates.append(Path.home() / ".config" / "Antigravity" / "app_storage.json")
+        for p in candidates:
+            try:
+                if p.exists() and p.is_file():
+                    return p
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _normalize_section_token(raw: str) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            return ""
+        if val.lower().startswith("file://"):
+            unq = urllib.parse.unquote(val)
+            if unq.lower().startswith("file:///"):
+                local_path = unq[8:] if (os.name == "nt" and len(unq) > 9 and unq[9] == ":") else unq[7:]
+            else:
+                local_path = unq[7:] if len(unq) > 7 else ""
+            if local_path:
+                return "uri:" + os.path.normcase(os.path.normpath(local_path))
+        return "raw:" + val.lower()
+
+    @classmethod
+    def _read_desktop_collapsed_sections(cls) -> Tuple[set, float]:
+        """读取桌面端 Antigravity 的项目折叠集合及 app_storage.json 更新时间"""
+        tokens = set()
+        mtime = 0.0
+        p = cls._get_antigravity_app_storage_path()
+        if not p:
+            return tokens, mtime
+        try:
+            mtime = float(p.stat().st_mtime)
+            raw_obj = json.loads(p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if not isinstance(raw_obj, dict):
+                return tokens, mtime
+            sec = raw_obj.get("sidebar_collapsed_sections")
+            if isinstance(sec, str):
+                sec = json.loads(sec) if sec.strip() else []
+            if isinstance(sec, list):
+                for item in sec:
+                    tok = cls._normalize_section_token(str(item or ""))
+                    if tok:
+                        tokens.add(tok)
+        except Exception:
+            pass
+        return tokens, mtime
+
+    @staticmethod
+    def _is_project_collapsed_in_desktop(
+        proj_name: str,
+        project_ids: set,
+        ws_paths: set,
+        desktop_tokens: set,
+    ) -> bool:
+        if not desktop_tokens:
+            return False
+        for pid in project_ids:
+            if pid and f"raw:{pid.strip().lower()}" in desktop_tokens:
+                return True
+        for ws in ws_paths:
+            if ws:
+                norm_ws = "uri:" + os.path.normcase(os.path.normpath(ws))
+                if norm_ws in desktop_tokens:
+                    return True
+        clean_name = str(proj_name or "").strip().lower()
+        if clean_name and f"raw:{clean_name}" in desktop_tokens:
+            return True
+        return False
+
+    @staticmethod
+    def _get_remote_ui_state_file() -> Path:
+        return get_canonical_config_file().parent / ".remote_ui_state.json"
+
+    @classmethod
+    def _load_ui_state_unlocked(cls) -> Dict[str, Any]:
+        p = cls._get_remote_ui_state_file()
+        try:
+            if p.exists():
+                data = json.loads(p.read_text(encoding="utf-8", errors="ignore") or "{}")
+                if isinstance(data, dict):
+                    return {
+                        "project_overrides": data.get("project_overrides") if isinstance(data.get("project_overrides"), dict) else {},
+                        "read_mtimes": data.get("read_mtimes") if isinstance(data.get("read_mtimes"), dict) else {},
+                        "pending_send_queue": data.get("pending_send_queue") if isinstance(data.get("pending_send_queue"), dict) else {},
+                    }
+        except Exception:
+            pass
+        return {"project_overrides": {}, "read_mtimes": {}, "pending_send_queue": {}}
+
+    @classmethod
+    def _save_ui_state_unlocked(cls, state_data: Dict[str, Any]) -> None:
+        p = cls._get_remote_ui_state_file()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            rm = state_data.get("read_mtimes") or {}
+            if isinstance(rm, dict) and len(rm) > 600:
+                sorted_items = sorted(rm.items(), key=lambda kv: int(kv[1] or 0), reverse=True)[:500]
+                state_data["read_mtimes"] = dict(sorted_items)
+            tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}.tmp")
+            tmp.write_text(json.dumps(state_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(p))
+        except Exception:
+            pass
+
+    @classmethod
+    def _group_project_meta(cls, conversations: List[Dict[str, Any]]) -> Dict[str, Tuple[set, set]]:
+        grouped: Dict[str, Tuple[set, set]] = {}
+        for c in conversations:
+            if not isinstance(c, dict):
+                continue
+            pname = str(c.get("project_name") or "默认工程").strip() or "默认工程"
+            if pname not in grouped:
+                grouped[pname] = (set(), set())
+            pid = str(c.get("project_id") or "").strip()
+            ws = str(c.get("workspace_path") or "").strip()
+            if pid:
+                grouped[pname][0].add(pid)
+            if ws:
+                grouped[pname][1].add(ws)
+        return grouped
+
+    @classmethod
+    def get_remote_ui_state(cls, conversations: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """聚合 Antigravity 桌面端项目折叠状态、网页端覆盖记录与跨端已读时间戳"""
+        convs = conversations if conversations is not None else cls.list_conversations(limit=40)
+        grouped = cls._group_project_meta(convs)
+        desktop_tokens, app_mtime = cls._read_desktop_collapsed_sections()
+
+        with cls._ui_state_lock:
+            ui_state = cls._load_ui_state_unlocked()
+            overrides = ui_state.get("project_overrides", {})
+            read_mtimes = ui_state.get("read_mtimes", {})
+            dirty = False
+
+            collapsed_projects: List[str] = []
+            seen_names = set(grouped.keys()) | set(overrides.keys())
+            for pname in sorted(seen_names):
+                pids, wps = grouped.get(pname, (set(), set()))
+                desktop_now = cls._is_project_collapsed_in_desktop(pname, pids, wps, desktop_tokens)
+                ov = overrides.get(pname)
+                if isinstance(ov, dict):
+                    ov_ts = float(ov.get("ts") or 0.0)
+                    prev_desk = bool(ov.get("desktop_collapsed", False))
+                    if app_mtime > ov_ts and desktop_now != prev_desk:
+                        # 桌面端在网页端之后显式切换了该项目折叠状态 -> 以桌面端最新状态为准
+                        overrides.pop(pname, None)
+                        dirty = True
+                        eff_collapsed = desktop_now
+                    else:
+                        eff_collapsed = bool(ov.get("collapsed", desktop_now))
+                else:
+                    eff_collapsed = desktop_now
+
+                if eff_collapsed:
+                    collapsed_projects.append(pname)
+
+            if dirty:
+                ui_state["project_overrides"] = overrides
+                cls._save_ui_state_unlocked(ui_state)
+
+            clean_read = {}
+            for k, v in read_mtimes.items():
+                try:
+                    clean_read[str(k)] = int(v or 0)
+                except Exception:
+                    continue
+
+            return {
+                "collapsed_projects": collapsed_projects,
+                "read_mtimes": clean_read,
+                "desktop_synced": bool(app_mtime > 0),
+            }
+
+    @classmethod
+    def update_remote_ui_state(cls, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """更新远程网页端项目折叠状态或已读基线并持久化至服务端"""
+        if not isinstance(payload, dict):
+            return {"success": False, "message": "无效请求体"}
+        action = str(payload.get("action") or "").strip().lower()
+        convs = cls.list_conversations(limit=40)
+        grouped = cls._group_project_meta(convs)
+        desktop_tokens, _ = cls._read_desktop_collapsed_sections()
+
+        with cls._ui_state_lock:
+            ui_state = cls._load_ui_state_unlocked()
+            overrides = ui_state.setdefault("project_overrides", {})
+            read_mtimes = ui_state.setdefault("read_mtimes", {})
+            changed = False
+
+            if action == "toggle_project":
+                pname = str(payload.get("project_name") or "").strip()
+                if pname:
+                    collapsed = bool(payload.get("collapsed"))
+                    pids, wps = grouped.get(pname, (set(), set()))
+                    desktop_now = cls._is_project_collapsed_in_desktop(pname, pids, wps, desktop_tokens)
+                    if collapsed == desktop_now:
+                        if pname in overrides:
+                            overrides.pop(pname, None)
+                            changed = True
+                    else:
+                        overrides[pname] = {
+                            "collapsed": collapsed,
+                            "ts": time.time(),
+                            "desktop_collapsed": desktop_now,
+                        }
+                        changed = True
+            elif action == "mark_read":
+                cid = str(payload.get("conv_id") or "").strip()
+                try:
+                    mt = max(0, int(payload.get("mtime") or 0))
+                except Exception:
+                    mt = 0
+                if cid and mt > int(read_mtimes.get(cid) or 0):
+                    read_mtimes[cid] = mt
+                    changed = True
+            elif action == "mark_read_batch":
+                items = payload.get("read_mtimes")
+                if isinstance(items, dict):
+                    for cid_raw, mt_raw in items.items():
+                        cid = str(cid_raw or "").strip()
+                        if not cid:
+                            continue
+                        try:
+                            mt = max(0, int(mt_raw or 0))
+                        except Exception:
+                            continue
+                        if mt > int(read_mtimes.get(cid) or 0):
+                            read_mtimes[cid] = mt
+                            changed = True
+            else:
+                return {"success": False, "message": f"未知 action: {action}"}
+
+            if changed:
+                cls._save_ui_state_unlocked(ui_state)
+
+        return {"success": True, **cls.get_remote_ui_state(conversations=convs)}
 
     @classmethod
     def _get_cached_ls_info(cls, ttl_sec: float = 30.0) -> Optional[Dict[str, Any]]:
@@ -766,7 +1033,7 @@ class RemoteController:
             cur = con.cursor()
             try:
                 cur.execute(
-                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name "
+                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name, project_id "
                     "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
                     (max(1, min(200, int(limit) * 3)),),
                 )
@@ -786,12 +1053,13 @@ class RemoteController:
         result = []
         for row in rows:
             if has_hierarchy:
-                conv_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_id, depth, agent_name = row
+                conv_id, title, status, not_fully_idle, workspace_uris, updated_at, parent_id, depth, agent_name, row_proj_id = row
                 if (parent_id and str(parent_id).strip()) or int(depth or 0) > 0 or (agent_name and str(agent_name).strip()):
                     continue
             else:
                 conv_id, title, status, not_fully_idle, workspace_uris = row
                 updated_at = ""
+                row_proj_id = ""
 
             clean_title = (title or "").strip()
             # 无标题的通常是浏览器/工具子代理会话，跳过
@@ -810,7 +1078,7 @@ class RemoteController:
                 "id": str(conv_id),
                 "title": clean_title,
                 "project_name": proj_name or "默认工程",
-                "project_id": "",
+                "project_id": str(row_proj_id or ""),
                 "workspace_path": ws_path,
                 "status": "running" if is_running else "idle",
                 "is_running": is_running,
@@ -823,6 +1091,195 @@ class RemoteController:
         result.sort(key=lambda x: (1 if x["is_running"] else 0, x["mtime"]), reverse=True)
         return result
 
+    @staticmethod
+    def _parse_transcript_line(raw_line: str) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        raw = raw_line.strip()
+        if not raw:
+            return None, None, None
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None, None, None
+        if not isinstance(obj, dict):
+            return None, None, None
+        s_idx = obj.get("step_index")
+        if s_idx is None:
+            return None, None, None
+        try:
+            s_idx = int(s_idx)
+        except Exception:
+            return None, None, None
+
+        src = obj.get("source") or ""
+        mtype = obj.get("type") or ""
+        content = (obj.get("content") or "").strip()
+        status = obj.get("status") or ""
+
+        role = ""
+        if src == "USER" or mtype == "USER_INPUT":
+            m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
+            if m_req:
+                content = m_req.group(1).strip()
+            else:
+                content = re.sub(
+                    r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>",
+                    "",
+                    content,
+                ).strip()
+            if not content or content.startswith("The following is a <SYSTEM_MESSAGE>"):
+                return s_idx, obj, None
+            role = "user"
+        elif status == "ERROR" or mtype == "ERROR_MESSAGE":
+            if not content:
+                return s_idx, obj, None
+            role = "error"
+        elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
+            content = re.sub(r"<thought>[\s\S]*?</thought>", "", content).strip()
+            content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content)
+            content = re.sub(r"!\[[^\]]*\]\(file:///[^)]+\)", "", content).strip()
+            if not content:
+                return s_idx, obj, None
+            role = "assistant"
+        else:
+            return s_idx, obj, None
+
+        return s_idx, obj, {
+            "step": s_idx,
+            "role": role,
+            "text": content[:8000],
+            "created_at": obj.get("created_at") or "",
+        }
+
+    @staticmethod
+    def _extract_pending_prompt(last_raw_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not isinstance(last_raw_obj, dict):
+            return None
+        tcs = last_raw_obj.get("tool_calls") or []
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            tc_name = tc.get("name") or ""
+            tc_args = tc.get("args") or {}
+            if tc_name == "ask_question" and isinstance(tc_args, dict):
+                raw_q = tc_args.get("questions")
+                try:
+                    q_list = json.loads(raw_q) if isinstance(raw_q, str) else raw_q
+                    if isinstance(q_list, list) and q_list:
+                        q0 = q_list[0] if isinstance(q_list[0], dict) else {}
+                        opts = [str(o) for o in (q0.get("options") or []) if o]
+                        return {
+                            "type": "ask_question",
+                            "question": str(q0.get("question") or "请选择一项继续"),
+                            "options": opts[:8],
+                        }
+                except Exception:
+                    pass
+            elif tc_name in ("write_file", "edit_file") and isinstance(tc_args, dict):
+                args_s = json.dumps(tc_args, ensure_ascii=False)
+                if '"RequestFeedback": true' in args_s or '"RequestFeedback":true' in args_s:
+                    return {
+                        "type": "feedback",
+                        "question": "已生成待确认方案，是否继续执行？",
+                        "options": ["继续执行", "需要调整"],
+                    }
+        return None
+
+    @classmethod
+    def _load_transcript_cached(cls, cid: str, t_path: Path) -> Tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
+        """按 (path, mtime_ns, size) 缓存并用字节偏移增量解析 transcript.jsonl，避免 2.2s 轮询全量重读"""
+        st = t_path.stat()
+        path_str = str(t_path)
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+
+        with cls._transcript_cache_lock:
+            entry = cls._transcript_cache.get(cid)
+            if (
+                entry
+                and entry["path"] == path_str
+                and entry["mtime_ns"] == mtime_ns
+                and entry["size"] == size
+            ):
+                entry["ts"] = time.time()
+                return list(entry["all_msgs"]), int(entry["max_step"]), entry["pending_prompt"]
+
+            # 增量追加场景：同一文件体积增大且已有合法偏移，仅 seek 读新增完整行
+            can_inc = (
+                entry is not None
+                and entry["path"] == path_str
+                and size > entry["size"]
+                and 0 <= entry["offset"] <= size
+            )
+            if can_inc:
+                all_msgs = list(entry["all_msgs"])
+                max_step = int(entry["max_step"])
+                last_raw_obj = entry["last_raw_obj"]
+                start_off = int(entry["offset"])
+            else:
+                all_msgs = []
+                max_step = -1
+                last_raw_obj = None
+                start_off = 0
+
+        with open(t_path, "rb") as f:
+            if start_off > 0:
+                f.seek(start_off)
+            chunk = f.read()
+
+        if chunk:
+            last_nl = chunk.rfind(b"\n")
+            if last_nl >= 0:
+                complete_bytes = chunk[: last_nl + 1]
+                new_offset = start_off + last_nl + 1
+                trailing_bytes = chunk[last_nl + 1 :]
+            else:
+                complete_bytes = b""
+                new_offset = start_off
+                trailing_bytes = chunk
+
+            if complete_bytes:
+                for line_str in complete_bytes.decode("utf-8", errors="replace").splitlines():
+                    s_idx, obj, parsed_msg = cls._parse_transcript_line(line_str)
+                    if s_idx is not None:
+                        last_raw_obj = obj
+                        if s_idx > max_step:
+                            max_step = s_idx
+                        if parsed_msg is not None:
+                            all_msgs.append(parsed_msg)
+
+            # 兼容文件末尾无换行符的完整 JSON 行（不推进 offset，避免后续写入半行错位）
+            if trailing_bytes.strip():
+                s_idx, obj, parsed_msg = cls._parse_transcript_line(trailing_bytes.decode("utf-8", errors="replace"))
+                if s_idx is not None:
+                    last_raw_obj = obj
+                    if s_idx > max_step:
+                        max_step = s_idx
+                    if parsed_msg is not None:
+                        all_msgs.append(parsed_msg)
+        else:
+            new_offset = start_off
+
+        pending_prompt = cls._extract_pending_prompt(last_raw_obj)
+
+        with cls._transcript_cache_lock:
+            cls._transcript_cache[cid] = {
+                "path": path_str,
+                "mtime_ns": mtime_ns,
+                "size": size,
+                "offset": new_offset,
+                "all_msgs": all_msgs,
+                "max_step": max_step,
+                "last_raw_obj": last_raw_obj,
+                "pending_prompt": pending_prompt,
+                "ts": time.time(),
+            }
+            if len(cls._transcript_cache) > cls._TRANSCRIPT_CACHE_MAX:
+                oldest_cid = min(cls._transcript_cache.items(), key=lambda kv: kv[1].get("ts", 0))[0]
+                if oldest_cid != cid:
+                    cls._transcript_cache.pop(oldest_cid, None)
+
+        return list(all_msgs), max_step, pending_prompt
+
     @classmethod
     def get_conversation_messages(
         cls,
@@ -831,140 +1288,60 @@ class RemoteController:
         max_messages: int = 24,
         before_step: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """分页/增量读取指定会话的 transcript.jsonl 步骤流（首次只加载最近 24 条以极大提升响应速度）"""
+        """分页/增量读取指定会话的 transcript.jsonl 步骤流（带增量字节偏移缓存，极大降低轮询开销）"""
         cid = str(conv_id or "").strip()
         if not cid or "/" in cid or "\\" in cid or ".." in cid:
             return {"success": False, "message": "无效的会话 ID", "messages": [], "max_step": after_step}
 
         t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
         if not t_path.exists():
-            return {"success": True, "messages": [], "max_step": after_step, "is_running": False, "has_more": False}
+            ls_running, ls_queued, running_status_text = cls._get_ls_trajectory_state(cid)
+            is_running = ls_running if ls_running is not None else cls._is_db_conversation_running(cid)
+            return {
+                "success": True,
+                "conv_id": cid,
+                "messages": [],
+                "max_step": after_step,
+                "earliest_step": None,
+                "has_more": False,
+                "is_running": is_running,
+                "running_status_text": running_status_text if is_running else "",
+                "pending_prompt": None,
+                "queued_messages": cls.list_queued_messages(cid, ls_queued=ls_queued),
+            }
 
-        all_msgs: List[Dict[str, Any]] = []
-        max_step = int(after_step)
-        pending_prompt: Optional[Dict[str, Any]] = None
-        last_raw_obj: Optional[Dict[str, Any]] = None
         try:
-            with open(t_path, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
+            cached_msgs, file_max_step, pending_prompt = cls._load_transcript_cached(cid, t_path)
+            max_step = max(int(after_step), int(file_max_step))
 
-            for raw in lines:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
-                s_idx = obj.get("step_index")
-                if s_idx is None:
-                    continue
-                s_idx = int(s_idx)
-                last_raw_obj = obj
-                if s_idx > max_step:
-                    max_step = s_idx
+            filtered_msgs = []
+            for m in cached_msgs:
+                s_idx = m["step"]
                 if after_step >= 0 and s_idx <= after_step:
                     continue
                 if before_step is not None and s_idx >= before_step:
                     continue
-
-                src = obj.get("source") or ""
-                mtype = obj.get("type") or ""
-                content = (obj.get("content") or "").strip()
-                status = obj.get("status") or ""
-
-                role = ""
-                if src == "USER" or mtype == "USER_INPUT":
-                    m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
-                    if m_req:
-                        content = m_req.group(1).strip()
-                    else:
-                        content = re.sub(
-                            r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>",
-                            "",
-                            content,
-                        ).strip()
-                    if not content or content.startswith("The following is a <SYSTEM_MESSAGE>"):
-                        continue
-                    role = "user"
-                elif status == "ERROR" or mtype == "ERROR_MESSAGE":
-                    if not content:
-                        continue
-                    role = "error"
-                elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
-                    content = re.sub(r"<thought>[\s\S]*?</thought>", "", content).strip()
-                    content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content)
-                    content = re.sub(r"!\[[^\]]*\]\(file:///[^)]+\)", "", content).strip()
-                    if not content:
-                        continue
-                    role = "assistant"
-                else:
-                    continue
-
-                all_msgs.append({
-                    "step": s_idx,
-                    "role": role,
-                    "text": content[:8000],
-                    "created_at": obj.get("created_at") or "",
-                })
+                filtered_msgs.append(m)
 
             has_more = False
             limit_n = max(5, min(100, int(max_messages)))
-            if len(all_msgs) > limit_n:
+            if len(filtered_msgs) > limit_n:
                 has_more = True
-                messages = all_msgs[-limit_n:]
+                messages = filtered_msgs[-limit_n:]
             else:
-                messages = all_msgs
+                messages = filtered_msgs
             earliest_step = messages[0]["step"] if messages else None
-
-            # 检测最新一步是否为等待用户选择的 ask_question 或待确认的 RequestFeedback
-            if isinstance(last_raw_obj, dict):
-                tcs = last_raw_obj.get("tool_calls") or []
-                for tc in tcs:
-                    if not isinstance(tc, dict):
-                        continue
-                    tc_name = tc.get("name") or ""
-                    tc_args = tc.get("args") or {}
-                    if tc_name == "ask_question" and isinstance(tc_args, dict):
-                        raw_q = tc_args.get("questions")
-                        try:
-                            q_list = json.loads(raw_q) if isinstance(raw_q, str) else raw_q
-                            if isinstance(q_list, list) and q_list:
-                                q0 = q_list[0] if isinstance(q_list[0], dict) else {}
-                                opts = [str(o) for o in (q0.get("options") or []) if o]
-                                pending_prompt = {
-                                    "type": "ask_question",
-                                    "question": str(q0.get("question") or "请选择一项继续"),
-                                    "options": opts[:8],
-                                }
-                                break
-                        except Exception:
-                            pass
-                    elif tc_name in ("write_file", "edit_file") and isinstance(tc_args, dict):
-                        args_s = json.dumps(tc_args, ensure_ascii=False)
-                        if '"RequestFeedback": true' in args_s or '"RequestFeedback":true' in args_s:
-                            pending_prompt = {
-                                "type": "feedback",
-                                "question": "已生成待确认方案，是否继续执行？",
-                                "options": ["继续执行", "需要调整"],
-                            }
-                            break
         except Exception as e:
-            return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": max_step, "has_more": False}
+            return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": int(after_step), "has_more": False}
 
-        # 检查是否仍在运行
-        is_running = False
-        try:
-            if DB_PATH.exists():
-                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
-                cur = con.cursor()
-                cur.execute("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
-                r = cur.fetchone()
-                con.close()
-                if r:
-                    is_running = bool(r[0] == "CASCADE_RUN_STATUS_RUNNING" or r[1])
-        except Exception:
-            pass
+        # 检查实时运行状态、当前执行步骤提示与排队消息（优先实时 language_server，兜底本地 SQLite 与 Orbit 队列）
+        ls_running, ls_queued, running_status_text = cls._get_ls_trajectory_state(cid)
+        if ls_running is not None:
+            is_running = ls_running
+        else:
+            is_running = cls._is_db_conversation_running(cid)
+
+        queued_messages = cls.list_queued_messages(cid, ls_queued=ls_queued)
 
         return {
             "success": True,
@@ -974,7 +1351,9 @@ class RemoteController:
             "earliest_step": earliest_step,
             "has_more": has_more,
             "is_running": is_running,
+            "running_status_text": (running_status_text or "思考中...") if is_running else "",
             "pending_prompt": pending_prompt,
+            "queued_messages": queued_messages,
         }
 
     @classmethod
@@ -1070,6 +1449,395 @@ class RemoteController:
             pass
         return None
 
+    @staticmethod
+    def _is_db_conversation_running(cid: str) -> bool:
+        try:
+            if DB_PATH.exists():
+                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
+                cur = con.cursor()
+                cur.execute("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
+                r = cur.fetchone()
+                con.close()
+                if r:
+                    return bool(r[0] == "CASCADE_RUN_STATUS_RUNNING" or r[1])
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def _invalidate_trajectory_cache(cls) -> None:
+        with cls._traj_sum_cache_lock:
+            cls._traj_sum_cache_ts = 0.0
+            cls._traj_sum_cache_data = None
+
+    @classmethod
+    def _get_cached_trajectory_summaries(cls, ttl_sec: float = 1.5, force: bool = False) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        if not force:
+            with cls._traj_sum_cache_lock:
+                if cls._traj_sum_cache_data is not None and (now - cls._traj_sum_cache_ts) < ttl_sec:
+                    return cls._traj_sum_cache_data
+        code, data, _ = cls._call_ls_rpc(
+            "exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories",
+            {},
+            timeout=1.5,
+        )
+        if code == 200 and isinstance(data, dict) and isinstance(data.get("trajectorySummaries"), dict):
+            sums = data["trajectorySummaries"]
+            with cls._traj_sum_cache_lock:
+                cls._traj_sum_cache_data = sums
+                cls._traj_sum_cache_ts = time.time()
+            return sums
+        return None
+
+    @staticmethod
+    def _format_running_step_status(steps: List[Dict[str, Any]]) -> str:
+        """从最新活跃步骤提取人类可读的实时执行进度描述"""
+        if not steps:
+            return "思考中..."
+        active_step = None
+        for step in reversed(steps):
+            if not isinstance(step, dict):
+                continue
+            st = str(step.get("status") or "")
+            if st in (
+                "CORTEX_STEP_STATUS_RUNNING",
+                "CORTEX_STEP_STATUS_GENERATING",
+                "CORTEX_STEP_STATUS_PENDING",
+                "CORTEX_STEP_STATUS_WAITING",
+            ):
+                active_step = step
+                break
+        if active_step is None:
+            for step in reversed(steps):
+                if isinstance(step, dict) and step.get("status") != "CORTEX_STEP_STATUS_QUEUED":
+                    active_step = step
+                    break
+        if not active_step:
+            return "思考中..."
+        stype = str(active_step.get("type") or "").upper()
+        if any(k in stype for k in ("RUN_COMMAND", "COMMAND_STATUS", "SEND_COMMAND_INPUT")):
+            return "正在执行终端命令..."
+        if any(k in stype for k in ("EDIT_FILE", "WRITE_FILE", "REPLACE_FILE", "FILE_CHANGE")):
+            return "正在编写与修改代码..."
+        if any(k in stype for k in ("VIEW_FILE", "READ_FILE", "VIEW_CODE_ITEM")):
+            return "正在阅读文件..."
+        if any(k in stype for k in ("GREP_SEARCH", "FIND_BY_NAME", "LIST_DIRECTORY")):
+            return "正在检索项目文件..."
+        if any(k in stype for k in ("SUBAGENT", "WAIT_FOR_AGENT", "AGENT_")):
+            return "正在运行子代理..."
+        if any(k in stype for k in ("BROWSER", "SEARCH_WEB", "READ_URL")):
+            return "正在检索网页/运行浏览器..."
+        if "PLANNER_RESPONSE" in stype:
+            return "正在思考与生成回复..."
+        return "思考中..."
+
+    @classmethod
+    def _get_ls_trajectory_state(cls, cid: str, force_refresh: bool = False) -> Tuple[Optional[bool], List[Dict[str, Any]], str]:
+        """读取本机 language_server 指定会话的实时运行状态、原生排队消息与当前步骤进度文本"""
+        ls_running: Optional[bool] = None
+        ls_queued: List[Dict[str, Any]] = []
+        running_status_text = "思考中..."
+        if not cid:
+            return ls_running, ls_queued, running_status_text
+        try:
+            sums = cls._get_cached_trajectory_summaries(ttl_sec=1.5, force=force_refresh)
+            if not isinstance(sums, dict):
+                return ls_running, ls_queued, running_status_text
+            summary = sums.get(cid)
+            if not isinstance(summary, dict):
+                return ls_running, ls_queued, running_status_text
+            st_str = str(summary.get("status") or "")
+            ls_running = st_str in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_CANCELLING")
+            step_count = int(summary.get("stepCount") or 0)
+            step_offset = max(0, step_count - 20)
+            s_code, s_data, _ = cls._call_ls_rpc(
+                "exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps",
+                {"cascadeId": cid, "stepOffset": step_offset},
+                timeout=1.5,
+            )
+            if s_code == 200 and isinstance(s_data, dict):
+                steps = s_data.get("steps") or []
+                if ls_running:
+                    running_status_text = cls._format_running_step_status(steps)
+                for idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    if step.get("status") != "CORTEX_STEP_STATUS_QUEUED":
+                        continue
+                    ui = step.get("userInput") or {}
+                    items = ui.get("items") or []
+                    texts = [str(it.get("text") or "") for it in items if isinstance(it, dict) and it.get("text")]
+                    txt = "\n".join(texts).strip() or str(ui.get("messageText") or "").strip()
+                    if not txt:
+                        continue
+                    meta = step.get("metadata") or {}
+                    src_info = meta.get("sourceTrajectoryStepInfo") or {}
+                    raw_idx = src_info.get("stepIndex")
+                    step_idx = int(raw_idx) if raw_idx is not None else (step_offset + idx)
+                    ls_queued.append({
+                        "id": f"ls:{step_idx}",
+                        "source": "ls",
+                        "step_index": step_idx,
+                        "text": txt[:2000],
+                        "created_at": str(meta.get("createdAt") or ""),
+                    })
+        except Exception:
+            pass
+        return ls_running, ls_queued, running_status_text
+
+    @classmethod
+    def _ensure_queue_loaded(cls) -> None:
+        """从 .remote_ui_state.json 恢复未投递的 Orbit 排队队列（兼容守护进程重启）"""
+        state_path = str(cls._get_remote_ui_state_file())
+        with cls._queue_lock:
+            if cls._queue_loaded_path == state_path:
+                return
+        with cls._ui_state_lock:
+            ui_state = cls._load_ui_state_unlocked()
+            disk_q = ui_state.get("pending_send_queue")
+        cleaned: Dict[str, List[Dict[str, Any]]] = {}
+        if isinstance(disk_q, dict):
+            for k, v in disk_q.items():
+                if not isinstance(v, list):
+                    continue
+                valid_items = [
+                    dict(it) for it in v
+                    if isinstance(it, dict) and it.get("id") and it.get("text") and isinstance(it.get("rpc_payload"), dict)
+                ]
+                if valid_items:
+                    cleaned[str(k)] = valid_items
+        has_any = False
+        with cls._queue_lock:
+            if cls._queue_loaded_path != state_path:
+                cls._pending_send_queue = cleaned
+                cls._queue_loaded_path = state_path
+                has_any = bool(cleaned)
+        if has_any:
+            cls._ensure_queue_worker()
+
+    @classmethod
+    def _persist_queue_snapshot(cls, snapshot: Dict[str, List[Dict[str, Any]]]) -> None:
+        with cls._ui_state_lock:
+            ui_state = cls._load_ui_state_unlocked()
+            ui_state["pending_send_queue"] = snapshot
+            cls._save_ui_state_unlocked(ui_state)
+
+    @classmethod
+    def _snapshot_queue_unlocked(cls) -> Dict[str, List[Dict[str, Any]]]:
+        return {cid: [dict(it) for it in items] for cid, items in cls._pending_send_queue.items() if items}
+
+    @classmethod
+    def list_queued_messages(
+        cls,
+        cid: str,
+        ls_queued: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        cls._ensure_queue_loaded()
+        if ls_queued is None:
+            _, ls_queued, _ = cls._get_ls_trajectory_state(cid)
+        items = list(ls_queued or [])
+        with cls._queue_lock:
+            local_q = list(cls._pending_send_queue.get(cid) or [])
+        for it in local_q:
+            items.append({
+                "id": it["id"],
+                "source": "orbit",
+                "step_index": -1,
+                "text": it["text"][:2000],
+                "created_at": it["created_at"],
+            })
+        return items
+
+    @classmethod
+    def _ensure_queue_worker(cls) -> None:
+        with cls._queue_lock:
+            if cls._queue_worker_started:
+                cls._queue_cond.notify_all()
+                return
+            cls._queue_worker_started = True
+            t = threading.Thread(target=cls._queue_worker_loop, name="OrbitRemoteQueueWorker", daemon=True)
+            t.start()
+
+    @classmethod
+    def _enqueue_local_message(cls, cid: str, text: str, rpc_payload: Dict[str, Any]) -> Dict[str, Any]:
+        cls._ensure_queue_loaded()
+        item = {
+            "id": f"orbit:{int(time.time() * 1000)}_{secrets.token_hex(3)}",
+            "text": text,
+            "rpc_payload": dict(rpc_payload),
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "retries": 0,
+        }
+        with cls._queue_lock:
+            cls._pending_send_queue.setdefault(cid, []).append(item)
+            snapshot = cls._snapshot_queue_unlocked()
+            cls._queue_cond.notify_all()
+        cls._persist_queue_snapshot(snapshot)
+        cls._ensure_queue_worker()
+        return item
+
+    @classmethod
+    def _queue_worker_loop(cls) -> None:
+        while True:
+            with cls._queue_lock:
+                while not any(cls._pending_send_queue.values()):
+                    cls._queue_cond.wait(timeout=5.0)
+                pending_cids = [cid for cid, q in cls._pending_send_queue.items() if q]
+
+            for cid in pending_cids:
+                ls_running, _, _ = cls._get_ls_trajectory_state(cid, force_refresh=True)
+                running = ls_running if ls_running is not None else cls._is_db_conversation_running(cid)
+                if running:
+                    continue
+                with cls._queue_lock:
+                    q = cls._pending_send_queue.get(cid)
+                    if not q:
+                        continue
+                    head = dict(q[0])
+                code, _, err = cls._call_ls_rpc(
+                    "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                    head["rpc_payload"],
+                    timeout=6.0,
+                )
+                snapshot = None
+                with cls._queue_lock:
+                    q = cls._pending_send_queue.get(cid)
+                    if not q or q[0]["id"] != head["id"]:
+                        continue
+                    if code == 200:
+                        q.pop(0)
+                        if not q:
+                            cls._pending_send_queue.pop(cid, None)
+                        snapshot = cls._snapshot_queue_unlocked()
+                    elif code >= 400:
+                        err_l = (err or "").lower()
+                        if any(k in err_l for k in ("busy", "running", "active", "progress", "locked")):
+                            continue
+                        q[0]["retries"] = int(q[0].get("retries") or 0) + 1
+                        if q[0]["retries"] >= 3:
+                            q.pop(0)
+                            if not q:
+                                cls._pending_send_queue.pop(cid, None)
+                        snapshot = cls._snapshot_queue_unlocked()
+                if snapshot is not None:
+                    cls._invalidate_trajectory_cache()
+                    cls._persist_queue_snapshot(snapshot)
+
+            with cls._queue_lock:
+                cls._queue_cond.wait(timeout=1.2)
+
+    @classmethod
+    def delete_queued_message(cls, conv_id: str, queue_id: str = "", step_index: Optional[int] = None) -> Dict[str, Any]:
+        """取消或删除指定会话中的排队消息（兼容 Orbit 本地队列与 Antigravity 原生队列）"""
+        cls._ensure_queue_loaded()
+        cid = str(conv_id or "").strip()
+        qid = str(queue_id or "").strip()
+        if not cid:
+            return {"success": False, "message": "缺少会话 ID"}
+
+        if qid.startswith("orbit:"):
+            removed = False
+            snapshot = None
+            with cls._queue_lock:
+                q = cls._pending_send_queue.get(cid) or []
+                new_q = [it for it in q if it.get("id") != qid]
+                removed = len(new_q) != len(q)
+                if removed:
+                    if new_q:
+                        cls._pending_send_queue[cid] = new_q
+                    else:
+                        cls._pending_send_queue.pop(cid, None)
+                    snapshot = cls._snapshot_queue_unlocked()
+            if snapshot is not None:
+                cls._persist_queue_snapshot(snapshot)
+            return {
+                "success": removed,
+                "message": "已取消排队消息" if removed else "排队消息不存在或已发送",
+                "queued_messages": cls.list_queued_messages(cid),
+            }
+
+        idx = step_index
+        if idx is None and qid.startswith("ls:"):
+            try:
+                idx = int(qid.split(":", 1)[1])
+            except Exception:
+                idx = None
+        if idx is None or int(idx) < 0:
+            return {"success": False, "message": "无效的排队消息标识"}
+
+        code, _, err = cls._call_ls_rpc(
+            "exa.language_server_pb.LanguageServerService/DeleteQueuedUserInputStep",
+            {"cascadeId": cid, "stepIndex": int(idx)},
+            timeout=4.0,
+        )
+        cls._invalidate_trajectory_cache()
+        if code == 200:
+            return {
+                "success": True,
+                "message": "已取消排队消息",
+                "queued_messages": cls.list_queued_messages(cid),
+            }
+        return {
+            "success": False,
+            "message": f"取消排队失败: {err[:120] or f'HTTP {code}'}",
+            "queued_messages": cls.list_queued_messages(cid),
+        }
+
+    @classmethod
+    def flush_queued_messages(cls, conv_id: str) -> Dict[str, Any]:
+        """立即触发发送指定会话当前队列中的所有排队消息"""
+        cls._ensure_queue_loaded()
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return {"success": False, "message": "缺少会话 ID"}
+
+        ls_running, ls_queued, _ = cls._get_ls_trajectory_state(cid, force_refresh=True)
+        did_any = False
+        last_err = ""
+
+        if ls_queued:
+            code, _, err = cls._call_ls_rpc(
+                "exa.language_server_pb.LanguageServerService/SendAllQueuedMessages",
+                {"cascadeId": cid},
+                timeout=4.0,
+            )
+            if code == 200:
+                did_any = True
+            elif err:
+                last_err = err[:120]
+
+        with cls._queue_lock:
+            local_q = list(cls._pending_send_queue.get(cid) or [])
+        if local_q and not ls_running:
+            head = local_q[0]
+            code, _, err = cls._call_ls_rpc(
+                "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                head["rpc_payload"],
+                timeout=6.0,
+            )
+            if code == 200:
+                snapshot = None
+                with cls._queue_lock:
+                    q = cls._pending_send_queue.get(cid) or []
+                    if q and q[0]["id"] == head["id"]:
+                        q.pop(0)
+                        if not q:
+                            cls._pending_send_queue.pop(cid, None)
+                        snapshot = cls._snapshot_queue_unlocked()
+                if snapshot is not None:
+                    cls._persist_queue_snapshot(snapshot)
+                did_any = True
+            elif err:
+                last_err = err[:120]
+
+        cls._invalidate_trajectory_cache()
+        if did_any:
+            return {"success": True, "message": "已触发发送排队消息", "queued_messages": cls.list_queued_messages(cid)}
+        if local_q and ls_running:
+            return {"success": False, "message": "当前任务仍在运行，Orbit 队列消息将在空闲后自动发送", "queued_messages": cls.list_queued_messages(cid)}
+        return {"success": False, "message": last_err or "当前没有可发送的排队消息", "queued_messages": cls.list_queued_messages(cid)}
+
     @classmethod
     def send_message(
         cls,
@@ -1079,7 +1847,7 @@ class RemoteController:
         model: str = "",
         attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """优先通过本机 language_server 原生 SendUserCascadeMessage RPC 发送消息（零 CDP 依赖），必要时回退 CDP"""
+        """优先通过本机 language_server 原生 SendUserCascadeMessage RPC 发送消息（支持任务进行中自动排队与 Orbit 兜底队列），必要时回退 CDP"""
         msg = str(text or "").strip()
         att_list = attachments if isinstance(attachments, list) else []
         if att_list:
@@ -1103,13 +1871,90 @@ class RemoteController:
                         "requestedModel": {"model": str(model).strip()}
                     }
                 }
+
+            cls._ensure_queue_loaded()
+            # 若 Orbit 队列中已有未发出的消息，直接按 FIFO 顺序追加入队避免插队乱序
+            with cls._queue_lock:
+                has_local_q = bool(cls._pending_send_queue.get(cid))
+            if has_local_q:
+                cls._enqueue_local_message(cid, msg, rpc_payload)
+                return {
+                    "success": True,
+                    "queued": True,
+                    "queue_source": "orbit",
+                    "message": "已加入排队队列，将按顺序自动发送",
+                    "queued_messages": cls.list_queued_messages(cid),
+                }
+
+            ls_running, _, _ = cls._get_ls_trajectory_state(cid, force_refresh=True)
+            is_running = ls_running if ls_running is not None else cls._is_db_conversation_running(cid)
+
+            if is_running:
+                queued_payload = dict(rpc_payload)
+                queued_payload["deliveryStrategy"] = "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"
+                code, _, err = cls._call_ls_rpc(
+                    "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                    queued_payload,
+                    timeout=6.0,
+                )
+                cls._invalidate_trajectory_cache()
+                if code == 200:
+                    return {
+                        "success": True,
+                        "queued": True,
+                        "queue_source": "ls",
+                        "message": "任务进行中，已加入排队队列",
+                        "queued_messages": cls.list_queued_messages(cid),
+                    }
+                # 兜底尝试默认 UNSPECIFIED 策略
+                if code >= 400:
+                    code2, _, err2 = cls._call_ls_rpc(
+                        "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                        rpc_payload,
+                        timeout=6.0,
+                    )
+                    cls._invalidate_trajectory_cache()
+                    if code2 == 200:
+                        return {
+                            "success": True,
+                            "queued": True,
+                            "queue_source": "ls",
+                            "message": "任务进行中，已加入排队队列",
+                            "queued_messages": cls.list_queued_messages(cid),
+                        }
+                    code, err = code2, err2
+                # 若 language_server 仍拒绝运行中直发或暂不可达，无缝转入 Orbit 服务端排队并在空闲时自动投递
+                cls._enqueue_local_message(cid, msg, rpc_payload)
+                return {
+                    "success": True,
+                    "queued": True,
+                    "queue_source": "orbit",
+                    "message": "任务进行中，已加入排队队列（空闲时自动发送）",
+                    "queued_messages": cls.list_queued_messages(cid),
+                }
+
             code, _, err = cls._call_ls_rpc(
                 "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
                 rpc_payload,
                 timeout=6.0,
             )
+            cls._invalidate_trajectory_cache()
             if code == 200:
-                return {"success": True, "message": "已发送给 Antigravity"}
+                return {
+                    "success": True,
+                    "queued": False,
+                    "message": "已发送给 Antigravity",
+                    "queued_messages": cls.list_queued_messages(cid),
+                }
+            if code >= 400 and any(k in (err or "").lower() for k in ("busy", "running", "active", "progress")):
+                cls._enqueue_local_message(cid, msg, rpc_payload)
+                return {
+                    "success": True,
+                    "queued": True,
+                    "queue_source": "orbit",
+                    "message": "任务进行中，已加入排队队列（空闲时自动发送）",
+                    "queued_messages": cls.list_queued_messages(cid),
+                }
             # 如果 language_server 明确报错且不是连接失败，返回清晰错误
             if code >= 400 and err:
                 return {"success": False, "message": f"发送失败 (HTTP {code}): {err[:140]}"}

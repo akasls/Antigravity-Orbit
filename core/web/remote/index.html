@@ -77,6 +77,10 @@
         <button type="button" class="lan-banner-btn" id="btn-switch-lan">切换局域网直连</button>
         <button type="button" class="lan-banner-close" id="btn-dismiss-lan">&times;</button>
       </div>
+      <div id="offline-banner" class="offline-banner" style="display: none;">
+        <span id="offline-banner-text">与本机 Orbit 服务连接中断，正在自动重连...</span>
+        <button type="button" class="offline-banner-btn" id="btn-retry-conn">立即重试</button>
+      </div>
 
       <header class="topbar">
         <button type="button" class="icon-btn mobile-only" id="btn-open-drawer" aria-label="打开侧边栏">
@@ -91,9 +95,6 @@
           </div>
           <button type="button" class="icon-btn" id="btn-remote-usage" title="用量统计" aria-label="用量统计">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-          </button>
-          <button type="button" class="icon-btn" id="btn-export-conv-md" title="导出对话为 Markdown" aria-label="导出对话为 Markdown" style="display: none;">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
           <button type="button" class="icon-btn" id="btn-toggle-theme" title="切换深色 / 亮色主题" aria-label="切换深色 / 亮色主题">
             <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -114,11 +115,16 @@
             <div class="empty-hint">选择一个对话开始查看</div>
           </div>
         </section>
+        <button type="button" id="btn-scroll-bottom" class="scroll-bottom-btn" style="display: none;" aria-label="回到底部">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+          <span id="scroll-bottom-label">回到底部</span>
+        </button>
       </div>
 
       <!-- Antigravity 原生风格底部悬浮输入框（含自定义无原生样式下拉组件 + / 模板快选） -->
       <footer class="composer-wrap">
         <div class="composer-shell">
+          <div id="queued-panel" class="queued-panel" style="display: none;"></div>
           <div id="slash-menu" class="slash-menu" style="display: none;"></div>
           <form id="composer-form" class="composer-card">
             <div id="attachments-bar" class="attachments-bar" style="display: none;"></div>

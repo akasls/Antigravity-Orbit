@@ -1,11 +1,20 @@
 (() => {
   const READ_KEY = 'orbit_remote_read_mtimes_v1';
+  const COLLAPSED_KEY = 'orbit_remote_collapsed_projects_v1';
+  const MODEL_KEY = 'orbit_remote_model_v1';
   const THEME_KEY = 'orbit_remote_theme';
   const DRAFT_KEY = 'orbit_remote_drafts_v1';
   let readMtimes = {};
   let draftsMap = {};
+  let initialCollapsed = [];
+  let savedModelId = '';
   try { readMtimes = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch (_) {}
   try { draftsMap = JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}') || {}; } catch (_) {}
+  try { savedModelId = String(localStorage.getItem(MODEL_KEY) || '').trim(); } catch (_) {}
+  try {
+    const parsedCol = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]');
+    if (Array.isArray(parsedCol)) initialCollapsed = parsedCol.map(x => String(x || '').trim()).filter(Boolean);
+  } catch (_) {}
 
   const state = {
     conversations: [],
@@ -20,14 +29,16 @@
     slashActiveIdx: 0,
     poolAccounts: [],
     selectedSwitchAccountId: '',
-    selectedModel: '',
+    selectedModel: savedModelId,
     selectedModelLabel: '',
     selectedProjectId: '',
     selectedProjectName: '默认项目',
     pendingAttachments: [],
     pendingPrompt: null,
     contextConvId: '',
-    collapsedProjects: new Set(),
+    collapsedProjects: new Set(initialCollapsed),
+    lastToggleProjTs: {},
+    readBaselineSeeded: false,
     convSearchQuery: '',
     isNewChatMode: false,
     activeConvId: '',
@@ -36,7 +47,13 @@
     earliestStep: null,
     hasMore: false,
     isRunning: false,
+    runningStatusText: '思考中...',
     loadedMessages: [],
+    queuedMessages: [],
+    unseenScrollCount: 0,
+    isAppVisible: false,
+    netFailCount: 0,
+    isOffline: false,
     pollConvTimer: null,
     pollMsgTimer: null,
     pollOverviewTimer: null,
@@ -58,11 +75,30 @@
     try { localStorage.setItem(READ_KEY, JSON.stringify(readMtimes)); } catch (_) {}
   }
 
-  function markConvRead(convId, mtime) {
+  function saveCollapsedProjects() {
+    try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify(Array.from(state.collapsedProjects))); } catch (_) {}
+  }
+
+  function syncRemoteUiState(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    api('/api/remote/ui_state', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }
+
+  function markConvRead(convId, mtime, syncRemote = true) {
     if (!convId) return;
-    const val = Math.max(Number(mtime || 0), Math.floor(Date.now() / 1000));
-    readMtimes[convId] = val;
-    saveReadMtimes();
+    const prev = Number(readMtimes[convId] || 0);
+    const numMt = Number(mtime || 0);
+    const val = Math.max(prev, numMt > 0 ? numMt : Math.floor(Date.now() / 1000));
+    if (val > prev) {
+      readMtimes[convId] = val;
+      saveReadMtimes();
+      if (syncRemote) {
+        syncRemoteUiState({ action: 'mark_read', conv_id: convId, mtime: val });
+      }
+    }
   }
 
   function formatRelTime(mtimeSec, updatedIso) {
@@ -222,15 +258,36 @@
     setTimeout(() => el.remove(), 3000);
   }
 
+  function setOfflineState(offline, msg) {
+    state.isOffline = Boolean(offline);
+    const bar = $('offline-banner');
+    const txt = $('offline-banner-text');
+    if (txt && msg) txt.textContent = msg;
+    if (bar) bar.style.display = state.isOffline ? 'flex' : 'none';
+  }
+
   async function api(url, opts = {}) {
-    const resp = await fetch(url, {
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
+    let resp;
+    try {
+      resp = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+    } catch (err) {
+      state.netFailCount += 1;
+      if (state.isAppVisible && (state.netFailCount >= 2 || navigator.onLine === false)) {
+        setOfflineState(true, navigator.onLine === false ? '当前网络已离线，恢复连接后将自动同步...' : '与本机 Orbit 服务连接中断，正在自动重连...');
+      }
+      throw err;
+    }
     if (resp.status === 401) {
       showLogin('会话已过期，请重新输入访问密码');
       throw new Error('Unauthorized');
+    }
+    if (state.netFailCount > 0 || state.isOffline) {
+      state.netFailCount = 0;
+      setOfflineState(false);
     }
     return resp.json();
   }
@@ -242,8 +299,36 @@
     state.pollConvTimer = state.pollMsgTimer = state.pollOverviewTimer = null;
   }
 
-  function showLogin(subMsg) {
+  function startTimers() {
     clearTimers();
+    if (!state.isAppVisible || document.hidden) return;
+    state.pollMsgTimer = setInterval(() => {
+      if (!document.hidden && !state.isNewChatMode && state.activeConvId) {
+        fetchMessages(state.activeConvId, 'incremental');
+      }
+    }, 2200);
+    state.pollConvTimer = setInterval(() => {
+      if (!document.hidden) refreshConversations(false);
+    }, 5000);
+    state.pollOverviewTimer = setInterval(() => {
+      if (!document.hidden) refreshOverview();
+    }, 15000);
+  }
+
+  function refreshAllActive() {
+    if (!state.isAppVisible) return;
+    refreshOverview();
+    refreshConversations(false);
+    if (!state.isNewChatMode && state.activeConvId) {
+      fetchMessages(state.activeConvId, 'incremental');
+    }
+  }
+
+  function showLogin(subMsg) {
+    state.isAppVisible = false;
+    clearTimers();
+    setOfflineState(false);
+    state.readBaselineSeeded = false;
     $('app-view').style.display = 'none';
     $('login-view').style.display = 'flex';
     if (subMsg) $('login-subtitle').textContent = subMsg;
@@ -251,6 +336,7 @@
   }
 
   function showApp() {
+    state.isAppVisible = true;
     $('login-view').style.display = 'none';
     $('app-view').style.display = 'flex';
     refreshOverview();
@@ -258,14 +344,7 @@
     loadProjects();
     loadPromptTemplates();
     refreshConversations(true);
-    clearTimers();
-    state.pollMsgTimer = setInterval(() => {
-      if (!state.isNewChatMode && state.activeConvId) {
-        fetchMessages(state.activeConvId, 'incremental');
-      }
-    }, 2200);
-    state.pollConvTimer = setInterval(() => refreshConversations(false), 5000);
-    state.pollOverviewTimer = setInterval(() => refreshOverview(), 15000);
+    startTimers();
   }
 
   function closeDrawer() {
@@ -284,9 +363,97 @@
   function syncComposerButtons(isRunning) {
     const btnSend = $('btn-send');
     const btnStop = $('btn-stop');
+    const input = $('composer-input');
     const showStop = !state.isNewChatMode && isRunning;
     if (btnStop) btnStop.style.display = showStop ? 'inline-flex' : 'none';
-    if (btnSend) btnSend.style.display = showStop ? 'none' : 'inline-flex';
+    if (btnSend) {
+      btnSend.style.display = 'inline-flex';
+      btnSend.title = showStop ? '任务进行中：点击加入排队队列' : '发送';
+      btnSend.setAttribute('aria-label', showStop ? '加入排队发送' : '发送');
+      btnSend.classList.toggle('is-queued', showStop);
+    }
+    if (input) {
+      input.placeholder = showStop
+        ? '任务进行中，输入消息将自动排队发送...'
+        : '输入消息...（输入 / 快捷选择提示词模板）';
+    }
+  }
+
+  function renderQueuedPanel() {
+    const panel = $('queued-panel');
+    if (!panel) return;
+    const list = (!state.isNewChatMode && Array.isArray(state.queuedMessages)) ? state.queuedMessages : [];
+    if (!list.length) {
+      panel.style.display = 'none';
+      panel.innerHTML = '';
+      return;
+    }
+    const canFlush = list.some(it => it && (it.source === 'ls' || !state.isRunning));
+    panel.style.display = 'block';
+    panel.innerHTML = `
+      <div class="queued-head">
+        <span class="queued-head-title"><span class="queued-head-dot"></span><span>已排队 (${list.length})</span></span>
+        ${canFlush ? '<button type="button" class="queued-flush-btn" id="btn-flush-queued" title="立即触发发送排队消息">立即发送</button>' : ''}
+      </div>
+      <div class="queued-list">
+        ${list.map((it, idx) => `
+          <div class="queued-item">
+            <span class="queued-item-idx">#${idx + 1}</span>
+            <span class="queued-item-text" title="${esc(it.text || '')}">${esc(it.text || '')}</span>
+            <button type="button" class="queued-del-btn" data-del-qid="${esc(it.id || '')}" data-del-step="${it.step_index != null ? esc(it.step_index) : -1}" title="取消此排队消息" aria-label="取消排队">&times;</button>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    const btnFlush = $('btn-flush-queued');
+    if (btnFlush) {
+      btnFlush.addEventListener('click', async () => {
+        if (!state.activeConvId) return;
+        btnFlush.disabled = true;
+        try {
+          const res = await api('/api/remote/queue/send_all', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: state.activeConvId }),
+          });
+          if (res && Array.isArray(res.queued_messages)) {
+            state.queuedMessages = res.queued_messages;
+            renderQueuedPanel();
+          }
+          toast((res && res.message) || '已处理排队消息', res && res.success ? 'ok' : 'err');
+          setTimeout(() => {
+            if (state.activeConvId) fetchMessages(state.activeConvId, 'incremental');
+          }, 400);
+        } catch (e) {
+          toast('触发发送失败: ' + e.message, 'err');
+        } finally {
+          btnFlush.disabled = false;
+        }
+      });
+    }
+    panel.querySelectorAll('.queued-del-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!state.activeConvId) return;
+        const qid = btn.getAttribute('data-del-qid') || '';
+        const stepIdx = parseInt(btn.getAttribute('data-del-step') || '-1', 10);
+        try {
+          const res = await api('/api/remote/queue/delete', {
+            method: 'POST',
+            body: JSON.stringify({
+              conv_id: state.activeConvId,
+              queue_id: qid,
+              step_index: stepIdx,
+            }),
+          });
+          if (res && Array.isArray(res.queued_messages)) {
+            state.queuedMessages = res.queued_messages;
+            renderQueuedPanel();
+          }
+          toast((res && res.message) || '已取消排队', res && res.success ? 'ok' : 'err');
+        } catch (e) {
+          toast('取消排队失败: ' + e.message, 'err');
+        }
+      });
+    });
   }
 
   async function checkAuth() {
@@ -322,6 +489,7 @@
         const found = state.models.find(x => x.id === mid);
         state.selectedModel = mid;
         state.selectedModelLabel = found ? found.label : mid;
+        try { localStorage.setItem(MODEL_KEY, state.selectedModel || ''); } catch (_) {}
         renderModelDropdown();
         closeAllDropdowns();
         try {
@@ -448,9 +616,55 @@
 
   async function refreshConversations(autoSelect) {
     try {
+      const reqStartedAt = Date.now();
       const res = await api('/api/remote/conversations');
       if (!res || !res.success) return;
       state.conversations = res.conversations || [];
+
+      // 1. 合并服务端跨端已读时间戳，并在每次新打开远程页时自动基线标已读所有当前非运行中的存量对话
+      if (res.read_mtimes && typeof res.read_mtimes === 'object') {
+        let localMerged = false;
+        for (const [cid, svMt] of Object.entries(res.read_mtimes)) {
+          const n = Number(svMt || 0);
+          if (n > Number(readMtimes[cid] || 0)) {
+            readMtimes[cid] = n;
+            localMerged = true;
+          }
+        }
+        if (localMerged) saveReadMtimes();
+      }
+      if (!state.readBaselineSeeded) {
+        state.readBaselineSeeded = true;
+        const batchSync = {};
+        let seededAny = false;
+        for (const c of state.conversations) {
+          if (!c || !c.id || c.is_running) continue;
+          const mt = Number(c.mtime || 0);
+          if (mt > Number(readMtimes[c.id] || 0)) {
+            readMtimes[c.id] = mt;
+            batchSync[c.id] = mt;
+            seededAny = true;
+          }
+        }
+        if (seededAny) {
+          saveReadMtimes();
+          syncRemoteUiState({ action: 'mark_read_batch', read_mtimes: batchSync });
+        }
+      }
+
+      // 2. 同步桌面端/服务端项目列表展开与收缩状态（规避点击并发竞态回弹）
+      if (Array.isArray(res.collapsed_projects)) {
+        const serverSet = new Set(res.collapsed_projects.map(x => String(x || '').trim()).filter(Boolean));
+        const nextSet = new Set(serverSet);
+        for (const [pname, toggleTs] of Object.entries(state.lastToggleProjTs)) {
+          if (toggleTs > reqStartedAt - 300) {
+            if (state.collapsedProjects.has(pname)) nextSet.add(pname);
+            else nextSet.delete(pname);
+          }
+        }
+        state.collapsedProjects = nextSet;
+        saveCollapsedProjects();
+      }
 
       // 若当前正打开某会话，刷新其已读时间戳
       if (state.activeConvId) {
@@ -591,9 +805,18 @@
     box.querySelectorAll('[data-toggle-proj]').forEach(btn => {
       btn.addEventListener('click', () => {
         const p = btn.getAttribute('data-toggle-proj');
+        if (!p) return;
         if (state.collapsedProjects.has(p)) state.collapsedProjects.delete(p);
         else state.collapsedProjects.add(p);
+        const nowCollapsed = state.collapsedProjects.has(p);
+        state.lastToggleProjTs[p] = Date.now();
+        saveCollapsedProjects();
         renderConvList();
+        syncRemoteUiState({
+          action: 'toggle_project',
+          project_name: p,
+          collapsed: nowCollapsed,
+        });
       });
     });
 
@@ -667,12 +890,15 @@
     state.activeConvId = '';
     state.activeConvTitle = '';
     state.isRunning = false;
+    state.runningStatusText = '思考中...';
     state.loadedMessages = [];
+    state.queuedMessages = [];
+    state.unseenScrollCount = 0;
+    renderQueuedPanel();
+    updateScrollBottomBtn();
     $('active-conv-title').textContent = '新建对话';
     const projWrap = $('project-dropdown');
     if (projWrap) projWrap.style.display = 'inline-block';
-    const expBtn = $('btn-export-conv-md');
-    if (expBtn) expBtn.style.display = 'none';
 
     $('messages-inner').innerHTML = `
       <div class="new-chat-welcome">
@@ -688,18 +914,52 @@
     $('composer-input').focus();
   }
 
-  function updateRunningIndicator(isRunning) {
+  function updateScrollBottomBtn() {
+    const btn = $('btn-scroll-bottom');
+    const lbl = $('scroll-bottom-label');
+    const pane = $('messages-pane');
+    if (!btn || !pane) return;
+    if (state.isNewChatMode || !state.activeConvId) {
+      btn.style.display = 'none';
+      state.unseenScrollCount = 0;
+      return;
+    }
+    if (state.autoScrollingUntil && Date.now() < state.autoScrollingUntil) {
+      btn.style.display = 'none';
+      return;
+    }
+    const distFromBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+    if (distFromBottom > 140) {
+      btn.style.display = 'inline-flex';
+      if (state.unseenScrollCount > 0) {
+        btn.classList.add('has-new');
+        if (lbl) lbl.textContent = `${state.unseenScrollCount} 条新消息`;
+      } else {
+        btn.classList.remove('has-new');
+        if (lbl) lbl.textContent = '回到底部';
+      }
+    } else {
+      btn.style.display = 'none';
+      state.unseenScrollCount = 0;
+    }
+  }
+
+  function updateRunningIndicator(isRunning, statusText) {
     const inner = $('messages-inner');
     if (!inner || state.isNewChatMode) return;
+    if (statusText) state.runningStatusText = statusText;
+    const labelText = state.runningStatusText || '思考中...';
     const old = document.getElementById('live-running-indicator');
     if (isRunning) {
       if (!old) {
         const el = document.createElement('div');
         el.id = 'live-running-indicator';
         el.className = 'running-indicator';
-        el.innerHTML = '<span class="running-dot"></span><span>思考中...</span>';
+        el.innerHTML = `<span class="running-dot"></span><span class="running-status-text">${esc(labelText)}</span>`;
         inner.appendChild(el);
       } else {
+        const txtEl = old.querySelector('.running-status-text');
+        if (txtEl) txtEl.textContent = labelText;
         inner.appendChild(old);
       }
     } else if (old) {
@@ -777,14 +1037,18 @@
     state.earliestStep = null;
     state.hasMore = false;
     state.loadedMessages = [];
+    state.queuedMessages = [];
+    state.unseenScrollCount = 0;
     state.isRunning = Boolean(conv.is_running);
+    state.runningStatusText = '思考中...';
+    renderQueuedPanel();
+    updateScrollBottomBtn();
+    syncComposerButtons(state.isRunning);
 
     markConvRead(conv.id, conv.mtime);
     $('active-conv-title').textContent = conv.title;
     const projWrap = $('project-dropdown');
     if (projWrap) projWrap.style.display = 'none';
-    const expBtn = $('btn-export-conv-md');
-    if (expBtn) expBtn.style.display = 'inline-flex';
 
     $('messages-inner').innerHTML = '<div class="empty-hint">加载中...</div>';
     renderHistoryRail();
@@ -855,29 +1119,42 @@
       } else if (msgs.length) {
         const emptyEl = inner.querySelector('.empty-hint');
         if (emptyEl) emptyEl.remove();
+        let addedCnt = 0;
         msgs.forEach(m => {
           if (!state.loadedMessages.some(x => x.step === m.step)) {
             state.loadedMessages.push(m);
             inner.appendChild(createMessageNode(m));
+            addedCnt += 1;
           }
         });
+        if (addedCnt > 0 && !atBottom) {
+          state.unseenScrollCount += addedCnt;
+        }
       }
 
       state.isRunning = Boolean(res.is_running);
+      state.runningStatusText = (res.running_status_text && String(res.running_status_text).trim()) || '思考中...';
       state.pendingPrompt = res.pending_prompt || null;
-      updateRunningIndicator(state.isRunning);
+      if (Array.isArray(res.queued_messages)) {
+        state.queuedMessages = res.queued_messages;
+      }
+      updateRunningIndicator(state.isRunning, state.runningStatusText);
+      renderQueuedPanel();
       renderPendingPromptCard(state.pendingPrompt);
       renderHistoryRail();
 
       if (mode === 'reset' || (mode === 'incremental' && msgs.length && atBottom)) {
         pane.scrollTop = pane.scrollHeight;
+        state.unseenScrollCount = 0;
       }
+      updateScrollBottomBtn();
 
       if (typeof res.max_step === 'number' && res.max_step > state.maxStep) {
         state.maxStep = res.max_step;
       }
       if (!state.isRunning) {
-        markConvRead(convId, Math.floor(Date.now() / 1000));
+        const curConv = state.conversations.find(c => c.id === convId);
+        markConvRead(convId, (curConv && curConv.mtime) ? curConv.mtime : Math.floor(Date.now() / 1000));
       }
     } catch (_) {}
   }
@@ -1007,12 +1284,16 @@
           autoResizeComposer();
           state.pendingAttachments = [];
           renderAttachments();
+          if (Array.isArray(res.queued_messages)) {
+            state.queuedMessages = res.queued_messages;
+            renderQueuedPanel();
+          }
           state.isRunning = true;
           updateRunningIndicator(true);
-          toast('已发送');
+          toast(res.message || (res.queued ? '已加入排队队列' : '已发送'));
           setTimeout(() => {
             if (state.activeConvId) fetchMessages(state.activeConvId, 'incremental');
-          }, 900);
+          }, res.queued ? 350 : 900);
         } else {
           toast((res && res.message) || '发送失败', 'err');
         }
@@ -1222,10 +1503,6 @@
       toast('导出异常: ' + e.message, 'err');
     }
   }
-  if ($('btn-export-conv-md')) {
-    $('btn-export-conv-md').addEventListener('click', () => exportConvMarkdown(state.activeConvId));
-  }
-
   // 会话上下文菜单（重命名 / 导出 Markdown / 归档 / 恢复 / 删除）
   const ctxMenu = $('conv-context-menu');
   if (ctxMenu) {
@@ -1579,6 +1856,41 @@
   if ($('btn-dismiss-lan')) {
     $('btn-dismiss-lan').addEventListener('click', () => { $('lan-switch-banner').style.display = 'none'; });
   }
+  if ($('btn-retry-conn')) {
+    $('btn-retry-conn').addEventListener('click', () => refreshAllActive());
+  }
+  if ($('messages-pane')) {
+    $('messages-pane').addEventListener('scroll', updateScrollBottomBtn, { passive: true });
+  }
+  if ($('btn-scroll-bottom')) {
+    $('btn-scroll-bottom').addEventListener('click', () => {
+      const pane = $('messages-pane');
+      state.unseenScrollCount = 0;
+      state.autoScrollingUntil = Date.now() + 900;
+      $('btn-scroll-bottom').style.display = 'none';
+      if (pane) pane.scrollTo({ top: pane.scrollHeight, behavior: 'smooth' });
+    });
+  }
+
+  // 页面切后台/息屏暂停轮询省电省流，切回前台立即补偿刷新
+  document.addEventListener('visibilitychange', () => {
+    if (!state.isAppVisible) return;
+    if (document.hidden) {
+      clearTimers();
+    } else {
+      refreshAllActive();
+      startTimers();
+    }
+  });
+  window.addEventListener('offline', () => {
+    if (state.isAppVisible) setOfflineState(true, '当前网络已离线，恢复连接后将自动同步...');
+  });
+  window.addEventListener('online', () => {
+    if (state.isAppVisible) {
+      setOfflineState(false);
+      refreshAllActive();
+    }
+  });
 
   // 注册 PWA Service Worker（浏览器原生支持添加到主屏幕，无需页面额外占位按钮）
   if ('serviceWorker' in navigator) {
