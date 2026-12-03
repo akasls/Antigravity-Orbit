@@ -3877,6 +3877,245 @@ console.log('NODE_PROXY_PATCH_OK');
             res_det = api.detect_local_proxy()
             self.assertFalse(res_det["detected"])
 
+    def test_remote_tool_error_filter_and_live_task_progress(self):
+        """验证中间工具报错不再误显示为聊天错误气泡，且实时提取 update_steps / update_focus / recent_actions"""
+        import tempfile
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+
+        with tempfile.TemporaryDirectory() as td:
+            brain_root = Path(td)
+            cid = "conv-progress-test-01"
+            log_dir = brain_root / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            t_file = log_dir / "transcript.jsonl"
+
+            steps_payload = json.dumps([
+                {"title": "排查报错根因", "status": "done"},
+                {"title": "修复错误气泡过滤", "status": "done"},
+                {"title": "渲染实时任务进度卡片", "status": "in_progress"},
+                {"title": "运行测试验证", "status": "pending"},
+            ], ensure_ascii=False)
+
+            lines = [
+                # Turn 1 用户输入
+                json.dumps({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "created_at": "2026-12-03T15:10:00+08:00",
+                    "content": "<USER_REQUEST>旧问题</USER_REQUEST>",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-03T15:10:05+08:00",
+                    "content": "旧回复",
+                    "tool_calls": [{"name": "update_focus", "args": {"focus": json.dumps("旧轮焦点")}}],
+                }, ensure_ascii=False),
+                # Turn 2 新用户输入（应重置上一轮进度）
+                json.dumps({
+                    "step_index": 2, "source": "USER", "type": "USER_INPUT",
+                    "created_at": "2026-12-03T15:15:00+08:00",
+                    "content": "<USER_REQUEST>帮我修一下远程控制报错和进度显示</USER_REQUEST>",
+                }, ensure_ascii=False),
+                # 中间工具报错（GENERIC + ERROR + Encountered error in step execution）-> 必须过滤
+                json.dumps({
+                    "step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+                    "created_at": "2026-12-03T15:15:02+08:00",
+                    "content": "Created At: 2026-12-03T15:15:02+08:00\nEncountered error in step execution: file does not exist",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 4, "source": "MODEL", "type": "EDIT_FILE", "status": "ERROR",
+                    "created_at": "2026-12-03T15:15:05+08:00",
+                    "content": "Encountered error in step execution: target content not found in the file",
+                }, ensure_ascii=False),
+                # 模型工具调用：update_steps + update_focus + read_file + edit_file + run_command
+                json.dumps({
+                    "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-03T15:15:10+08:00",
+                    "content": "",
+                    "tool_calls": [
+                        {"name": "update_steps", "args": {"steps": steps_payload}},
+                        {"name": "update_focus", "args": {"focus": json.dumps("渲染远程控制实时进度卡片")}},
+                        {"name": "read_file", "args": {"Path": json.dumps("d:\\dev\\core\\remote_control.py")}},
+                        {"name": "edit_file", "args": {"Path": json.dumps("d:\\dev\\core\\web\\remote\\app.js")}},
+                        {"name": "run_command", "args": {"toolSummary": json.dumps("Unit test execution")}},
+                    ],
+                }, ensure_ascii=False),
+            ]
+            t_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            RemoteController._transcript_cache.pop(cid, None)
+            with patch("core.remote_control.BRAIN_DIR", brain_root), \
+                 patch.object(RemoteController, "_get_ls_trajectory_state", return_value=(True, [], "思考中...")):
+                res = RemoteController.get_conversation_messages(cid, after_step=-1, max_messages=30)
+
+            self.assertTrue(res["success"])
+            # 不应出现任何中间工具误报错误气泡
+            err_msgs = [m for m in res["messages"] if m["role"] == "error"]
+            self.assertEqual(err_msgs, [], f"Intermediate tool errors should be filtered, got {err_msgs}")
+
+            # 实时进度应被正确提取且重置自 Turn 2
+            self.assertEqual(res["running_status_text"], "渲染远程控制实时进度卡片")
+            tp = res["task_progress"]
+            self.assertIsNotNone(tp)
+            self.assertEqual(tp["focus"], "渲染远程控制实时进度卡片")
+            self.assertEqual(tp["done_steps"], 2)
+            self.assertEqual(tp["total_steps"], 4)
+            self.assertEqual(tp["turn_steps"], 3)
+            self.assertEqual(tp["current_action"], "执行命令：Unit test execution")
+            self.assertEqual([a["label"] for a in tp["recent_actions"]], [
+                "读取 remote_control.py",
+                "编辑 app.js",
+                "执行命令：Unit test execution",
+            ])
+
+            # 增量追加一条真正的系统级 ERROR_MESSAGE -> 应正常显示为 error 气泡
+            with open(t_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "step_index": 6, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "ERROR",
+                    "created_at": "2026-12-03T15:15:20+08:00",
+                    "content": "Model quota exceeded, please switch account.",
+                }, ensure_ascii=False) + "\n")
+
+            with patch("core.remote_control.BRAIN_DIR", brain_root), \
+                 patch.object(RemoteController, "_get_ls_trajectory_state", return_value=(False, [], "")):
+                res2 = RemoteController.get_conversation_messages(cid, after_step=5, max_messages=30)
+
+            self.assertTrue(res2["success"])
+            self.assertEqual(len(res2["messages"]), 1)
+            self.assertEqual(res2["messages"][0]["role"], "error")
+            self.assertIn("Model quota exceeded", res2["messages"][0]["text"])
+            self.assertIsNone(res2["task_progress"])
+            RemoteController._transcript_cache.pop(cid, None)
+
+        # 验证前端实时进度卡片与精简顶栏/现代额度胶囊样式和 DOM 布局
+        root = Path(__file__).resolve().parent.parent
+        html_txt = (root / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
+        js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(".task-progress-card", css_txt)
+        self.assertIn("formatWorkDuration", js_txt)
+        self.assertIn("btn-toggle-task-progress", js_txt)
+        self.assertNotIn('id="btn-switch-acc"', html_txt)
+        self.assertNotIn('id="btn-new-chat-mobile"', html_txt)
+        # 切换主题按钮应位于侧边栏底部 .account-btns，而非右上角 .topbar-right
+        sidebar_sec = html_txt.split('<div class="sidebar-bottom">', 1)[1].split("</aside>", 1)[0]
+        topbar_sec = html_txt.split('<header class="topbar">', 1)[1].split("</header>", 1)[0]
+        self.assertIn('id="btn-toggle-theme"', sidebar_sec)
+        self.assertNotIn('id="btn-toggle-theme"', topbar_sec)
+        self.assertIn(".tqp-bar-fill", css_txt)
+        self.assertIn("renderTopbarQuotaPill", js_txt)
+
+    def test_remote_artifacts_brain_assets_deeplink_and_pwa(self):
+        """验证交付件安全读写、brain 图片资产鉴权/路径隔离、内联图重写、企微直达链接及 PWA 缓存策略"""
+        import tempfile
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+        from notifiers.wecom import WeComNotifier
+
+        with tempfile.TemporaryDirectory() as td:
+            brain_root = Path(td)
+            cid = "conv-art-img-01"
+            conv_dir = brain_root / cid
+            (conv_dir / ".system_generated" / "logs").mkdir(parents=True, exist_ok=True)
+            (conv_dir / ".user_uploaded").mkdir(parents=True, exist_ok=True)
+            (conv_dir / "scratch").mkdir(parents=True, exist_ok=True)
+
+            # 合法交付件 vs 需忽略目录
+            (conv_dir / "plan.md").write_text("# 升级方案\n\n- [x] 步骤一\n> 备注\n", encoding="utf-8")
+            (conv_dir / "scratch" / "temp.md").write_text("# 临时草稿", encoding="utf-8")
+            (conv_dir / ".system_generated" / "internal.md").write_text("# 内部日志", encoding="utf-8")
+
+            # 合法图片资产与外部越界文件
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            ai_img = conv_dir / "preview.png"
+            ai_img.write_bytes(png_bytes)
+            user_img = conv_dir / ".user_uploaded" / "u_shot.png"
+            user_img.write_bytes(png_bytes)
+            outside_secret = brain_root / "secret.png"
+            outside_secret.write_bytes(png_bytes)
+            (conv_dir / "code.py").write_text("print(1)", encoding="utf-8")
+
+            with patch("core.remote_control.BRAIN_DIR", brain_root):
+                art_list = RemoteController.list_conversation_artifacts(cid)
+                self.assertTrue(art_list["success"])
+                self.assertEqual(len(art_list["artifacts"]), 1)
+                self.assertEqual(art_list["artifacts"][0]["name"], "plan.md")
+                self.assertEqual(art_list["artifacts"][0]["title"], "升级方案")
+
+                art_doc = RemoteController.read_conversation_artifact(cid, "plan.md")
+                self.assertTrue(art_doc["success"])
+                self.assertIn("升级方案", art_doc["content"])
+
+                # 路径穿越必须被拦截
+                bad_art = RemoteController.read_conversation_artifact(cid, "../secret.png")
+                self.assertFalse(bad_art["success"])
+
+                # brain_asset 图片读取与安全防越界 / 防非图片类型
+                blob, mime = RemoteController.read_brain_asset(cid, "preview.png")
+                self.assertEqual(blob, png_bytes)
+                self.assertEqual(mime, "image/png")
+
+                blob_u, mime_u = RemoteController.read_brain_asset(cid, ".user_uploaded/u_shot.png")
+                self.assertEqual(blob_u, png_bytes)
+                self.assertEqual(mime_u, "image/png")
+
+                blob_trav, err_trav = RemoteController.read_brain_asset(cid, "../secret.png")
+                self.assertIsNone(blob_trav)
+                self.assertIn("invalid", err_trav)
+
+                blob_py, err_py = RemoteController.read_brain_asset(cid, "code.py")
+                self.assertIsNone(blob_py)
+                self.assertIn("unsupported", err_py)
+
+                # _parse_transcript_line：本会话内图片重写为鉴权 URL，会话外图片被剔除
+                ai_uri = ai_img.as_uri()
+                out_uri = outside_secret.as_uri()
+                line_ai = json.dumps({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "content": f"预览如下：\n![效果]({ai_uri})\n![越界]({out_uri})\n详见 [plan.md]({conv_dir.as_uri()}/plan.md)",
+                }, ensure_ascii=False)
+                _, _, msg_ai = RemoteController._parse_transcript_line(line_ai, conv_id=cid)
+                self.assertIsNotNone(msg_ai)
+                self.assertIn(f"/api/remote/brain_asset?conv_id={cid}&rel=preview.png", msg_ai["text"])
+                self.assertNotIn("secret.png", msg_ai["text"])
+                self.assertIn("`plan.md`", msg_ai["text"])
+
+                # 用户上传图片提取
+                line_u = json.dumps({
+                    "step_index": 0, "source": "USER", "type": "USER_INPUT",
+                    "content": f"<USER_REQUEST>帮我看下这张图</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- {user_img.as_posix()}\n</ADDITIONAL_METADATA>",
+                }, ensure_ascii=False)
+                _, _, msg_u = RemoteController._parse_transcript_line(line_u, conv_id=cid)
+                self.assertIsNotNone(msg_u)
+                self.assertIn("帮我看下这张图", msg_u["text"])
+                self.assertIn("/api/remote/brain_asset?conv_id=conv-art-img-01&rel=.user_uploaded/u_shot.png", msg_u["text"])
+
+        # 企业微信直达链接升级为 Markdown
+        wc = WeComNotifier({"webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo"})
+        captured = {}
+        def fake_post(payload):
+            captured["payload"] = payload
+            return True, "ok"
+        with patch.object(wc, "_post_body", side_effect=fake_post):
+            ok = wc.send("DemoProj", "正常完成", "任务完成\n\n远程查看: https://demo.trycloudflare.com/?conv=abc")
+        self.assertTrue(ok)
+        self.assertEqual(captured["payload"]["msgtype"], "markdown")
+        self.assertIn("[打开远程会话](https://demo.trycloudflare.com/?conv=abc)", captured["payload"]["markdown"]["content"])
+
+        # PWA sw.js 与前端 Toast/排版/灯箱/标题关键代码检查
+        root = Path(__file__).resolve().parent.parent
+        sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
+        css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
+        js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("orbit-remote-v2", sw_txt)
+        self.assertIn("cache.put", sw_txt)
+        self.assertIn("top: 58px;", css_txt)
+        self.assertIn("openArtifactsModal", js_txt)
+        self.assertIn("openImageLightbox", js_txt)
+        self.assertIn("updateDocumentTitle", js_txt)
+        self.assertIn("md-quote", js_txt)
+        self.assertIn("md-task", js_txt)
+
 if __name__ == "__main__":
     unittest.main()
 

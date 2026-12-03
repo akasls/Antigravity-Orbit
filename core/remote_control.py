@@ -1091,8 +1091,49 @@ class RemoteController:
         result.sort(key=lambda x: (1 if x["is_running"] else 0, x["mtime"]), reverse=True)
         return result
 
-    @staticmethod
-    def _parse_transcript_line(raw_line: str) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    _BRAIN_IMAGE_MIME = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+    }
+
+    @classmethod
+    def _brain_asset_url_if_inside(cls, conv_id: str, raw_ref: str) -> Optional[str]:
+        """若本地路径或 file:/// URI 指向当前会话 brain/<conv_id>/ 内的合法图片，返回鉴权访问 URL"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return None
+        s = str(raw_ref or "").strip()
+        if not s:
+            return None
+        if s.lower().startswith("file:///"):
+            s = urllib.parse.unquote(s[8:])
+            # macOS/Linux file:///Users/... 需保留前导 /
+            if os.name != "nt" and not s.startswith("/"):
+                s = "/" + s
+        elif s.lower().startswith("file://"):
+            s = urllib.parse.unquote(s[7:])
+        try:
+            conv_root = (BRAIN_DIR / cid).resolve()
+            target = Path(s).resolve()
+            if target.suffix.lower() not in cls._BRAIN_IMAGE_MIME:
+                return None
+            if not target.is_relative_to(conv_root):
+                return None
+            rel = target.relative_to(conv_root).as_posix()
+            return f"/api/remote/brain_asset?conv_id={urllib.parse.quote(cid)}&rel={urllib.parse.quote(rel)}"
+        except Exception:
+            return None
+
+    @classmethod
+    def _parse_transcript_line(
+        cls,
+        raw_line: str,
+        conv_id: str = "",
+    ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         raw = raw_line.strip()
         if not raw:
             return None, None, None
@@ -1112,11 +1153,23 @@ class RemoteController:
 
         src = obj.get("source") or ""
         mtype = obj.get("type") or ""
-        content = (obj.get("content") or "").strip()
+        raw_content = (obj.get("content") or "").strip()
+        content = raw_content
         status = obj.get("status") or ""
 
         role = ""
         if src == "USER" or mtype == "USER_INPUT":
+            # 提取用户上传的图片附件路径（位于 <ADDITIONAL_METADATA> 中）
+            uploaded_img_md: List[str] = []
+            if conv_id and "<ADDITIONAL_METADATA>" in raw_content:
+                m_meta = re.search(r"<ADDITIONAL_METADATA>([\s\S]*?)</ADDITIONAL_METADATA>", raw_content)
+                if m_meta:
+                    for line_m in m_meta.group(1).splitlines():
+                        mm = re.match(r"^\s*-\s+(.+?\.(?:png|jpe?g|gif|webp|svg))\s*$", line_m.strip(), re.IGNORECASE)
+                        if mm:
+                            u = cls._brain_asset_url_if_inside(conv_id, mm.group(1).strip())
+                            if u:
+                                uploaded_img_md.append(f"![附件图片]({u})")
             m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
             if m_req:
                 content = m_req.group(1).strip()
@@ -1126,17 +1179,35 @@ class RemoteController:
                     "",
                     content,
                 ).strip()
+            if uploaded_img_md:
+                content = (content + "\n\n" + "\n".join(uploaded_img_md)).strip()
             if not content or content.startswith("The following is a <SYSTEM_MESSAGE>"):
                 return s_idx, obj, None
             role = "user"
-        elif status == "ERROR" or mtype == "ERROR_MESSAGE":
+        elif mtype == "ERROR_MESSAGE" or (
+            status == "ERROR"
+            and mtype not in ("GENERIC", "VIEW_FILE", "READ_FILE", "EDIT_FILE", "WRITE_FILE", "CODE_ACTION", "RUN_COMMAND", "TOOL_RESULT")
+            and not content.startswith("Created At:")
+            and "Encountered error in step execution:" not in content
+        ):
             if not content:
                 return s_idx, obj, None
             role = "error"
         elif src == "MODEL" and mtype == "PLANNER_RESPONSE":
             content = re.sub(r"<thought>[\s\S]*?</thought>", "", content).strip()
-            content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content)
-            content = re.sub(r"!\[[^\]]*\]\(file:///[^)]+\)", "", content).strip()
+
+            def _repl_img(match: re.Match) -> str:
+                alt = (match.group(1) or "图片").strip() or "图片"
+                ref = (match.group(2) or "").strip()
+                asset_url = cls._brain_asset_url_if_inside(conv_id, ref)
+                if asset_url:
+                    return f"![{alt}]({asset_url})"
+                return ""
+
+            # 先处理内嵌图片（保留本会话 brain 内图片为安全鉴权链接，剔除其它本地路径图片）
+            content = re.sub(r"!\[([^\]]*)\]\((file:///[^)]+|/[^)]+|[A-Za-z]:[/\\][^)]+)\)", _repl_img, content)
+            # 再将剩余本地文件链接转为行内代码标签
+            content = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"`\1`", content).strip()
             if not content:
                 return s_idx, obj, None
             role = "assistant"
@@ -1184,9 +1255,178 @@ class RemoteController:
                     }
         return None
 
+    @staticmethod
+    def _unquote_tool_arg(raw_val: Any) -> str:
+        if raw_val is None:
+            return ""
+        if isinstance(raw_val, str):
+            s = raw_val.strip()
+            if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+                try:
+                    decoded = json.loads(s)
+                    if isinstance(decoded, str):
+                        return decoded.strip()
+                except Exception:
+                    pass
+            return s
+        return str(raw_val).strip()
+
+    @staticmethod
+    def _parse_iso_ts(raw_ts: Any) -> int:
+        s = str(raw_ts or "").strip()
+        if not s:
+            return 0
+        try:
+            from datetime import datetime
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            return int(datetime.fromisoformat(s).timestamp())
+        except Exception:
+            return 0
+
     @classmethod
-    def _load_transcript_cached(cls, cid: str, t_path: Path) -> Tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
-        """按 (path, mtime_ns, size) 缓存并用字节偏移增量解析 transcript.jsonl，避免 2.2s 轮询全量重读"""
+    def _new_turn_progress(cls, started_ts: int = 0) -> Dict[str, Any]:
+        return {
+            "started_ts": int(started_ts or 0),
+            "last_activity_ts": int(started_ts or 0),
+            "turn_steps": 0,
+            "focus": "",
+            "current_action": "",
+            "steps": [],
+            "recent_actions": [],
+            "subagent_roles": [],
+            "bg_commands": 0,
+        }
+
+    @classmethod
+    def _update_turn_progress(cls, prog: Dict[str, Any], obj: Dict[str, Any], parsed_msg: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(obj, dict):
+            return
+        src = obj.get("source") or ""
+        mtype = obj.get("type") or ""
+        ts = cls._parse_iso_ts(obj.get("created_at"))
+
+        # 新的真实用户输入 -> 重置本轮进度追踪
+        if parsed_msg and parsed_msg.get("role") == "user":
+            prog["started_ts"] = ts or int(time.time())
+            prog["last_activity_ts"] = prog["started_ts"]
+            prog["turn_steps"] = 0
+            prog["focus"] = ""
+            prog["current_action"] = ""
+            prog["steps"] = []
+            prog["recent_actions"] = []
+            prog["subagent_roles"] = []
+            prog["bg_commands"] = 0
+            return
+
+        if src == "USER" or mtype == "USER_INPUT":
+            return
+
+        prog["turn_steps"] = int(prog.get("turn_steps") or 0) + 1
+        if ts > int(prog.get("last_activity_ts") or 0):
+            prog["last_activity_ts"] = ts
+        if not prog.get("started_ts") and ts > 0:
+            prog["started_ts"] = ts
+
+        tcs = obj.get("tool_calls")
+        if not isinstance(tcs, list):
+            return
+
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            name = str(tc.get("name") or "").strip()
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            if not name:
+                continue
+
+            if name == "update_steps":
+                raw_steps = args.get("steps")
+                parsed_steps = None
+                try:
+                    parsed_steps = json.loads(raw_steps) if isinstance(raw_steps, str) else raw_steps
+                except Exception:
+                    parsed_steps = None
+                if isinstance(parsed_steps, list):
+                    clean_steps = []
+                    for st_item in parsed_steps[:12]:
+                        if not isinstance(st_item, dict):
+                            continue
+                        title = str(st_item.get("title") or "").strip()
+                        st_val = str(st_item.get("status") or "pending").strip().lower()
+                        if title:
+                            clean_steps.append({"title": title[:120], "status": st_val})
+                    if clean_steps:
+                        prog["steps"] = clean_steps
+                continue
+
+            if name == "update_focus":
+                foc = cls._unquote_tool_arg(args.get("focus"))
+                if foc:
+                    prog["focus"] = foc[:140]
+                continue
+
+            label = ""
+            kind = "tool"
+            if name in ("read_file", "view_file", "view_file_outline", "view_code_item"):
+                p_val = cls._unquote_tool_arg(args.get("Path") or args.get("AbsolutePath"))
+                base = Path(p_val.replace("\\", "/")).name if p_val else ""
+                label = f"读取 {base}" if base else "读取文件"
+                kind = "read"
+            elif name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+                p_val = cls._unquote_tool_arg(args.get("Path") or args.get("TargetFile"))
+                base = Path(p_val.replace("\\", "/")).name if p_val else ""
+                label = f"编辑 {base}" if base else "编辑代码"
+                kind = "edit"
+            elif name in ("write_file", "write_to_file"):
+                p_val = cls._unquote_tool_arg(args.get("Path") or args.get("TargetFile"))
+                base = Path(p_val.replace("\\", "/")).name if p_val else ""
+                label = f"写入 {base}" if base else "写入文件"
+                kind = "write"
+            elif name == "run_command":
+                summary = cls._unquote_tool_arg(args.get("toolSummary"))
+                if not summary:
+                    cmd = cls._unquote_tool_arg(args.get("CommandLine"))
+                    summary = (cmd[:36] + "...") if len(cmd) > 36 else cmd
+                label = f"执行命令：{summary}" if summary else "执行终端命令"
+                kind = "cmd"
+                prog["bg_commands"] = int(prog.get("bg_commands") or 0) + 1
+            elif name in ("invoke_subagent", "send_message"):
+                role_s = cls._unquote_tool_arg(args.get("Role") or args.get("TypeName"))
+                label = f"运行子代理：{role_s}" if role_s else "调度子代理"
+                kind = "agent"
+                if name == "invoke_subagent":
+                    roles = prog.setdefault("subagent_roles", [])
+                    r_lbl = (role_s or "子代理")[:40]
+                    if r_lbl not in roles:
+                        roles.append(r_lbl)
+                        if len(roles) > 6:
+                            del roles[:-6]
+            elif name in ("search_web", "read_url_content"):
+                q_s = cls._unquote_tool_arg(args.get("query") or args.get("Url"))
+                label = f"联网检索：{q_s[:32]}" if q_s else "联网检索"
+                kind = "web"
+            elif name in ("grep_search", "find_by_name", "list_dir"):
+                label = "检索项目代码"
+                kind = "read"
+            elif name in ("ask_question",):
+                label = "等待用户确认"
+                kind = "wait"
+            else:
+                label = f"执行 {name}"
+                kind = "tool"
+
+            if label:
+                prog["current_action"] = label
+                rec = prog.setdefault("recent_actions", [])
+                if not rec or rec[-1].get("label") != label:
+                    rec.append({"label": label[:80], "kind": kind, "ts": ts})
+                    if len(rec) > 6:
+                        del rec[:-6]
+
+    @classmethod
+    def _load_transcript_cached(cls, cid: str, t_path: Path) -> Tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]], Dict[str, Any]]:
+        """按 (path, mtime_ns, size) 缓存并用字节偏移增量解析 transcript.jsonl（同步提取本轮实时进度与步骤清单）"""
         st = t_path.stat()
         path_str = str(t_path)
         mtime_ns = int(st.st_mtime_ns)
@@ -1199,9 +1439,15 @@ class RemoteController:
                 and entry["path"] == path_str
                 and entry["mtime_ns"] == mtime_ns
                 and entry["size"] == size
+                and "turn_progress" in entry
             ):
                 entry["ts"] = time.time()
-                return list(entry["all_msgs"]), int(entry["max_step"]), entry["pending_prompt"]
+                return (
+                    list(entry["all_msgs"]),
+                    int(entry["max_step"]),
+                    entry["pending_prompt"],
+                    cls._clone_turn_progress(entry["turn_progress"]),
+                )
 
             # 增量追加场景：同一文件体积增大且已有合法偏移，仅 seek 读新增完整行
             can_inc = (
@@ -1209,16 +1455,19 @@ class RemoteController:
                 and entry["path"] == path_str
                 and size > entry["size"]
                 and 0 <= entry["offset"] <= size
+                and "turn_progress" in entry
             )
             if can_inc:
                 all_msgs = list(entry["all_msgs"])
                 max_step = int(entry["max_step"])
                 last_raw_obj = entry["last_raw_obj"]
+                turn_progress = cls._clone_turn_progress(entry["turn_progress"])
                 start_off = int(entry["offset"])
             else:
                 all_msgs = []
                 max_step = -1
                 last_raw_obj = None
+                turn_progress = cls._new_turn_progress()
                 start_off = 0
 
         with open(t_path, "rb") as f:
@@ -1239,23 +1488,25 @@ class RemoteController:
 
             if complete_bytes:
                 for line_str in complete_bytes.decode("utf-8", errors="replace").splitlines():
-                    s_idx, obj, parsed_msg = cls._parse_transcript_line(line_str)
+                    s_idx, obj, parsed_msg = cls._parse_transcript_line(line_str, conv_id=cid)
                     if s_idx is not None:
                         last_raw_obj = obj
                         if s_idx > max_step:
                             max_step = s_idx
                         if parsed_msg is not None:
                             all_msgs.append(parsed_msg)
+                        cls._update_turn_progress(turn_progress, obj, parsed_msg)
 
             # 兼容文件末尾无换行符的完整 JSON 行（不推进 offset，避免后续写入半行错位）
             if trailing_bytes.strip():
-                s_idx, obj, parsed_msg = cls._parse_transcript_line(trailing_bytes.decode("utf-8", errors="replace"))
+                s_idx, obj, parsed_msg = cls._parse_transcript_line(trailing_bytes.decode("utf-8", errors="replace"), conv_id=cid)
                 if s_idx is not None:
                     last_raw_obj = obj
                     if s_idx > max_step:
                         max_step = s_idx
                     if parsed_msg is not None:
                         all_msgs.append(parsed_msg)
+                    cls._update_turn_progress(turn_progress, obj, parsed_msg)
         else:
             new_offset = start_off
 
@@ -1271,6 +1522,7 @@ class RemoteController:
                 "max_step": max_step,
                 "last_raw_obj": last_raw_obj,
                 "pending_prompt": pending_prompt,
+                "turn_progress": cls._clone_turn_progress(turn_progress),
                 "ts": time.time(),
             }
             if len(cls._transcript_cache) > cls._TRANSCRIPT_CACHE_MAX:
@@ -1278,7 +1530,159 @@ class RemoteController:
                 if oldest_cid != cid:
                     cls._transcript_cache.pop(oldest_cid, None)
 
-        return list(all_msgs), max_step, pending_prompt
+        return list(all_msgs), max_step, pending_prompt, turn_progress
+
+    @staticmethod
+    def _clone_turn_progress(tp: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "started_ts": int(tp.get("started_ts") or 0),
+            "last_activity_ts": int(tp.get("last_activity_ts") or 0),
+            "turn_steps": int(tp.get("turn_steps") or 0),
+            "focus": str(tp.get("focus") or ""),
+            "current_action": str(tp.get("current_action") or ""),
+            "steps": [dict(s) for s in (tp.get("steps") or [])],
+            "recent_actions": [dict(a) for a in (tp.get("recent_actions") or [])],
+            "subagent_roles": list(tp.get("subagent_roles") or []),
+            "bg_commands": int(tp.get("bg_commands") or 0),
+        }
+
+    @staticmethod
+    def _count_running_child_subagents(cid: str) -> int:
+        """检查 SQLite 数据库中当前主会话下是否有正在运行的子代理"""
+        if not cid:
+            return 0
+        try:
+            if not DB_PATH.exists():
+                return 0
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)
+            cur = con.cursor()
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            cnt = 0
+            if "parent_conversation_id" in cols:
+                row = cur.execute(
+                    "SELECT COUNT(*) FROM conversation_summaries WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR COALESCE(not_fully_idle, 0) != 0);",
+                    (cid,),
+                ).fetchone()
+                cnt = int(row[0] or 0) if row else 0
+            con.close()
+            return cnt
+        except Exception:
+            return 0
+
+    @classmethod
+    def list_conversation_artifacts(cls, conv_id: str) -> Dict[str, Any]:
+        """列出指定会话目录下生成的交付件 Markdown 文档（严格限定于 brain/<conv_id>/ 内）"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return {"success": False, "message": "无效的会话 ID", "artifacts": []}
+        conv_dir = BRAIN_DIR / cid
+        if not conv_dir.exists() or not conv_dir.is_dir():
+            return {"success": True, "conv_id": cid, "artifacts": []}
+        skip_dirs = {".system_generated", ".user_uploaded", "scratch", "browser_sandbox"}
+        items: List[Dict[str, Any]] = []
+        try:
+            conv_root = conv_dir.resolve()
+            for root_s, dirs, files in os.walk(conv_root):
+                dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+                root_p = Path(root_s)
+                # 限制深度不超过 2 层，防止误扫嵌套大目录
+                try:
+                    depth = len(root_p.relative_to(conv_root).parts)
+                except Exception:
+                    depth = 99
+                if depth > 2:
+                    dirs[:] = []
+                    continue
+                for fname in files:
+                    if not fname.lower().endswith(".md") or fname.endswith(".resolved.md"):
+                        continue
+                    fp = root_p / fname
+                    try:
+                        st = fp.stat()
+                        rel = fp.relative_to(conv_root).as_posix()
+                        title = fp.stem
+                        # 尝试读取首行 # 标题以更友好展示
+                        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                            for _ in range(8):
+                                ln = f.readline()
+                                if not ln:
+                                    break
+                                ln_s = ln.strip()
+                                if ln_s.startswith("#"):
+                                    t_clean = ln_s.lstrip("#").strip()
+                                    if t_clean:
+                                        title = t_clean[:80]
+                                        break
+                        items.append({
+                            "name": fname,
+                            "rel_path": rel,
+                            "title": title,
+                            "size": int(st.st_size),
+                            "mtime": int(st.st_mtime),
+                        })
+                    except Exception:
+                        continue
+            items.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+            return {"success": True, "conv_id": cid, "artifacts": items[:30]}
+        except Exception as e:
+            return {"success": False, "message": f"读取交付件列表失败: {e}", "artifacts": []}
+
+    @classmethod
+    def read_conversation_artifact(cls, conv_id: str, rel_path: str) -> Dict[str, Any]:
+        """安全读取指定会话内的单个 Markdown 交付件正文"""
+        cid = str(conv_id or "").strip()
+        rel = str(rel_path or "").strip().replace("\\", "/")
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return {"success": False, "message": "无效的会话 ID"}
+        if not rel or ".." in rel.split("/") or rel.startswith("/"):
+            return {"success": False, "message": "非法的交付件路径"}
+        try:
+            conv_root = (BRAIN_DIR / cid).resolve()
+            target = (conv_root / rel).resolve()
+            if not target.is_relative_to(conv_root):
+                return {"success": False, "message": "禁止越界访问"}
+            if not target.exists() or not target.is_file():
+                return {"success": False, "message": "交付件不存在"}
+            if target.suffix.lower() not in (".md", ".txt"):
+                return {"success": False, "message": "仅支持预览 Markdown 或文本交付件"}
+            if target.stat().st_size > 256 * 1024:
+                raw = target.read_bytes()[: 256 * 1024].decode("utf-8", errors="replace") + "\n\n... (文件过大，已截断预览前 256KB)"
+            else:
+                raw = target.read_text(encoding="utf-8", errors="replace")
+            return {
+                "success": True,
+                "conv_id": cid,
+                "name": target.name,
+                "rel_path": target.relative_to(conv_root).as_posix(),
+                "content": raw,
+            }
+        except Exception as e:
+            return {"success": False, "message": f"读取交付件失败: {e}"}
+
+    @classmethod
+    def read_brain_asset(cls, conv_id: str, rel_path: str) -> Tuple[Optional[bytes], str]:
+        """安全读取指定会话 brain/<conv_id>/ 内的图片资产（严格防路径穿越与类型白名单）"""
+        cid = str(conv_id or "").strip()
+        rel = str(rel_path or "").strip().replace("\\", "/")
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return None, "invalid conv_id"
+        if not rel or ".." in rel.split("/") or rel.startswith("/"):
+            return None, "invalid rel_path"
+        try:
+            conv_root = (BRAIN_DIR / cid).resolve()
+            target = (conv_root / rel).resolve()
+            if not target.is_relative_to(conv_root):
+                return None, "forbidden"
+            if not target.exists() or not target.is_file():
+                return None, "not found"
+            mime = cls._BRAIN_IMAGE_MIME.get(target.suffix.lower())
+            if not mime:
+                return None, "unsupported media type"
+            if target.stat().st_size > 15 * 1024 * 1024:
+                return None, "asset too large"
+            return target.read_bytes(), mime
+        except Exception as e:
+            return None, str(e)
 
     @classmethod
     def get_conversation_messages(
@@ -1288,7 +1692,7 @@ class RemoteController:
         max_messages: int = 24,
         before_step: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """分页/增量读取指定会话的 transcript.jsonl 步骤流（带增量字节偏移缓存，极大降低轮询开销）"""
+        """分页/增量读取指定会话的 transcript.jsonl 步骤流（带增量字节偏移缓存与本轮实时进度）"""
         cid = str(conv_id or "").strip()
         if not cid or "/" in cid or "\\" in cid or ".." in cid:
             return {"success": False, "message": "无效的会话 ID", "messages": [], "max_step": after_step}
@@ -1306,12 +1710,14 @@ class RemoteController:
                 "has_more": False,
                 "is_running": is_running,
                 "running_status_text": running_status_text if is_running else "",
+                "task_progress": None,
                 "pending_prompt": None,
                 "queued_messages": cls.list_queued_messages(cid, ls_queued=ls_queued),
+                "artifact_count": len((cls.list_conversation_artifacts(cid).get("artifacts") or [])),
             }
 
         try:
-            cached_msgs, file_max_step, pending_prompt = cls._load_transcript_cached(cid, t_path)
+            cached_msgs, file_max_step, pending_prompt, turn_progress = cls._load_transcript_cached(cid, t_path)
             max_step = max(int(after_step), int(file_max_step))
 
             filtered_msgs = []
@@ -1335,13 +1741,47 @@ class RemoteController:
             return {"success": False, "message": f"读取会话记录失败: {e}", "messages": [], "max_step": int(after_step), "has_more": False}
 
         # 检查实时运行状态、当前执行步骤提示与排队消息（优先实时 language_server，兜底本地 SQLite 与 Orbit 队列）
-        ls_running, ls_queued, running_status_text = cls._get_ls_trajectory_state(cid)
+        ls_running, ls_queued, ls_status_text = cls._get_ls_trajectory_state(cid)
         if ls_running is not None:
             is_running = ls_running
         else:
             is_running = cls._is_db_conversation_running(cid)
 
         queued_messages = cls.list_queued_messages(cid, ls_queued=ls_queued)
+        artifact_count = len((cls.list_conversation_artifacts(cid).get("artifacts") or []))
+
+        best_status = ""
+        task_progress_payload = None
+        if is_running:
+            steps_list = turn_progress.get("steps") or []
+            done_cnt = sum(1 for s in steps_list if s.get("status") == "done")
+            focus_txt = str(turn_progress.get("focus") or "").strip()
+            cur_act = str(turn_progress.get("current_action") or "").strip()
+            running_subagents = cls._count_running_child_subagents(cid)
+            if focus_txt:
+                best_status = focus_txt
+            elif ls_status_text and ls_status_text != "思考中...":
+                best_status = ls_status_text
+            elif cur_act:
+                best_status = f"正在{cur_act}..."
+            else:
+                best_status = "思考中..."
+
+            task_progress_payload = {
+                "started_ts": int(turn_progress.get("started_ts") or 0),
+                "last_activity_ts": int(turn_progress.get("last_activity_ts") or 0),
+                "turn_steps": int(turn_progress.get("turn_steps") or 0),
+                "focus": focus_txt,
+                "current_action": cur_act,
+                "ls_status": ls_status_text if (ls_status_text and ls_status_text != "思考中...") else "",
+                "steps": steps_list,
+                "done_steps": done_cnt,
+                "total_steps": len(steps_list),
+                "recent_actions": turn_progress.get("recent_actions") or [],
+                "running_subagents": running_subagents,
+                "subagent_roles": list(turn_progress.get("subagent_roles") or []),
+                "bg_commands": int(turn_progress.get("bg_commands") or 0),
+            }
 
         return {
             "success": True,
@@ -1351,9 +1791,11 @@ class RemoteController:
             "earliest_step": earliest_step,
             "has_more": has_more,
             "is_running": is_running,
-            "running_status_text": (running_status_text or "思考中...") if is_running else "",
+            "running_status_text": best_status,
+            "task_progress": task_progress_payload,
             "pending_prompt": pending_prompt,
             "queued_messages": queued_messages,
+            "artifact_count": artifact_count,
         }
 
     @classmethod
@@ -1518,7 +1960,7 @@ class RemoteController:
         stype = str(active_step.get("type") or "").upper()
         if any(k in stype for k in ("RUN_COMMAND", "COMMAND_STATUS", "SEND_COMMAND_INPUT")):
             return "正在执行终端命令..."
-        if any(k in stype for k in ("EDIT_FILE", "WRITE_FILE", "REPLACE_FILE", "FILE_CHANGE")):
+        if any(k in stype for k in ("EDIT_FILE", "WRITE_FILE", "REPLACE_FILE", "FILE_CHANGE", "CODE_ACTION")):
             return "正在编写与修改代码..."
         if any(k in stype for k in ("VIEW_FILE", "READ_FILE", "VIEW_CODE_ITEM")):
             return "正在阅读文件..."

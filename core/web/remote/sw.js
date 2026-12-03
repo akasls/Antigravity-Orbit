@@ -1,4 +1,4 @@
-const CACHE_NAME = 'orbit-remote-v1';
+const CACHE_NAME = 'orbit-remote-v2';
 const STATIC_ASSETS = ['/remote/', '/remote/app.css', '/remote/app.js', '/remote/manifest.json', '/remote/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -18,9 +18,21 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
+
+  // Network-First + 成功响应回写缓存，确保手机端 PWA 始终加载最新静态资源且离线仍可兜底
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok && resp.type === 'basic') {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

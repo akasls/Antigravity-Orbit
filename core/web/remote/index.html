@@ -58,8 +58,9 @@
         <div class="account-line">
           <div id="acc-email" class="acc-email" title="当前活跃账号">加载中...</div>
           <div class="account-btns">
-            <button type="button" class="icon-btn-sm" id="btn-switch-acc" title="切换账号" aria-label="切换账号">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+            <button type="button" class="icon-btn-sm" id="btn-toggle-theme" title="切换深色 / 亮色主题" aria-label="切换深色 / 亮色主题">
+              <svg id="icon-theme-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+              <svg id="icon-theme-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
             </button>
             <button type="button" class="icon-btn-sm" id="btn-logout" title="退出 Antigravity Orbit" aria-label="退出 Antigravity Orbit">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -90,18 +91,15 @@
           <span id="active-conv-title" class="topbar-title">Antigravity Orbit</span>
         </div>
         <div class="topbar-right">
-          <div id="topbar-quota-pill" class="topbar-quota-pill" role="button" tabindex="0" title="点击查看账号池与切换账号" style="display: none;">
-            <span id="topbar-quota-text">--</span>
-          </div>
+          <button type="button" id="topbar-quota-pill" class="topbar-quota-pill" title="点击查看账号池与切换账号" aria-label="当前账号额度与切换账号" style="display: none;">
+            <span id="topbar-quota-text" class="tqp-inner"></span>
+          </button>
+          <button type="button" class="icon-btn topbar-art-btn" id="btn-remote-artifacts" title="查看当前会话交付件" aria-label="查看当前会话交付件" style="display: none;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span id="artifacts-count-badge" class="topbar-badge"></span>
+          </button>
           <button type="button" class="icon-btn" id="btn-remote-usage" title="用量统计" aria-label="用量统计">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-          </button>
-          <button type="button" class="icon-btn" id="btn-toggle-theme" title="切换深色 / 亮色主题" aria-label="切换深色 / 亮色主题">
-            <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-            <svg id="icon-theme-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-          </button>
-          <button type="button" class="icon-btn mobile-only" id="btn-new-chat-mobile" title="新建对话" aria-label="新建对话">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
           </button>
         </div>
       </header>
@@ -200,6 +198,29 @@
         <button type="button" class="btn-secondary" id="btn-close-remote-usage">关闭</button>
       </div>
     </div>
+  </div>
+
+  <!-- 交付件文档预览弹窗 -->
+  <div id="modal-remote-artifacts" class="modal-backdrop">
+    <div class="confirm-card remote-artifacts-card">
+      <div class="remote-artifacts-head">
+        <h3>会话交付件</h3>
+        <div class="remote-artifacts-actions">
+          <button type="button" class="btn-secondary btn-xs" id="btn-copy-artifact">复制正文</button>
+          <button type="button" class="btn-secondary btn-xs" id="btn-download-artifact">下载 MD</button>
+          <button type="button" class="btn-secondary btn-xs" id="btn-close-artifacts">关闭</button>
+        </div>
+      </div>
+      <div class="remote-artifacts-tabs" id="artifacts-tabs"></div>
+      <div class="remote-artifacts-body msg-bubble" id="artifacts-preview"></div>
+    </div>
+  </div>
+
+  <!-- 图片全屏灯箱 -->
+  <div id="modal-image-lightbox" class="image-lightbox">
+    <button type="button" class="lightbox-close" id="btn-close-lightbox" aria-label="关闭预览">&times;</button>
+    <img id="lightbox-img" class="lightbox-img" src="" alt="图片预览">
+    <div id="lightbox-caption" class="lightbox-caption"></div>
   </div>
 
   <!-- 会话快捷操作浮层菜单 -->

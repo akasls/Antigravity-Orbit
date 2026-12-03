@@ -48,8 +48,16 @@
     hasMore: false,
     isRunning: false,
     runningStatusText: '思考中...',
+    taskProgress: null,
+    progressCollapsed: false,
+    progressTickTimer: null,
     loadedMessages: [],
     queuedMessages: [],
+    artifactCount: 0,
+    artifactsList: [],
+    activeArtifact: null,
+    finishedUnseenTitle: false,
+    notifAsked: false,
     unseenScrollCount: 0,
     isAppVisible: false,
     netFailCount: 0,
@@ -132,6 +140,7 @@
     });
 
     const formatInline = (s) => s
+      .replace(/!\[([^\]]*)\]\((\/api\/remote\/brain_asset\?[^)\s]+)\)/g, (_, alt, url) => `<figure class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${alt || '图片'}" loading="lazy"></figure>`)
       .replace(/`([^`\n]+)`/g, '<code>$1</code>')
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
@@ -140,22 +149,48 @@
     const lines = safe.split('\n');
     const out = [];
     let inUl = false;
+    let inQuote = false;
+    const closeOpenBlocks = () => {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+    };
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       const trimmed = line.trim();
 
       if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) {
-        if (inUl) { out.push('</ul>'); inUl = false; }
+        closeOpenBlocks();
         const idx = parseInt(trimmed.match(/^@@CODEBLOCK_(\d+)@@$/)[1], 10);
         out.push(codeBlocks[idx] || '');
         i++;
         continue;
       }
 
-      // Markdown 表格识别
-      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())) {
+      // 分隔线 --- / *** / ___
+      if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+        closeOpenBlocks();
+        out.push('<hr class="md-hr">');
+        i++;
+        continue;
+      }
+
+      // 引用块 > ...（esc() 已将 > 转义为 &gt;）
+      if (/^&gt;\s?/.test(trimmed)) {
         if (inUl) { out.push('</ul>'); inUl = false; }
+        if (!inQuote) { out.push('<blockquote class="md-quote">'); inQuote = true; }
+        const qBody = trimmed.replace(/^&gt;\s?/, '');
+        if (qBody) out.push(`<p>${formatInline(qBody)}</p>`);
+        i++;
+        continue;
+      } else if (inQuote) {
+        out.push('</blockquote>');
+        inQuote = false;
+      }
+
+      // Markdown 表格识别（包裹横向滚动容器以适配移动端）
+      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())) {
+        closeOpenBlocks();
         const parseRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => formatInline(c.trim()));
         const headers = parseRow(trimmed);
         i += 2;
@@ -166,13 +201,22 @@
         }
         const thead = `<thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>`;
         const tbody = `<tbody>${bodyRows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>`;
-        out.push(`<table>${thead}${tbody}</table>`);
+        out.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
         continue;
       }
 
-      if (/^#{1,3}\s+/.test(trimmed)) {
-        if (inUl) { out.push('</ul>'); inUl = false; }
-        out.push(`<h3>${formatInline(trimmed.replace(/^#{1,3}\s+/, ''))}</h3>`);
+      if (/^#{1,4}\s+/.test(trimmed)) {
+        closeOpenBlocks();
+        out.push(`<h3>${formatInline(trimmed.replace(/^#{1,4}\s+/, ''))}</h3>`);
+        i++;
+        continue;
+      }
+      // 任务清单 - [x] / - [ ]
+      const taskMatch = trimmed.match(/^[-*•]\s+\[([ xX])\]\s+(.+)$/);
+      if (taskMatch) {
+        if (!inUl) { out.push('<ul>'); inUl = true; }
+        const checked = taskMatch[1].toLowerCase() === 'x';
+        out.push(`<li class="md-task ${checked ? 'done' : 'todo'}"><span class="md-task-box">${checked ? '✓' : ''}</span><span>${formatInline(taskMatch[2])}</span></li>`);
         i++;
         continue;
       }
@@ -186,7 +230,7 @@
       if (trimmed) out.push(`<p>${formatInline(line)}</p>`);
       i++;
     }
-    if (inUl) out.push('</ul>');
+    closeOpenBlocks();
     return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[parseInt(idx, 10)] || '');
   }
 
@@ -296,7 +340,8 @@
     if (state.pollConvTimer) clearInterval(state.pollConvTimer);
     if (state.pollMsgTimer) clearInterval(state.pollMsgTimer);
     if (state.pollOverviewTimer) clearInterval(state.pollOverviewTimer);
-    state.pollConvTimer = state.pollMsgTimer = state.pollOverviewTimer = null;
+    if (state.progressTickTimer) clearInterval(state.progressTickTimer);
+    state.pollConvTimer = state.pollMsgTimer = state.pollOverviewTimer = state.progressTickTimer = null;
   }
 
   function startTimers() {
@@ -313,6 +358,11 @@
     state.pollOverviewTimer = setInterval(() => {
       if (!document.hidden) refreshOverview();
     }, 15000);
+    state.progressTickTimer = setInterval(() => {
+      if (!document.hidden && state.isRunning && state.taskProgress) {
+        tickTaskProgressClock();
+      }
+    }, 1000);
   }
 
   function refreshAllActive() {
@@ -592,24 +642,57 @@
       .catch(() => clearTimeout(timer));
   }
 
+  function renderTopbarQuotaPill(acc) {
+    const quotaPill = $('topbar-quota-pill');
+    const quotaText = $('topbar-quota-text');
+    if (!quotaPill || !quotaText) return;
+    if (!acc) {
+      quotaText.innerHTML = `<span class="tqp-empty">切换账号</span><svg class="tqp-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>`;
+      quotaPill.title = '点击查看账号池与切换账号';
+      quotaPill.style.display = 'inline-flex';
+      return;
+    }
+    const tierRaw = String(acc.tier || 'Free').trim();
+    const tierLow = tierRaw.toLowerCase();
+    const tierCls = tierLow.includes('ultra') ? 'ultra' : (tierLow.includes('pro') ? 'pro' : '');
+    const cPct = Math.max(0, Math.min(100, Math.round(Number(acc.claude_5h_percent ?? 0))));
+    const gPct = Math.max(0, Math.min(100, Math.round(Number(acc.gemini_5h_percent ?? 0))));
+    const levelOf = (p) => (p <= 20 ? 'low' : (p < 50 ? 'warn' : 'ok'));
+    quotaText.innerHTML = `
+      <span class="tqp-tier ${tierCls}">${esc(tierRaw)}</span>
+      <span class="tqp-metrics">
+        <span class="tqp-metric ${levelOf(cPct)}">
+          <span class="tqp-lbl tqp-lbl-full">Claude</span>
+          <span class="tqp-lbl tqp-lbl-short">C</span>
+          <span class="tqp-bar"><span class="tqp-bar-fill" style="width:${cPct}%"></span></span>
+          <span class="tqp-val">${cPct}%</span>
+        </span>
+        <span class="tqp-sep" aria-hidden="true"></span>
+        <span class="tqp-metric ${levelOf(gPct)}">
+          <span class="tqp-lbl tqp-lbl-full">Gemini</span>
+          <span class="tqp-lbl tqp-lbl-short">G</span>
+          <span class="tqp-bar"><span class="tqp-bar-fill" style="width:${gPct}%"></span></span>
+          <span class="tqp-val">${gPct}%</span>
+        </span>
+      </span>
+      <svg class="tqp-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+    `;
+    quotaPill.title = `${acc.email || ''} (${tierRaw}) · Claude ${cPct}% / Gemini ${gPct}% · 点击切换账号`;
+    quotaPill.style.display = 'inline-flex';
+  }
+
   async function refreshOverview() {
     try {
       const ov = await api('/api/remote/overview');
       if (!ov || !ov.success) return;
       const acc = ov.active_account;
-      const quotaPill = $('topbar-quota-pill');
-      const quotaText = $('topbar-quota-text');
       if (acc) {
         $('acc-email').textContent = acc.email || '未登录';
         $('acc-email').title = acc.email || '';
-        if (quotaPill && quotaText) {
-          quotaText.textContent = `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% · G ${acc.gemini_5h_percent}%`;
-          quotaPill.style.display = 'inline-flex';
-        }
       } else {
         $('acc-email').textContent = '无活跃账号';
-        if (quotaPill) quotaPill.style.display = 'none';
       }
+      renderTopbarQuotaPill(acc);
       maybeProbeLan(ov.tunnel);
     } catch (_) {}
   }
@@ -891,9 +974,13 @@
     state.activeConvTitle = '';
     state.isRunning = false;
     state.runningStatusText = '思考中...';
+    state.taskProgress = null;
     state.loadedMessages = [];
     state.queuedMessages = [];
     state.unseenScrollCount = 0;
+    state.finishedUnseenTitle = false;
+    updateArtifactsButton(0);
+    updateDocumentTitle();
     renderQueuedPanel();
     updateScrollBottomBtn();
     $('active-conv-title').textContent = '新建对话';
@@ -944,28 +1031,236 @@
     }
   }
 
-  function updateRunningIndicator(isRunning, statusText) {
+  function formatWorkDuration(startedTs) {
+    if (!startedTs) return '执行中';
+    const sec = Math.max(0, Math.floor(Date.now() / 1000) - Number(startedTs));
+    if (sec < 60) return `已工作 ${sec} 秒`;
+    const mins = Math.floor(sec / 60);
+    const remS = sec % 60;
+    if (mins < 60) return `已工作 ${mins} 分 ${remS} 秒`;
+    const hrs = Math.floor(mins / 60);
+    return `已工作 ${hrs} 小时 ${mins % 60} 分`;
+  }
+
+  function formatHeartbeat(lastTs) {
+    if (!lastTs) return '运行中';
+    const sec = Math.max(0, Math.floor(Date.now() / 1000) - Number(lastTs));
+    if (sec < 8) return '刚刚活跃';
+    if (sec < 60) return `${sec} 秒前活跃`;
+    const mins = Math.floor(sec / 60);
+    if (mins < 60) return `${mins} 分钟前活跃`;
+    return `${Math.floor(mins / 60)} 小时前`;
+  }
+
+  function tickTaskProgressClock() {
+    const tp = state.taskProgress;
+    if (!tp) return;
+    const elEl = document.getElementById('tp-elapsed');
+    if (elEl && tp.started_ts) elEl.textContent = formatWorkDuration(tp.started_ts);
+    const hbEl = document.getElementById('tp-heartbeat');
+    if (hbEl && tp.last_activity_ts) hbEl.textContent = formatHeartbeat(tp.last_activity_ts);
+  }
+
+  function updateRunningIndicator(isRunning, statusText, taskProgress) {
     const inner = $('messages-inner');
     if (!inner || state.isNewChatMode) return;
     if (statusText) state.runningStatusText = statusText;
+    if (taskProgress !== undefined) state.taskProgress = taskProgress;
     const labelText = state.runningStatusText || '思考中...';
     const old = document.getElementById('live-running-indicator');
-    if (isRunning) {
-      if (!old) {
-        const el = document.createElement('div');
-        el.id = 'live-running-indicator';
-        el.className = 'running-indicator';
-        el.innerHTML = `<span class="running-dot"></span><span class="running-status-text">${esc(labelText)}</span>`;
-        inner.appendChild(el);
-      } else {
-        const txtEl = old.querySelector('.running-status-text');
-        if (txtEl) txtEl.textContent = labelText;
-        inner.appendChild(old);
-      }
-    } else if (old) {
-      old.remove();
+    if (!isRunning) {
+      if (old) old.remove();
+      syncComposerButtons(false);
+      return;
     }
-    syncComposerButtons(isRunning);
+
+    const tp = state.taskProgress || null;
+    const steps = (tp && Array.isArray(tp.steps)) ? tp.steps : [];
+    const actions = (tp && Array.isArray(tp.recent_actions)) ? tp.recent_actions : [];
+    const hasRichDetails = Boolean(tp && (steps.length > 0 || actions.length > 0 || tp.turn_steps > 0 || tp.started_ts > 0));
+
+    let el = old;
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'live-running-indicator';
+    }
+
+    if (!hasRichDetails) {
+      delete el.dataset.tpSig;
+      el.className = 'running-indicator';
+      el.innerHTML = `<span class="running-dot"></span><span class="running-status-text">${esc(labelText)}</span>`;
+      inner.appendChild(el);
+      syncComposerButtons(true);
+      return;
+    }
+
+    const doneSteps = Number(tp.done_steps || 0);
+    const totalSteps = Number(tp.total_steps || steps.length || 0);
+    const turnSteps = Number(tp.turn_steps || 0);
+    const pillText = totalSteps > 0
+      ? `${doneSteps}/${totalSteps} 步`
+      : (turnSteps > 0 ? `已执行 ${turnSteps} 步` : '进行中');
+    const pct = totalSteps > 0 ? Math.min(100, Math.round((doneSteps / totalSteps) * 100)) : 0;
+    const curAction = String(tp.current_action || '').trim();
+    const showActionTag = curAction && !labelText.includes(curAction);
+    const hasBody = steps.length > 0 || actions.length > 0;
+    const runningSubagents = Number(tp.running_subagents || 0);
+    const subagentRoles = Array.isArray(tp.subagent_roles) ? tp.subagent_roles : [];
+    const sig = JSON.stringify({
+      labelText,
+      curAction,
+      doneSteps,
+      totalSteps,
+      turnSteps,
+      steps,
+      actions: actions.slice(-4),
+      runningSubagents,
+      subagentRoles,
+    });
+
+    if (el.dataset.tpSig === sig && el.classList.contains('task-progress-card')) {
+      el.classList.toggle('collapsed', Boolean(state.progressCollapsed));
+      if (inner.lastElementChild !== el) inner.appendChild(el);
+      tickTaskProgressClock();
+      syncComposerButtons(true);
+      return;
+    }
+
+    el.dataset.tpSig = sig;
+    el.className = `running-indicator task-progress-card ${state.progressCollapsed ? 'collapsed' : ''}`;
+    el.innerHTML = `
+      <button type="button" class="tp-header" id="btn-toggle-task-progress">
+        <div class="tp-header-left">
+          <span class="running-dot"></span>
+          <span class="tp-elapsed" id="tp-elapsed">${esc(formatWorkDuration(tp.started_ts))}</span>
+          <span class="tp-pill">${esc(pillText)}</span>
+        </div>
+        <div class="tp-header-right">
+          <span id="tp-heartbeat">${esc(formatHeartbeat(tp.last_activity_ts))}</span>
+          ${hasBody ? '<svg class="tp-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>' : ''}
+        </div>
+      </button>
+      <div class="tp-focus-line">
+        <span class="running-status-text">${esc(labelText)}</span>
+        ${showActionTag ? `<span class="tp-action-tag" title="${esc(curAction)}">${esc(curAction)}</span>` : ''}
+      </div>
+      ${(runningSubagents > 0 || subagentRoles.length > 0) ? `
+        <div class="tp-subagent-bar">
+          ${runningSubagents > 0 ? `<span class="tp-subagent-chip">⚡ 子代理运行中 (${runningSubagents})</span>` : ''}
+          ${subagentRoles.slice(-2).map(r => `<span class="tp-subagent-chip">子代理：${esc(r)}</span>`).join('')}
+        </div>
+      ` : ''}
+      ${totalSteps > 0 ? `<div class="tp-bar-track"><div class="tp-bar-fill" style="width:${pct}%"></div></div>` : ''}
+      ${hasBody ? `
+        <div class="tp-body">
+          ${steps.length > 0 ? `
+            <div class="tp-steps">
+              ${steps.map(st => {
+                const stCls = ['done', 'in_progress', 'pending', 'failed', 'skipped'].includes(st.status) ? st.status : 'pending';
+                const ico = stCls === 'done' ? '✓' : (stCls === 'failed' ? '✕' : (stCls === 'skipped' ? '–' : (stCls === 'in_progress' ? '' : '○')));
+                return `<div class="tp-step-row ${stCls}"><span class="tp-step-ico">${ico}</span><span>${esc(st.title)}</span></div>`;
+              }).join('')}
+            </div>
+          ` : ''}
+          ${actions.length > 0 ? `
+            <div class="tp-actions">
+              <div class="tp-actions-title">最近操作${turnSteps > 0 ? ` · 本轮共 ${turnSteps} 步` : ''}</div>
+              ${actions.slice(-4).map(a => `
+                <div class="tp-action-row">
+                  <span class="tp-action-lbl" title="${esc(a.label)}">· ${esc(a.label)}</span>
+                  ${a.ts ? `<span class="tp-action-ts">${esc(formatRelTime(a.ts, ''))}</span>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+      ` : ''}
+    `;
+
+    const toggleBtn = el.querySelector('#btn-toggle-task-progress');
+    if (toggleBtn && hasBody) {
+      toggleBtn.addEventListener('click', () => {
+        state.progressCollapsed = !state.progressCollapsed;
+        el.classList.toggle('collapsed', state.progressCollapsed);
+      });
+    }
+    inner.appendChild(el);
+    syncComposerButtons(true);
+  }
+
+  function openImageLightbox(src, alt) {
+    const lb = $('modal-image-lightbox');
+    const img = $('lightbox-img');
+    const cap = $('lightbox-caption');
+    if (!lb || !img || !src) return;
+    img.src = src;
+    img.alt = alt || '图片预览';
+    if (cap) cap.textContent = alt && alt !== '图片' && alt !== '附件图片' ? alt : '';
+    lb.classList.add('active');
+  }
+
+  function closeImageLightbox() {
+    const lb = $('modal-image-lightbox');
+    if (lb) lb.classList.remove('active');
+  }
+
+  function updateDocumentTitle() {
+    const baseTitle = state.activeConvTitle || 'Antigravity Orbit';
+    if (state.isNewChatMode || !state.activeConvId) {
+      document.title = 'Antigravity Orbit';
+      return;
+    }
+    if (state.pendingPrompt) {
+      document.title = `❗ 待确认 · ${baseTitle}`;
+      return;
+    }
+    if (state.isRunning) {
+      const tp = state.taskProgress;
+      if (tp && Number(tp.total_steps) > 0) {
+        document.title = `[${Number(tp.done_steps || 0)}/${Number(tp.total_steps)}] ${baseTitle}`;
+      } else {
+        document.title = `⏳ ${baseTitle}`;
+      }
+      return;
+    }
+    if (state.finishedUnseenTitle) {
+      document.title = `✓ 已完成 · ${baseTitle}`;
+      return;
+    }
+    document.title = `${baseTitle} · Antigravity`;
+  }
+
+  function maybeNotifyBrowser(title, body, convId) {
+    try {
+      if (!document.hidden) return;
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      const n = new Notification(title, {
+        body: String(body || '').slice(0, 120),
+        icon: '/remote/icon.svg',
+        tag: `orbit-${convId || 'task'}`,
+      });
+      n.onclick = () => {
+        window.focus();
+        if (convId && convId !== state.activeConvId) {
+          const found = state.conversations.find(c => c.id === convId);
+          if (found) selectConversation(found);
+        }
+        n.close();
+      };
+    } catch (_) {}
+  }
+
+  function updateArtifactsButton(count) {
+    state.artifactCount = Math.max(0, Number(count || 0));
+    const btn = $('btn-remote-artifacts');
+    const badge = $('artifacts-count-badge');
+    if (!btn) return;
+    if (state.isNewChatMode || !state.activeConvId || state.artifactCount <= 0) {
+      btn.style.display = 'none';
+      return;
+    }
+    btn.style.display = 'inline-flex';
+    if (badge) badge.textContent = state.artifactCount > 9 ? '9+' : String(state.artifactCount);
   }
 
   function createMessageNode(m) {
@@ -977,6 +1272,32 @@
     if (m.role === 'assistant') {
       bubble.innerHTML = renderMarkdown(m.text);
       bindCodeCopyButtons(bubble);
+    } else if (m.role === 'user') {
+      const rawTxt = String(m.text || '');
+      const imgRe = /!\[([^\]]*)\]\((\/api\/remote\/brain_asset\?[^)\s]+)\)/g;
+      const imgs = [];
+      const cleanTxt = rawTxt.replace(imgRe, (_, alt, url) => {
+        imgs.push({ alt: alt || '附件图片', url });
+        return '';
+      }).trim();
+      if (cleanTxt) {
+        const span = document.createElement('div');
+        span.textContent = cleanTxt;
+        bubble.appendChild(span);
+      }
+      if (imgs.length) {
+        const wrap = document.createElement('div');
+        wrap.className = 'msg-user-imgs';
+        imgs.forEach(it => {
+          const im = document.createElement('img');
+          im.className = 'md-inline-img';
+          im.src = it.url;
+          im.alt = it.alt;
+          im.loading = 'lazy';
+          wrap.appendChild(im);
+        });
+        bubble.appendChild(wrap);
+      }
     } else {
       bubble.textContent = m.text || '';
     }
@@ -1041,6 +1362,11 @@
     state.unseenScrollCount = 0;
     state.isRunning = Boolean(conv.is_running);
     state.runningStatusText = '思考中...';
+    state.taskProgress = null;
+    state.progressCollapsed = false;
+    state.finishedUnseenTitle = false;
+    updateArtifactsButton(0);
+    updateDocumentTitle();
     renderQueuedPanel();
     updateScrollBottomBtn();
     syncComposerButtons(state.isRunning);
@@ -1132,18 +1458,35 @@
         }
       }
 
+      const wasRunning = Boolean(state.isRunning);
+      const hadPending = Boolean(state.pendingPrompt);
+
       state.isRunning = Boolean(res.is_running);
       state.runningStatusText = (res.running_status_text && String(res.running_status_text).trim()) || '思考中...';
+      state.taskProgress = (res.is_running && res.task_progress) ? res.task_progress : null;
       state.pendingPrompt = res.pending_prompt || null;
       if (Array.isArray(res.queued_messages)) {
         state.queuedMessages = res.queued_messages;
       }
-      updateRunningIndicator(state.isRunning, state.runningStatusText);
+      if (typeof res.artifact_count === 'number') {
+        updateArtifactsButton(res.artifact_count);
+      }
+      updateRunningIndicator(state.isRunning, state.runningStatusText, state.taskProgress);
       renderQueuedPanel();
       renderPendingPromptCard(state.pendingPrompt);
       renderHistoryRail();
 
-      if (mode === 'reset' || (mode === 'incremental' && msgs.length && atBottom)) {
+      if (mode === 'incremental') {
+        if (wasRunning && !state.isRunning) {
+          if (document.hidden) state.finishedUnseenTitle = true;
+          maybeNotifyBrowser(`✓ 任务已完成 · ${state.activeConvTitle || 'Antigravity'}`, '点击查看最新结果', convId);
+        } else if (!hadPending && state.pendingPrompt) {
+          maybeNotifyBrowser(`❗ 等待确认 · ${state.activeConvTitle || 'Antigravity'}`, state.pendingPrompt.question || '需要您确认后继续', convId);
+        }
+      }
+      updateDocumentTitle();
+
+      if (mode === 'reset' || (mode === 'incremental' && atBottom && (msgs.length || state.isRunning || state.pendingPrompt))) {
         pane.scrollTop = pane.scrollHeight;
         state.unseenScrollCount = 0;
       }
@@ -1232,6 +1575,10 @@
     const input = $('composer-input');
     const text = (input.value || '').trim();
     if (!text && !state.pendingAttachments.length) return;
+    if (!state.notifAsked && 'Notification' in window && Notification.permission === 'default') {
+      state.notifAsked = true;
+      try { Notification.requestPermission().catch(() => {}); } catch (_) {}
+    }
 
     const btn = $('btn-send');
     btn.disabled = true;
@@ -1588,7 +1935,6 @@
 
   $('btn-stop').addEventListener('click', triggerStop);
   $('btn-new-chat').addEventListener('click', enterNewChatMode);
-  if ($('btn-new-chat-mobile')) $('btn-new-chat-mobile').addEventListener('click', enterNewChatMode);
 
   // 侧边栏对话实时搜索
   const convSearchEl = $('remote-conv-search');
@@ -1711,8 +2057,8 @@
   }
 
   async function executeAccountSwitch(targetAccountId) {
-    const btn = $('btn-switch-acc');
-    if (btn) { btn.disabled = true; btn.classList.add('spinning'); }
+    const pill = $('topbar-quota-pill');
+    if (pill) pill.classList.add('is-switching');
     const targetAcc = targetAccountId ? state.poolAccounts.find(a => a.id === targetAccountId) : null;
     toast(targetAcc ? `正在切换至 ${targetAcc.email}...` : '正在切换账号...', 'ok');
     try {
@@ -1727,17 +2073,13 @@
     } catch (e) {
       toast('切换账号异常: ' + e.message, 'err');
     } finally {
-      if (btn) { btn.disabled = false; btn.classList.remove('spinning'); }
+      if (pill) pill.classList.remove('is-switching');
     }
   }
 
-  // 点击左下角切号图标或右上角额度胶囊均打开账号选择确认弹窗，经确认后执行无感热切号
-  $('btn-switch-acc').addEventListener('click', openAccountSwitchModal);
+  // 点击右上角额度组件打开账号选择确认弹窗，经确认后执行无感热切号
   if ($('topbar-quota-pill')) {
     $('topbar-quota-pill').addEventListener('click', openAccountSwitchModal);
-    $('topbar-quota-pill').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openAccountSwitchModal(); }
-    });
   }
   if ($('modal-confirm-switch')) {
     $('modal-confirm-switch').addEventListener('click', (e) => {
@@ -1843,6 +2185,118 @@
     });
   }
 
+  // 交付件弹窗逻辑（列出当前会话的 .md 交付件并支持预览 / 复制 / 下载）
+  async function loadArtifactContent(relPath) {
+    const preview = $('artifacts-preview');
+    if (!preview || !state.activeConvId || !relPath) return;
+    preview.innerHTML = '<div class="picker-empty">读取交付件中...</div>';
+    try {
+      const res = await api(`/api/remote/artifact_content?conv_id=${encodeURIComponent(state.activeConvId)}&rel=${encodeURIComponent(relPath)}`);
+      if (!res || !res.success) {
+        state.activeArtifact = null;
+        preview.innerHTML = `<div class="picker-empty">${esc((res && res.message) || '读取失败')}</div>`;
+        return;
+      }
+      state.activeArtifact = { name: res.name || 'artifact.md', rel_path: res.rel_path || relPath, content: res.content || '' };
+      preview.innerHTML = renderMarkdown(state.activeArtifact.content);
+      bindCodeCopyButtons(preview);
+      preview.scrollTop = 0;
+    } catch (e) {
+      state.activeArtifact = null;
+      preview.innerHTML = `<div class="picker-empty">${esc(e.message || '读取异常')}</div>`;
+    }
+  }
+
+  async function openArtifactsModal() {
+    if (!state.activeConvId || state.isNewChatMode) return;
+    const modal = $('modal-remote-artifacts');
+    const tabs = $('artifacts-tabs');
+    const preview = $('artifacts-preview');
+    if (!modal || !tabs || !preview) return;
+    modal.classList.add('active');
+    tabs.innerHTML = '';
+    preview.innerHTML = '<div class="picker-empty">加载交付件列表...</div>';
+    state.activeArtifact = null;
+    try {
+      const res = await api(`/api/remote/artifacts?conv_id=${encodeURIComponent(state.activeConvId)}`);
+      const list = (res && res.success && Array.isArray(res.artifacts)) ? res.artifacts : [];
+      state.artifactsList = list;
+      updateArtifactsButton(list.length);
+      if (!list.length) {
+        preview.innerHTML = '<div class="picker-empty">当前会话暂无 Markdown 交付件</div>';
+        return;
+      }
+      tabs.innerHTML = list.map((it, idx) => `
+        <button type="button" class="art-tab-btn ${idx === 0 ? 'active' : ''}" data-art-rel="${esc(it.rel_path)}" title="${esc(it.rel_path)}">${esc(it.title || it.name)}</button>
+      `).join('');
+      tabs.querySelectorAll('.art-tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          tabs.querySelectorAll('.art-tab-btn').forEach(x => x.classList.remove('active'));
+          btn.classList.add('active');
+          loadArtifactContent(btn.getAttribute('data-art-rel') || '');
+        });
+      });
+      await loadArtifactContent(list[0].rel_path);
+    } catch (e) {
+      preview.innerHTML = `<div class="picker-empty">${esc(e.message || '加载失败')}</div>`;
+    }
+  }
+
+  if ($('btn-remote-artifacts')) {
+    $('btn-remote-artifacts').addEventListener('click', openArtifactsModal);
+  }
+  if ($('btn-close-artifacts')) {
+    $('btn-close-artifacts').addEventListener('click', () => $('modal-remote-artifacts').classList.remove('active'));
+  }
+  if ($('modal-remote-artifacts')) {
+    $('modal-remote-artifacts').addEventListener('click', (e) => {
+      if (e.target === $('modal-remote-artifacts')) $('modal-remote-artifacts').classList.remove('active');
+    });
+  }
+  if ($('btn-copy-artifact')) {
+    $('btn-copy-artifact').addEventListener('click', () => {
+      if (!state.activeArtifact || !state.activeArtifact.content) return;
+      copyPlainText(state.activeArtifact.content, () => toast('已复制交付件正文', 'ok'));
+    });
+  }
+  if ($('btn-download-artifact')) {
+    $('btn-download-artifact').addEventListener('click', () => {
+      if (!state.activeArtifact || !state.activeArtifact.content) return;
+      const blob = new Blob([state.activeArtifact.content], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = state.activeArtifact.name || 'artifact.md';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已下载 ${a.download}`, 'ok');
+    });
+  }
+
+  // 图片内联点击放大灯箱
+  const handleInlineImgClick = (e) => {
+    const img = e.target && e.target.closest ? e.target.closest('img.md-inline-img') : null;
+    if (img && img.src) {
+      openImageLightbox(img.src, img.alt || '');
+    }
+  };
+  if ($('messages-inner')) $('messages-inner').addEventListener('click', handleInlineImgClick);
+  if ($('artifacts-preview')) $('artifacts-preview').addEventListener('click', handleInlineImgClick);
+  if ($('btn-close-lightbox')) $('btn-close-lightbox').addEventListener('click', closeImageLightbox);
+  if ($('modal-image-lightbox')) {
+    $('modal-image-lightbox').addEventListener('click', (e) => {
+      if (e.target === $('modal-image-lightbox')) closeImageLightbox();
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeImageLightbox();
+      if ($('modal-remote-artifacts')) $('modal-remote-artifacts').classList.remove('active');
+    }
+  });
+
   $('btn-logout').addEventListener('click', async () => {
     await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin' });
     showLogin('已退出 Antigravity Orbit 远程控制台');
@@ -1872,14 +2326,22 @@
     });
   }
 
-  // 页面切后台/息屏暂停轮询省电省流，切回前台立即补偿刷新
+  // 页面切后台/息屏暂停轮询省电省流，切回前台立即补偿刷新并复位标题完成徽标
   document.addEventListener('visibilitychange', () => {
     if (!state.isAppVisible) return;
     if (document.hidden) {
       clearTimers();
     } else {
+      state.finishedUnseenTitle = false;
+      updateDocumentTitle();
       refreshAllActive();
       startTimers();
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (state.finishedUnseenTitle) {
+      state.finishedUnseenTitle = false;
+      updateDocumentTitle();
     }
   });
   window.addEventListener('offline', () => {

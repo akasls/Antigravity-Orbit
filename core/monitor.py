@@ -1226,10 +1226,10 @@ class AntigravityMonitor:
                     if now_ts - self.last_quota_alerts.get(conv_id, 0) >= 600:
                         self.last_quota_alerts[conv_id] = now_ts
                         Logger.log(f"检测到额度耗尽！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
-                        self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。")
+                        self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。", conv_id=conv_id)
                 elif error_text and (self.config.get("notify_on_error", False) or custom.get("notify_on_error", False)):
                     Logger.log(f"检测到任务执行异常！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
-                    self.dispatch_notification(p_name, "任务中断：执行异常", error_text[:300])
+                    self.dispatch_notification(p_name, "任务中断：执行异常", error_text[:300], conv_id=conv_id)
 
             self._pending_completions.pop(conv_id, None)
             self.state["last_seen_steps"][conv_id] = max_step

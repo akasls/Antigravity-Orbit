@@ -257,6 +257,31 @@ class SingleInstanceLock:
                                 cid = (qs.get("conv_id") or [""])[0]
                                 self._send_json(200, RemoteController.export_conversation_markdown(cid))
                                 return
+                            if req_path == "/api/remote/artifacts":
+                                cid = (qs.get("conv_id") or [""])[0]
+                                self._send_json(200, RemoteController.list_conversation_artifacts(cid))
+                                return
+                            if req_path == "/api/remote/artifact_content":
+                                cid = (qs.get("conv_id") or [""])[0]
+                                rel = (qs.get("rel") or [""])[0]
+                                self._send_json(200, RemoteController.read_conversation_artifact(cid, rel))
+                                return
+                            if req_path == "/api/remote/brain_asset":
+                                cid = (qs.get("conv_id") or [""])[0]
+                                rel = (qs.get("rel") or [""])[0]
+                                blob, mime_or_err = RemoteController.read_brain_asset(cid, rel)
+                                if blob is None:
+                                    status_c = 403 if mime_or_err == "forbidden" else 404
+                                    self._send_json(status_c, {"success": False, "error": mime_or_err})
+                                    return
+                                self.send_response(200)
+                                self.send_header("Content-Type", mime_or_err)
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.send_header("Cache-Control", "private, max-age=300")
+                                self.send_header("X-Content-Type-Options", "nosniff")
+                                self.end_headers()
+                                self.wfile.write(blob)
+                                return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
                                 after_s = (qs.get("after_step") or ["-1"])[0]
@@ -526,7 +551,8 @@ class SingleInstanceLock:
                                 proj = str(data.get("project_name") or "").strip() or "默认工程"
                                 status = data.get("status", "正常完成")
                                 summary = data.get("summary", "")
-                                if proj == "默认工程":
+                                conv_id_arg = str(data.get("conv_id") or "").strip()
+                                if proj == "默认工程" or not conv_id_arg:
                                     try:
                                         from core.config import DB_PATH
                                         if DB_PATH.exists():
@@ -536,28 +562,35 @@ class SingleInstanceLock:
                                             _cur = _con.cursor()
                                             _cols = {r[1] for r in _cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
                                             _where = "WHERE COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in _cols else ""
+                                            _cid_col = "conversation_id" if "conversation_id" in _cols else ("id" if "id" in _cols else "''")
                                             _row = _cur.execute(
-                                                f"SELECT title, workspace_uris FROM conversation_summaries {_where} ORDER BY last_modified_time DESC LIMIT 1;"
+                                                f"SELECT {_cid_col}, title, workspace_uris FROM conversation_summaries {_where} ORDER BY last_modified_time DESC LIMIT 1;"
                                             ).fetchone()
                                             _con.close()
                                             if _row:
-                                                _t, _uris = _row[0] or "", _row[1] or ""
-                                                _pname = ""
-                                                if _uris:
-                                                    try:
-                                                        _ul = json.loads(_uris)
-                                                        if _ul and isinstance(_ul, list):
-                                                            _clean = _up.unquote(_ul[0]).replace("file:///", "").replace("/", os.sep)
-                                                            _pname = os.path.basename(os.path.normpath(_clean))
-                                                    except Exception:
-                                                        pass
-                                                if _pname and _t and _pname != _t:
-                                                    proj = f"{_pname} ({_t})"
-                                                elif _pname or _t:
-                                                    proj = _pname or _t
+                                                _cid, _t, _uris = str(_row[0] or ""), _row[1] or "", _row[2] or ""
+                                                if not conv_id_arg and _cid:
+                                                    conv_id_arg = _cid
+                                                if proj == "默认工程":
+                                                    _pname = ""
+                                                    if _uris:
+                                                        try:
+                                                            _ul = json.loads(_uris)
+                                                            if _ul and isinstance(_ul, list):
+                                                                _clean = _up.unquote(_ul[0]).replace("file:///", "").replace("/", os.sep)
+                                                                _pname = os.path.basename(os.path.normpath(_clean))
+                                                        except Exception:
+                                                            pass
+                                                    if _pname and _t and _pname != _t:
+                                                        proj = f"{_pname} ({_t})"
+                                                    elif _pname or _t:
+                                                        proj = _pname or _t
                                     except Exception:
                                         pass
-                                callback(proj, status, summary)
+                                try:
+                                    callback(proj, status, summary, conv_id=conv_id_arg)
+                                except TypeError:
+                                    callback(proj, status, summary)
                                 self._send_json(200, {"success": True})
                             except Exception as err:
                                 self._send_json(500, {"success": False, "error": str(err)})
