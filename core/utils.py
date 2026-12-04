@@ -133,6 +133,15 @@ class SingleInstanceLock:
                             return False, "未登录或会话已过期"
                         return True, ""
 
+                    def _drain_request_body(self, max_bytes: int = 65536):
+                        """在提前返回 401/403/200 前排空小体积 POST 请求体，防止 Windows TCP 发送 RST (WinError 10053)"""
+                        try:
+                            length = int(self.headers.get("Content-Length", 0) or 0)
+                            if 0 < length <= max_bytes:
+                                self.rfile.read(length)
+                        except Exception:
+                            pass
+
                     def _send_cors_headers(self):
                         if not self._is_external_request():
                             self.send_header("Access-Control-Allow-Origin", "*")
@@ -439,6 +448,7 @@ class SingleInstanceLock:
                             return
 
                         if req_path == "/api/remote/logout":
+                            self._drain_request_body()
                             from core.remote_control import RemoteAuthManager
                             self._send_json(
                                 200,
@@ -450,6 +460,7 @@ class SingleInstanceLock:
                         if req_path.startswith("/api/remote/"):
                             ok_auth, err_auth = self._check_remote_auth()
                             if not ok_auth:
+                                self._drain_request_body()
                                 self._send_json(401, {"success": False, "message": err_auth})
                                 return
                             try:
@@ -556,6 +567,7 @@ class SingleInstanceLock:
 
                         # 安全隔离：外部/隧道请求严禁调用本机免密 /api/* 或 /notify
                         if is_ext:
+                            self._drain_request_body()
                             self._send_json(403, {"success": False, "error": "外部访问仅允许调用受鉴权的 /api/remote/* 接口"})
                             return
 

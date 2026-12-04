@@ -159,7 +159,7 @@ class TelegramCommandPoller:
     轻量级安全 Telegram 双向指令轮询器：
     - 仅响应与已配置 chat_id 完全一致的私聊/群组指令，拒绝任何第三方消息；
     - 首次启动自动跳过历史积压消息，防止重启重复执行旧指令；
-    - 支持 /status、/accounts、/switch、/help。
+    - 支持 /status、/remote、/launch、/tunnel、/accounts、/stats、/switch、/kick、/setpass、/help。
     """
 
     def __init__(self, bot_token: str, chat_id: str, proxy: str = ""):
@@ -254,7 +254,12 @@ class TelegramCommandPoller:
                 "RESTRICTED": "受限 (403)",
                 "EXPIRED": "已失效",
             }
-            st_label = status_map.get(_acc_status(active), _acc_status(active))
+            raw_active_st = _acc_status(active)
+            fi_act = active.get("forbidden_info") or q.get("forbidden_info") or {}
+            if raw_active_st in ("FORBIDDEN", "RESTRICTED") and isinstance(fi_act, dict) and fi_act.get("badge"):
+                st_label = f"{fi_act['badge']} (403)"
+            else:
+                st_label = status_map.get(raw_active_st, raw_active_st)
             c_str = f"{int(claude_pct)}%" if isinstance(claude_pct, (int, float)) and claude_pct >= 0 else "--"
             g_str = f"{int(gemini_pct)}%" if isinstance(gemini_pct, (int, float)) and gemini_pct >= 0 else "--"
             lines.append(f"• 当前账号：{active.get('email', '未知')} [{st_label}]")
@@ -288,7 +293,11 @@ class TelegramCommandPoller:
             marker = "★ " if acc.get("is_active") else ""
             q = acc.get("quota") or {}
             raw_st = str(acc.get("status") or q.get("status") or "HEALTHY").upper()
-            st_label = status_map.get(raw_st, raw_st)
+            fi = acc.get("forbidden_info") or q.get("forbidden_info") or {}
+            if raw_st in ("FORBIDDEN", "RESTRICTED") and isinstance(fi, dict) and fi.get("badge"):
+                st_label = str(fi["badge"]).strip()
+            else:
+                st_label = status_map.get(raw_st, raw_st)
             tier = acc.get("tier") or q.get("tier") or "Free"
             c_pct = q.get("claude_5h_percent", q.get("claude_5h_pct", q.get("five_hour_percent", q.get("five_hour_pct", -1))))
             g_pct = q.get("gemini_5h_percent", q.get("gemini_5h_pct", -1))
@@ -299,14 +308,147 @@ class TelegramCommandPoller:
             lines.append(f"... 其余 {len(accounts) - 25} 个账号未展开")
         return "\n".join(lines)
 
-    def _handle_switch(self) -> str:
+    def _handle_switch(self, target: str = "") -> str:
         from core.account_pool import AccountPoolManager
 
         mgr = AccountPoolManager()
-        ok, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
-        if ok and new_acc:
-            return f"【切号成功】已切换至：{new_acc.get('email', '未知')}\n{desc}"
-        return f"【切号未执行】{desc}"
+        arg = str(target or "").strip()
+        if not arg:
+            ok, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+            if ok and new_acc:
+                return f"【切号成功】已切换至：{new_acc.get('email', '未知')}\n{desc}"
+            return f"【切号未执行】{desc}"
+
+        summary = mgr.get_accounts_summary()
+        accounts = summary.get("accounts", [])
+        if not accounts:
+            return "【切号失败】当前账号池为空。"
+
+        matched = None
+        if arg.isdigit():
+            idx = int(arg)
+            if 1 <= idx <= len(accounts):
+                matched = accounts[idx - 1]
+            else:
+                return f"【切号失败】序号 {idx} 超出范围（1 ~ {len(accounts)}），请先发送 /accounts 查看序号。"
+        else:
+            needle = arg.lower()
+            exact = [a for a in accounts if str(a.get("email") or "").strip().lower() == needle]
+            if len(exact) == 1:
+                matched = exact[0]
+            else:
+                partial = [
+                    a for a in accounts
+                    if needle in str(a.get("email") or "").lower()
+                    or needle in str(a.get("name") or "").lower()
+                ]
+                if len(partial) == 1:
+                    matched = partial[0]
+                elif len(partial) > 1:
+                    cands = "\n".join(
+                        f"• {a.get('email') or a.get('name') or '未知'}" for a in partial[:8]
+                    )
+                    return f"【切号未执行】匹配到多个账号，请输入更精确的邮箱或 /accounts 中的序号：\n{cands}"
+                else:
+                    return f"【切号失败】未找到包含「{arg}」的账号，请发送 /accounts 查看列表。"
+
+        email = matched.get("email") or matched.get("name") or matched.get("id", "未知")
+        if matched.get("is_active"):
+            return f"【无需切换】当前活跃账号已是：{email}"
+        ok, desc = mgr.switch_account(matched["id"])
+        if ok:
+            return f"【切号成功】已切换至：{email}\n{desc}"
+        return f"【切号失败】{desc}"
+
+    def _handle_launch(self) -> str:
+        from core.remote_control import RemoteController
+
+        res = RemoteController.launch_antigravity() or {}
+        msg = str(res.get("message") or "").strip()
+        if res.get("success"):
+            return f"【客户端唤醒】{msg or '已触发启动 Antigravity 客户端'}"
+        return f"【启动失败】{msg or '未能启动 Antigravity 客户端'}"
+
+    def _handle_tunnel(self, action_arg: str = "") -> tuple[str, dict | None]:
+        from core.config import load_config
+        from core.remote_control import get_tunnel_manager
+
+        cfg = load_config()
+        custom = cfg.get("customization", {}) or {}
+        port = int(cfg.get("lock_port", 49222) or 49222)
+        action = str(action_arg or "").strip().lower()
+
+        tm = get_tunnel_manager()
+        if action in ("", "status"):
+            st = tm.get_status(port=port) or {}
+            if st.get("running") and (st.get("remote_url") or st.get("tunnel_remote_url")):
+                return self._get_remote_access_info()
+            return (
+                "【公网隧道状态】当前未运行。\n"
+                "发送 /tunnel on 一键启动公网隧道；发送 /tunnel restart 重启换新域名。",
+                None,
+            )
+
+        if action in ("off", "stop"):
+            res = tm.stop() or {}
+            return f"【公网隧道已停止】{res.get('message') or '公网隧道已关闭'}", None
+
+        if action in ("on", "start", "restart"):
+            if not custom.get("remote_access_enabled", False) or not str(custom.get("remote_access_password") or "").strip():
+                return (
+                    "【无法启动隧道】请先在 Orbit 设置中开启远程控制并设置访问密码（也可先发送 /setpass <新密码>）。",
+                    None,
+                )
+            if action == "restart":
+                try:
+                    tm.stop()
+                except Exception:
+                    pass
+            res = tm.start(port=port, auto_download=True) or {}
+            if res.get("success"):
+                remote_url = str(res.get("remote_url") or "").strip()
+                tag = "已重启并分配公网地址" if action == "restart" else ("已复用在线公网隧道" if res.get("reused") else "公网隧道已启动")
+                reply = f"【{tag}】\n• 公网访问地址：{remote_url or '已就绪'}\n（发送 /remote 可随时查看完整地址与密码）"
+                markup = None
+                if remote_url and is_public_button_url(remote_url):
+                    markup = {"inline_keyboard": [[{"text": "打开远程控制台", "url": remote_url}]]}
+                return reply, markup
+            return f"【隧道启动失败】{res.get('message') or '请检查网络或 cloudflared 状态'}", None
+
+        return "用法：/tunnel [on | off | restart | status]", None
+
+    def _handle_kick(self) -> str:
+        from core.remote_control import get_auth_manager
+
+        get_auth_manager().rotate_salt(
+            client_key="telegram",
+            detail="通过 Telegram /kick 强制下线全部远程设备",
+        )
+        return "【安全下线成功】已轮换远程会话密钥，全部已登录的远程网页设备已立即失效，需重新验证密码登录。"
+
+    def _handle_setpass(self, new_password: str = "") -> str:
+        from core.config import load_config, save_config
+        from core.remote_control import get_auth_manager
+
+        pw = str(new_password or "").strip()
+        if not pw:
+            return "用法：/setpass <新密码>（至少 4 位字符，修改后将自动踢出全部已登录旧设备）"
+        if len(pw) < 4:
+            return "【修改失败】远程访问密码至少需要 4 位字符。"
+        if len(pw) > 128:
+            return "【修改失败】远程访问密码长度不能超过 128 位。"
+
+        cfg = load_config()
+        cfg.setdefault("customization", {})["remote_access_password"] = pw
+        save_config(cfg)
+        get_auth_manager().rotate_salt(
+            client_key="telegram",
+            detail="通过 Telegram /setpass 重置访问密码并下线旧设备",
+        )
+        return (
+            "【访问密码已更新】远程访问密码已立即生效，且已强制下线全部旧设备。\n"
+            "安全提示：建议在聊天记录中手动删除您刚发送的 /setpass 消息；后续可通过 /remote 查看最新密码。"
+        )
 
     def _format_stats(self) -> str:
         from core.monitor import AntigravityMonitor
@@ -321,35 +463,121 @@ class TelegramCommandPoller:
             f"• 近 7 天 Token：输入 {w.get('input_str', '0')} (缓存命中 {w.get('cache_hit_pct', 0)}%) | 输出 {w.get('output_str', '0')}"
         )
 
+    def _get_remote_access_info(self) -> tuple[str, dict | None]:
+        from core.config import load_config
+        from core.remote_control import get_tunnel_manager, RemoteController
+
+        cfg = load_config()
+        custom = cfg.get("customization", {}) or {}
+        port = int(cfg.get("lock_port", 49222) or 49222)
+        enabled = bool(custom.get("remote_access_enabled", False))
+        password = str(custom.get("remote_access_password") or "").strip()
+        allow_lan = bool(custom.get("remote_allow_lan", False))
+
+        st = get_tunnel_manager().get_status(port=port) or {}
+        remote_url = str(st.get("remote_url") or "").strip()
+        custom_public_url = str(st.get("custom_public_url") or "").strip()
+        tunnel_remote_url = str(st.get("tunnel_remote_url") or "").strip()
+        tunnel_running = bool(st.get("running", False))
+        lan_url = str(st.get("lan_url") or "").strip()
+        local_url = str(st.get("local_url") or f"http://127.0.0.1:{port}/remote").strip()
+        tunnel_err = str(st.get("error") or "").strip()
+
+        ag_online = False
+        try:
+            ag_online = bool(RemoteController.is_antigravity_online())
+        except Exception:
+            pass
+
+        lines = [
+            "【Antigravity Orbit 远程控制访问信息】",
+            f"• 远程访问：{'已开启' if enabled else '未开启（请先在 Orbit 设置中开启远程控制）'}",
+            f"• 客户端状态：{'运行中' if ag_online else '未启动'}",
+        ]
+
+        if custom_public_url:
+            lines.append(f"• 固定公网地址：{custom_public_url}")
+            if tunnel_remote_url and tunnel_remote_url != custom_public_url:
+                lines.append(f"• 临时隧道地址：{tunnel_remote_url}")
+        elif tunnel_remote_url:
+            lines.append(f"• 公网访问地址：{tunnel_remote_url}")
+        elif tunnel_err:
+            lines.append(f"• 公网访问地址：未就绪（{tunnel_err}）")
+        elif tunnel_running:
+            lines.append("• 公网访问地址：隧道正在分配域名，请稍后重试 /remote")
+        else:
+            lines.append("• 公网访问地址：未启动（可在 Orbit 设置中开启公网隧道）")
+
+        if lan_url:
+            lan_hint = "已开启监听" if (enabled and allow_lan) else "未开启局域网监听"
+            lines.append(f"• 局域网地址：{lan_url}（{lan_hint}）")
+
+        lines.append(f"• 本机地址：{local_url}")
+
+        if password:
+            lines.append(f"• 访问密码：{password}")
+        else:
+            lines.append("• 访问密码：未设置（请先在 Orbit 设置中配置远程访问密码）")
+
+        btn_url = remote_url or tunnel_remote_url
+        reply_markup = None
+        if btn_url and is_public_button_url(btn_url):
+            reply_markup = {
+                "inline_keyboard": [[{"text": "打开远程控制台", "url": btn_url}]]
+            }
+
+        return "\n".join(lines), reply_markup
+
     def _format_help(self) -> str:
         return (
             "【Antigravity Orbit 远程指令】\n"
             "/status - 查看客户端、任务与当前账号配额\n"
-            "/accounts - 查看账号池列表与各账号状态\n"
+            "/remote - 获取最新远程访问地址与登录密码\n"
+            "/launch - 远程一键启动本机反重力客户端\n"
+            "/tunnel [on|off|restart] - 启停/重启公网隧道\n"
+            "/accounts - 查看账号池列表与 403 精细状态\n"
+            "/switch [序号|邮箱] - 智能切号或指定切换目标账号\n"
             "/stats - 查看今日与近 7 天本地 Token 与耗时统计\n"
-            "/switch - 立即无感热切换至健康备用账号\n"
+            "/kick - 立即强制下线全部已登录远程设备\n"
+            "/setpass <新密码> - 重置远程访问密码并踢出旧设备\n"
             "/help - 显示本帮助信息"
         )
 
-    def handle_command(self, text: str) -> str | None:
+    def handle_command_with_markup(self, text: str) -> tuple[str | None, dict | None]:
         raw = str(text or "").strip()
         if not raw or not raw.startswith("/"):
-            return None
-        cmd = raw.split()[0].split("@")[0].lower()
+            return None, None
+        cmd_token = raw.split()[0]
+        cmd = cmd_token.split("@")[0].lower()
+        arg = raw[len(cmd_token):].strip()
         try:
             if cmd == "/status":
-                return self._format_status()
+                return self._format_status(), None
+            if cmd in ("/remote", "/url", "/access"):
+                return self._get_remote_access_info()
+            if cmd in ("/launch", "/start_ag"):
+                return self._handle_launch(), None
+            if cmd == "/tunnel":
+                return self._handle_tunnel(arg)
             if cmd == "/accounts":
-                return self._format_accounts()
+                return self._format_accounts(), None
             if cmd == "/stats":
-                return self._format_stats()
+                return self._format_stats(), None
             if cmd == "/switch":
-                return self._handle_switch()
+                return self._handle_switch(arg), None
+            if cmd in ("/kick", "/logout_all"):
+                return self._handle_kick(), None
+            if cmd == "/setpass":
+                return self._handle_setpass(arg), None
             if cmd in ("/help", "/start"):
-                return self._format_help()
-            return "未知指令，请发送 /help 查看可用指令。"
+                return self._format_help(), None
+            return "未知指令，请发送 /help 查看可用指令。", None
         except Exception as e:
-            return f"指令执行异常：{e}"
+            return f"指令执行异常：{e}", None
+
+    def handle_command(self, text: str) -> str | None:
+        reply, _ = self.handle_command_with_markup(text)
+        return reply
 
     def _fetch_updates(self, timeout_sec: int = 15) -> list[dict]:
         import requests
@@ -387,6 +615,39 @@ class TelegramCommandPoller:
                 continue
         return []
 
+    def _sync_bot_commands(self) -> bool:
+        """向 Telegram 注册机器人命令菜单，方便输入框键入 / 时一键补全"""
+        if not self.bot_token:
+            return False
+        url = f"https://api.telegram.org/bot{self.bot_token}/setMyCommands"
+        payload = {
+            "commands": [
+                {"command": "status", "description": "查看客户端、任务与当前账号配额"},
+                {"command": "remote", "description": "获取最新远程访问地址与登录密码"},
+                {"command": "launch", "description": "远程启动本机反重力客户端"},
+                {"command": "tunnel", "description": "查看或启停公网隧道 (on/off/restart)"},
+                {"command": "accounts", "description": "查看账号池列表与各账号状态"},
+                {"command": "switch", "description": "智能切号或指定序号/邮箱切号"},
+                {"command": "stats", "description": "查看今日与近 7 天本地用量统计"},
+                {"command": "kick", "description": "强制下线全部已登录远程设备"},
+                {"command": "setpass", "description": "重置远程访问密码并踢出旧设备"},
+                {"command": "help", "description": "显示可用远程指令帮助"},
+            ]
+        }
+        notifier = TelegramNotifier(self.bot_token, self.chat_id, self.proxy)
+        proxy_candidates = []
+        if self.proxy:
+            proxy_candidates.append(self.proxy)
+        proxy_candidates.append("")
+        for p in notifier._get_proxies():
+            if p not in proxy_candidates:
+                proxy_candidates.append(p)
+        for p_url in proxy_candidates:
+            ok, _ = notifier._post_once(url, payload, p_url)
+            if ok:
+                return True
+        return False
+
     def poll_once(self, timeout_sec: int = 15) -> int:
         if not self.bot_token or not self.chat_id:
             return 0
@@ -411,15 +672,20 @@ class TelegramCommandPoller:
             if not self.is_authorized(chat.get("id")):
                 continue
             text = msg.get("text") or ""
-            reply = self.handle_command(text)
+            reply, reply_markup = self.handle_command_with_markup(text)
             if reply:
                 handled += 1
-                Logger.log(f"[Telegram指令] 收到 {text.strip()[:32]}，已回复结果")
-                notifier._send_payload(reply)
+                cmd_verb = (text.strip().split()[0] if text.strip() else "")[:32]
+                Logger.log(f"[Telegram指令] 收到 {cmd_verb}，已回复结果")
+                notifier._send_payload(reply, reply_markup=reply_markup)
         return handled
 
     def _run_loop(self):
-        Logger.log("[Telegram指令] 双向远程指令监听已启动 (/status /accounts /switch)")
+        Logger.log("[Telegram指令] 双向远程指令监听已启动 (/status /remote /launch /tunnel /accounts /switch /kick /setpass /help)")
+        try:
+            self._sync_bot_commands()
+        except Exception:
+            pass
         while self._running:
             try:
                 self.poll_once(timeout_sec=15)

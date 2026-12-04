@@ -41,8 +41,44 @@ class RemoteAuthManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._failed_attempts: Dict[str, List[float]] = {}
-        self._audit_events: List[Dict[str, Any]] = []
+        self._audit_events: List[Dict[str, Any]] = self._load_audit_events()
         self._server_salt = self._load_or_create_salt()
+        self._alert_callback = None
+
+    def set_alert_callback(self, callback):
+        """注册远程安全告警回调（由监控守护进程注入，避免测试或离线调用误触发外部推送）"""
+        with self._lock:
+            self._alert_callback = callback
+
+    @staticmethod
+    def get_audit_file() -> Path:
+        return get_canonical_config_file().parent / "remote_audit.json"
+
+    @classmethod
+    def _load_audit_events(cls) -> List[Dict[str, Any]]:
+        try:
+            f = cls.get_audit_file()
+            if not f.exists():
+                return []
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                valid = [e for e in data if isinstance(e, dict) and e.get("event")]
+                return valid[-20:]
+        except Exception:
+            pass
+        return []
+
+    @classmethod
+    def _save_audit_events(cls, events: List[Dict[str, Any]]):
+        try:
+            f = cls.get_audit_file()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(
+                json.dumps(events[-20:], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _load_or_create_salt() -> str:
@@ -59,24 +95,26 @@ class RemoteAuthManager:
         except Exception:
             return secrets.token_hex(32)
 
-    def rotate_salt(self) -> str:
+    def rotate_salt(self, client_key: str = "localhost", detail: str = "已手动下线全部远程设备") -> str:
         """轮换签名密钥，立即使所有已登录远程设备会话失效"""
         new_salt = secrets.token_hex(32)
         with self._lock:
             self._server_salt = new_salt
             self._audit_events.append({
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "client": "localhost",
+                "client": str(client_key or "localhost"),
                 "event": "revoke_all",
-                "detail": "已手动下线全部远程设备",
+                "detail": str(detail or "已手动下线全部远程设备"),
             })
             self._audit_events = self._audit_events[-20:]
+            snapshot = list(self._audit_events)
         try:
             salt_file = get_canonical_config_file().parent / ".remote_salt"
             salt_file.parent.mkdir(parents=True, exist_ok=True)
             salt_file.write_text(new_salt, encoding="utf-8")
         except Exception:
             pass
+        self._save_audit_events(snapshot)
         Logger.log("[RemoteAuth] 已轮换远程会话密钥，全部旧设备已下线")
         return new_salt
 
@@ -89,6 +127,8 @@ class RemoteAuthManager:
                 "detail": detail,
             })
             self._audit_events = self._audit_events[-20:]
+            snapshot = list(self._audit_events)
+        self._save_audit_events(snapshot)
 
     def get_security_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -152,6 +192,16 @@ class RemoteAuthManager:
                 )
             except Exception:
                 pass
+            cb = None
+            with self._lock:
+                cb = self._alert_callback
+            if callable(cb):
+                def _fire_alert():
+                    try:
+                        cb(str(client_key or "unknown"), self.MAX_FAILED_ATTEMPTS, self.LOCKOUT_SEC)
+                    except Exception:
+                        pass
+                threading.Thread(target=_fire_alert, name="OrbitRemoteSecAlert", daemon=True).start()
         return False, f"访问密码错误（剩余尝试次数：{remain}）"
 
     @classmethod

@@ -895,6 +895,95 @@ class AntigravityMonitor:
                 self._lock.release()
             except Exception:
                 pass
+        try:
+            from .remote_control import get_auth_manager
+            get_auth_manager().set_alert_callback(None)
+        except Exception:
+            pass
+
+    def _on_remote_security_alert(self, client_key: str, attempts: int, lockout_sec: int):
+        """远程网页端触发连续输错密码锁定时，同步向所有已启用通知渠道推送安全告警"""
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        summary = (
+            f"来源 {client_key} 于 {ts} 连续输错远程访问密码 {attempts} 次，已自动触发 {lockout_sec} 秒锁定。\n"
+            "若非本人操作，建议在 Telegram 发送 /kick 一键下线全部已登录设备，或发送 /setpass <新密码> 立即重置访问密码。"
+        )
+        self.dispatch_notification("Antigravity Orbit", "远程安全告警", summary)
+
+    def _check_account_abnormal_alerts(self, mgr):
+        """
+        检测账号池中账号是否从正常态新跌入 403 受限或 EXPIRED 失效态：
+        - 首次调用仅记录基线，避免服务启动时对历史异常账号重复刷屏；
+        - 后续仅在状态首次转为 FORBIDDEN / RESTRICTED / EXPIRED 时发送一次精准预警（含原因分类与验证/申诉链接）。
+        """
+        try:
+            mgr.load_pool()
+            accounts = list((mgr._pool_cache or {}).get("accounts", []))
+            if not hasattr(self, "_known_account_states") or self._known_account_states is None:
+                self._known_account_states = {}
+                for acc in accounts:
+                    acc_id = str(acc.get("id") or "").strip()
+                    if not acc_id:
+                        continue
+                    q = acc.get("quota") or {}
+                    st = str(q.get("status") or acc.get("status") or "HEALTHY").upper()
+                    self._known_account_states[acc_id] = st
+                return
+
+            abnormal_set = ("FORBIDDEN", "RESTRICTED", "EXPIRED")
+            seen_ids = set()
+            for acc in accounts:
+                acc_id = str(acc.get("id") or "").strip()
+                if not acc_id:
+                    continue
+                seen_ids.add(acc_id)
+                q = acc.get("quota") or {}
+                cur_st = str(q.get("status") or acc.get("status") or "HEALTHY").upper()
+                prev_st = self._known_account_states.get(acc_id)
+                self._known_account_states[acc_id] = cur_st
+
+                if prev_st is None or prev_st in abnormal_set or cur_st not in abnormal_set:
+                    continue
+
+                email = acc.get("email") or acc.get("name") or acc_id
+                if cur_st == "EXPIRED":
+                    Logger.log(f"[AccountAlert] 账号凭据新失效: {email}")
+                    self.dispatch_notification(
+                        "Antigravity Orbit",
+                        "账号凭据已失效",
+                        f"账号 {email} 登录凭据已过期失效，请在 Orbit 账号池中重新授权导入。",
+                    )
+                else:
+                    fi = q.get("forbidden_info") if isinstance(q.get("forbidden_info"), dict) else None
+                    if not fi:
+                        try:
+                            from .account_pool import AccountPoolManager
+                            fi = AccountPoolManager.classify_forbidden_error(None, str(q.get("error") or ""))
+                        except Exception:
+                            fi = {}
+                    badge = str((fi or {}).get("badge") or "受限").strip()
+                    title = str((fi or {}).get("title") or "账号受限 (403 Forbidden)").strip()
+                    advice = str((fi or {}).get("advice") or "").strip()
+                    action_url = str((fi or {}).get("action_url") or "").strip()
+                    action_label = str((fi or {}).get("action_label") or "官方处理链接").strip()
+                    lines = [f"账号 {email} 新触发 403 受限：[{badge}] {title}"]
+                    if advice:
+                        lines.append(advice)
+                    if action_url:
+                        lines.append(f"{action_label}：{action_url}")
+                    Logger.log(f"[AccountAlert] 账号新触发 403 ({badge}): {email}")
+                    self.dispatch_notification(
+                        "Antigravity Orbit",
+                        f"账号异常：{badge}",
+                        "\n".join(lines),
+                    )
+
+            # 清理已被删除账号的状态记录
+            for stale_id in list(self._known_account_states.keys()):
+                if stale_id not in seen_ids:
+                    self._known_account_states.pop(stale_id, None)
+        except Exception as alert_err:
+            Logger.log(f"账号异常状态预警检测异常: {alert_err}", echo=False)
 
     def _check_pool_quota_recovery(self, mgr, thresh: float):
         """
@@ -1291,6 +1380,22 @@ class AntigravityMonitor:
 
         Logger.log(f"Antigravity 监控引擎已启动 (监听端口: {lock_port})，正在监听任务事件...")
 
+        # 绑定远程登录防爆破告警回调（触发 5 次输错锁定时同步推送到通知渠道）
+        try:
+            from .remote_control import get_auth_manager
+            get_auth_manager().set_alert_callback(self._on_remote_security_alert)
+        except Exception:
+            pass
+
+        # 记录初始账号状态基线（仅对运行期间新发生的 403 / 失效进行主动推送）
+        try:
+            from .account_pool import AccountPoolManager
+            if not hasattr(self, "_account_mgr") or not self._account_mgr:
+                self._account_mgr = AccountPoolManager()
+            self._check_account_abnormal_alerts(self._account_mgr)
+        except Exception:
+            pass
+
         # 若此前已开启公网隧道，启动时立即复用原独立进程或自动恢复
         try:
             self._ensure_remote_tunnel_alive(int(lock_port))
@@ -1404,6 +1509,7 @@ class AntigravityMonitor:
                                                 if sw_ok and new_acc:
                                                     Logger.log(f"【智能额度预警】当前账号额度已降至阈值 ({pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
                                 self._check_pool_quota_recovery(mgr, thresh)
+                                self._check_account_abnormal_alerts(mgr)
                             except Exception as q_err:
                                 Logger.log(f"自动额度巡检异常: {q_err}", echo=False)
 

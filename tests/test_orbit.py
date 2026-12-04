@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.4")
+        self.assertEqual(APP_VERSION, "3.7.5")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -4462,6 +4462,357 @@ console.log('NODE_PROXY_PATCH_OK');
         st_auto = AntigravityMonitor.get_auto_update_status()
         self.assertEqual(st_auto["state"], "up_to_date")
         self.assertTrue(bool(st_auto["last_check_time"]))
+
+    def test_telegram_remote_url_and_password_command(self):
+        """测试 Telegram /remote（及 /url 别名）返回最新访问地址、密码、快捷按钮与鉴权隔离"""
+        from unittest.mock import patch, MagicMock
+        from notifiers.telegram import TelegramCommandPoller, TelegramNotifier
+        from core.remote_control import RemoteController
+
+        poller = TelegramCommandPoller("123:FAKE_TOKEN", "99887766", "")
+
+        # 1. /help 包含 /remote 说明
+        help_text = poller.handle_command("/help")
+        self.assertIn("/remote", help_text)
+
+        # 2. 远程访问已开启 + 公网隧道在线 + 含特殊字符密码
+        fake_cfg = {
+            "lock_port": 49222,
+            "customization": {
+                "remote_access_enabled": True,
+                "remote_access_password": "S3cr3t_Pass*![2026]",
+                "remote_allow_lan": True,
+            },
+        }
+        fake_tunnel_mgr = MagicMock()
+        fake_tunnel_mgr.get_status.return_value = {
+            "running": True,
+            "installed": True,
+            "url": "https://demo-orbit.trycloudflare.com",
+            "tunnel_remote_url": "https://demo-orbit.trycloudflare.com/remote",
+            "custom_public_url": "",
+            "remote_url": "https://demo-orbit.trycloudflare.com/remote",
+            "local_url": "http://127.0.0.1:49222/remote",
+            "lan_url": "http://192.168.1.50:49222/remote",
+            "error": "",
+        }
+        with patch("core.config.load_config", return_value=fake_cfg), \
+             patch("core.remote_control.get_tunnel_manager", return_value=fake_tunnel_mgr), \
+             patch.object(RemoteController, "is_antigravity_online", return_value=True):
+            reply, markup = poller.handle_command_with_markup("/remote@MyOrbitBot")
+            self.assertIn("已开启", reply)
+            self.assertIn("运行中", reply)
+            self.assertIn("https://demo-orbit.trycloudflare.com/remote", reply)
+            self.assertIn("http://192.168.1.50:49222/remote", reply)
+            self.assertIn("http://127.0.0.1:49222/remote", reply)
+            self.assertIn("S3cr3t_Pass*![2026]", reply)
+            self.assertIsNotNone(markup)
+            self.assertEqual(
+                markup["inline_keyboard"][0][0]["url"],
+                "https://demo-orbit.trycloudflare.com/remote",
+            )
+
+            # 别名 /url 同样生效
+            reply_alias, markup_alias = poller.handle_command_with_markup("/url")
+            self.assertEqual(reply_alias, reply)
+            self.assertEqual(markup_alias, markup)
+
+        # 3. 远程访问未开启 + 未设密码 + 隧道未运行：不报错且无非法公网按钮
+        fake_cfg_off = {
+            "lock_port": 49222,
+            "customization": {
+                "remote_access_enabled": False,
+                "remote_access_password": "",
+                "remote_allow_lan": False,
+            },
+        }
+        fake_tunnel_off = MagicMock()
+        fake_tunnel_off.get_status.return_value = {
+            "running": False,
+            "installed": True,
+            "url": "",
+            "tunnel_remote_url": "",
+            "custom_public_url": "",
+            "remote_url": "",
+            "local_url": "http://127.0.0.1:49222/remote",
+            "lan_url": "",
+            "error": "",
+        }
+        with patch("core.config.load_config", return_value=fake_cfg_off), \
+             patch("core.remote_control.get_tunnel_manager", return_value=fake_tunnel_off), \
+             patch.object(RemoteController, "is_antigravity_online", return_value=False):
+            reply_off, markup_off = poller.handle_command_with_markup("/remote")
+            self.assertIn("未开启", reply_off)
+            self.assertIn("未启动", reply_off)
+            self.assertIn("未设置", reply_off)
+            self.assertIsNone(markup_off)
+
+        # 4. poll_once 鉴权隔离：未授权 chat_id 发 /remote 绝对不会发送回复，授权 chat_id 发送带 inline_keyboard 的回复
+        poller._initialized_offset = True
+        fake_updates = [
+            {"update_id": 101, "message": {"chat": {"id": 11111111}, "text": "/remote"}},
+            {"update_id": 102, "message": {"chat": {"id": 99887766}, "text": "/remote"}},
+        ]
+        with patch.object(poller, "_fetch_updates", return_value=fake_updates), \
+             patch("core.config.load_config", return_value=fake_cfg), \
+             patch("core.remote_control.get_tunnel_manager", return_value=fake_tunnel_mgr), \
+             patch.object(RemoteController, "is_antigravity_online", return_value=True), \
+             patch.object(TelegramNotifier, "_send_payload", return_value=(True, "ok")) as mock_send:
+            handled = poller.poll_once(timeout_sec=1)
+        self.assertEqual(handled, 1)
+        mock_send.assert_called_once()
+        sent_text = mock_send.call_args[0][0]
+        sent_markup = mock_send.call_args[1]["reply_markup"]
+        self.assertIn("S3cr3t_Pass*![2026]", sent_text)
+        self.assertEqual(
+            sent_markup["inline_keyboard"][0][0]["url"],
+            "https://demo-orbit.trycloudflare.com/remote",
+        )
+
+        # 5. _sync_bot_commands 注册包含 remote 的机器人命令菜单
+        with patch.object(TelegramNotifier, "_post_once", return_value=(True, "ok")) as mock_post:
+            ok_sync = poller._sync_bot_commands()
+        self.assertTrue(ok_sync)
+        mock_post.assert_called_once()
+        sync_url, sync_payload = mock_post.call_args[0][0], mock_post.call_args[0][1]
+        self.assertTrue(sync_url.endswith("/setMyCommands"))
+        cmd_names = [c["command"] for c in sync_payload["commands"]]
+        self.assertIn("remote", cmd_names)
+        self.assertIn("status", cmd_names)
+        self.assertIn("launch", cmd_names)
+        self.assertIn("tunnel", cmd_names)
+        self.assertIn("kick", cmd_names)
+        self.assertIn("setpass", cmd_names)
+
+    def test_v375_tg_ops_security_alerts_and_post_drain(self):
+        """验证 v3.7.5 全套增强：TG 运维指令闭环、持久化审计与防爆破告警、403/失效状态跃迁预警及 POST 排空防重置"""
+        import socket
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch, MagicMock
+        from notifiers.telegram import TelegramCommandPoller, TelegramNotifier
+        from core.account_pool import AccountPoolManager
+        from core.remote_control import RemoteAuthManager, RemoteController
+        from core.monitor import AntigravityMonitor
+        from core.utils import SingleInstanceLock
+
+        poller = TelegramCommandPoller("123:FAKE_TOKEN", "99887766", "")
+
+        # 1. /accounts 透出 403 精细标签，/switch 支持序号与邮箱指定切换
+        fake_summary = {
+            "accounts": [
+                {
+                    "id": "a1",
+                    "email": "active@example.com",
+                    "is_active": True,
+                    "status": "HEALTHY",
+                    "tier": "Pro",
+                    "quota": {"claude_5h_pct": 80, "gemini_5h_pct": 90},
+                },
+                {
+                    "id": "a2",
+                    "email": "verify-me@example.com",
+                    "is_active": False,
+                    "status": "FORBIDDEN",
+                    "tier": "Pro",
+                    "quota": {
+                        "status": "FORBIDDEN",
+                        "forbidden_info": {"reason_type": "VALIDATION_REQUIRED", "badge": "待验证"},
+                    },
+                },
+                {
+                    "id": "a3",
+                    "email": "banned@example.com",
+                    "is_active": False,
+                    "status": "FORBIDDEN",
+                    "tier": "Free",
+                    "quota": {
+                        "status": "FORBIDDEN",
+                        "forbidden_info": {"reason_type": "TOS_VIOLATION", "badge": "已封禁"},
+                    },
+                },
+                {
+                    "id": "a4",
+                    "email": "backup-ready@example.com",
+                    "is_active": False,
+                    "status": "HEALTHY",
+                    "tier": "Pro",
+                    "quota": {"claude_5h_pct": 100, "gemini_5h_pct": 100},
+                },
+            ]
+        }
+        with patch.object(AccountPoolManager, "get_accounts_summary", return_value=fake_summary), \
+             patch.object(AccountPoolManager, "switch_account", return_value=(True, "热切换完成")) as mock_sw:
+            acc_txt = poller.handle_command("/accounts")
+            self.assertIn("待验证", acc_txt)
+            self.assertIn("已封禁", acc_txt)
+
+            sw_idx = poller.handle_command("/switch 4")
+            self.assertIn("切号成功", sw_idx)
+            self.assertIn("backup-ready@example.com", sw_idx)
+            mock_sw.assert_called_with("a4")
+
+            sw_mail = poller.handle_command("/switch backup-ready")
+            self.assertIn("切号成功", sw_mail)
+
+            sw_same = poller.handle_command("/switch 1")
+            self.assertIn("无需切换", sw_same)
+
+            sw_bad = poller.handle_command("/switch 99")
+            self.assertIn("超出范围", sw_bad)
+
+        # 2. /launch 与 /tunnel [on|off|restart]
+        with patch.object(RemoteController, "launch_antigravity", return_value={"success": True, "message": "已拉起反重力"}):
+            l_msg = poller.handle_command("/launch")
+            self.assertIn("已拉起反重力", l_msg)
+
+        fake_tm = MagicMock()
+        fake_tm.start.return_value = {
+            "success": True,
+            "remote_url": "https://new-tun.trycloudflare.com/remote",
+            "reused": False,
+        }
+        fake_tm.stop.return_value = {"success": True, "message": "公网隧道已停止"}
+        fake_cfg = {
+            "lock_port": 49222,
+            "customization": {"remote_access_enabled": True, "remote_access_password": "InitPass99"},
+        }
+        with patch("core.config.load_config", return_value=fake_cfg), \
+             patch("core.remote_control.get_tunnel_manager", return_value=fake_tm):
+            tun_txt, tun_mk = poller.handle_command_with_markup("/tunnel on")
+            self.assertIn("https://new-tun.trycloudflare.com/remote", tun_txt)
+            self.assertEqual(tun_mk["inline_keyboard"][0][0]["url"], "https://new-tun.trycloudflare.com/remote")
+
+            tun_off, _ = poller.handle_command_with_markup("/tunnel off")
+            self.assertIn("公网隧道已停止", tun_off)
+
+            tun_re, _ = poller.handle_command_with_markup("/tunnel restart")
+            self.assertIn("重启", tun_re)
+            self.assertGreaterEqual(fake_tm.stop.call_count, 2)
+
+        # 3. /kick 与 /setpass（含配置写入、会话踢出、短密码拦截与日志脱敏）
+        with tempfile.TemporaryDirectory() as td:
+            fake_cfg_file = Path(td) / "config.json"
+            with patch("core.remote_control.get_canonical_config_file", return_value=fake_cfg_file):
+                auth_inst = RemoteAuthManager()
+                tok_old = auth_inst.issue_session_token("OldPass123")
+                self.assertTrue(auth_inst.verify_session_token(tok_old, "OldPass123"))
+
+                saved_holder = {}
+                def _fake_save(c):
+                    saved_holder["cfg"] = c
+                    return True
+
+                with patch("core.remote_control.get_auth_manager", return_value=auth_inst), \
+                     patch("core.config.load_config", return_value={"customization": {"remote_access_password": "OldPass123"}}), \
+                     patch("core.config.save_config", side_effect=_fake_save):
+                    bad_pw = poller.handle_command("/setpass 123")
+                    self.assertIn("至少需要 4 位", bad_pw)
+
+                    ok_pw = poller.handle_command("/setpass UltraSafe#2026")
+                    self.assertIn("访问密码已更新", ok_pw)
+                    self.assertNotIn("UltraSafe#2026", ok_pw)
+                    self.assertEqual(saved_holder["cfg"]["customization"]["remote_access_password"], "UltraSafe#2026")
+                    self.assertFalse(auth_inst.verify_session_token(tok_old, "OldPass123"))
+
+                    tok_new = auth_inst.issue_session_token("UltraSafe#2026")
+                    kick_msg = poller.handle_command("/kick")
+                    self.assertIn("安全下线成功", kick_msg)
+                    self.assertFalse(auth_inst.verify_session_token(tok_new, "UltraSafe#2026"))
+
+                # 验证持久化审计日志可跨实例恢复，且连续 5 次输错触发告警回调
+                auth_reloaded = RemoteAuthManager()
+                sec_events = auth_reloaded.get_security_status()["events"]
+                self.assertTrue(any(e.get("client") == "telegram" and e.get("event") == "revoke_all" for e in sec_events))
+
+                alert_evt = threading.Event()
+                alert_args = []
+                def _on_alert(ip, attempts, lock_sec):
+                    alert_args.append((ip, attempts, lock_sec))
+                    alert_evt.set()
+                auth_reloaded.set_alert_callback(_on_alert)
+                for _ in range(5):
+                    auth_reloaded.verify_password("bad", "UltraSafe#2026", client_key="203.0.113.8")
+                self.assertTrue(alert_evt.wait(timeout=3.0))
+                self.assertEqual(alert_args[0], ("203.0.113.8", 5, 60))
+
+                # 验证 poll_once 日志不泄露 /setpass 明文参数
+                poller._initialized_offset = True
+                with patch.object(poller, "_fetch_updates", return_value=[{"update_id": 500, "message": {"chat": {"id": 99887766}, "text": "/setpass SuperSecretPw99"}}]), \
+                     patch("core.remote_control.get_auth_manager", return_value=auth_inst), \
+                     patch("core.config.load_config", return_value={"customization": {}}), \
+                     patch("core.config.save_config", return_value=True), \
+                     patch.object(TelegramNotifier, "_send_payload", return_value=(True, "ok")), \
+                     patch("notifiers.telegram.Logger.log") as mock_log:
+                    poller.poll_once(timeout_sec=1)
+                logged_all = " ".join(str(c) for c in mock_log.call_args_list)
+                self.assertNotIn("SuperSecretPw99", logged_all)
+
+        # 4. 账号新触发 403 / EXPIRED 状态跃迁主动推送（含基线不刷屏与去重）
+        mon = AntigravityMonitor()
+        fake_mgr = MagicMock()
+        fake_mgr._pool_cache = {
+            "accounts": [
+                {"id": "x1", "email": "already-bad@test.com", "quota": {"status": "FORBIDDEN", "error": "Verify your account"}},
+                {"id": "x2", "email": "healthy-now@test.com", "quota": {"status": "HEALTHY"}},
+                {"id": "x3", "email": "expiring@test.com", "quota": {"status": "HEALTHY"}},
+            ]
+        }
+        with patch.object(mon, "dispatch_notification") as mock_disp:
+            mon._check_account_abnormal_alerts(fake_mgr)
+            mock_disp.assert_not_called()
+
+            fake_mgr._pool_cache["accounts"][1]["quota"] = {
+                "status": "FORBIDDEN",
+                "forbidden_info": {
+                    "reason_type": "VALIDATION_REQUIRED",
+                    "badge": "待验证",
+                    "title": "需要完成 Google 账号安全验证",
+                    "advice": "请完成短信/身份验证",
+                    "action_label": "验证链接",
+                    "action_url": "https://accounts.google.com/signin/continue?sarp=1",
+                },
+            }
+            fake_mgr._pool_cache["accounts"][2]["quota"] = {"status": "EXPIRED"}
+            mon._check_account_abnormal_alerts(fake_mgr)
+            self.assertEqual(mock_disp.call_count, 2)
+            all_calls = " ".join(str(c) for c in mock_disp.call_args_list)
+            self.assertIn("待验证", all_calls)
+            self.assertIn("https://accounts.google.com/signin/continue?sarp=1", all_calls)
+            self.assertIn("账号凭据已失效", all_calls)
+
+            mock_disp.reset_mock()
+            mon._check_account_abnormal_alerts(fake_mgr)
+            mock_disp.assert_not_called()
+
+            mon._on_remote_security_alert("198.51.100.7", 5, 60)
+            mock_disp.assert_called_once()
+            self.assertIn("198.51.100.7", mock_disp.call_args[0][2])
+            self.assertIn("/kick", mock_disp.call_args[0][2])
+
+        # 5. 验证 SingleInstanceLock 对未鉴权 POST 排空请求体，连续 8 次均稳定返回 401 绝不触发 WinError 10053
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+        self.assertTrue(lock.acquire())
+        try:
+            with patch("core.config.load_config", return_value={"customization": {"remote_access_enabled": True, "remote_access_password": "DrainPass99"}}):
+                for _ in range(8):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/remote/launch_antigravity",
+                        data=b'{"padding":"' + b"x" * 2048 + b'"}',
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_e:
+                        urllib.request.urlopen(req, timeout=3)
+                    self.assertEqual(ctx_e.exception.code, 401)
+        finally:
+            lock.release()
 
 if __name__ == "__main__":
     unittest.main()

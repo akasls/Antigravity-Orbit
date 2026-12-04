@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.0-10B981?style=for-the-badge" alt="Version v3.7.0" />
+  <img src="https://img.shields.io/badge/Version-v3.7.5-10B981?style=for-the-badge" alt="Version v3.7.5" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -166,7 +166,8 @@ pip install -r requirements.txt
 ### 6. 任务重试 / 通知与远程控制
 - **任务异常智能自动重试与防误报自愈**：遇到网络抖动或偶发异常自动点击重试（可配置最大次数）；兼容中英文「停止/取消」状态检测，严格隔离 `Error Loading Models (EOF)` 瞬态横幅、代码区文本与 Orbit 自身组件，10 秒干净窗口自动重置重试计数，且仅在明确开启失败告警并连续确认 ≥ 3 秒未恢复时才发送超限通知，彻底避免运行中误报「重试次数超限」。
 - **四重防误报主任务完成通知与直达按钮**：递归追踪 `parent_conversation_id` 与 `conversation_parents` 全链路后代子代理、结合 `transcript.jsonl` 本会话未闭合后台任务/子代理拦截（隔离其他会话日志引用）、数据库异常 Fail-Closed 保守等待及 4.5 秒空闲稳定确认防抖，彻底杜绝子代理或后台命令未结束时提前发送完成通知；精准区分「等待您提交信息」与「主任务完成」，并从顶部面包屑与数据库双重解析真实工程名（告别 `默认工程` 误显示）；支持自定义正文截取、隐藏对话内容隐私模式与前台免打扰，飞书/钉钉/Telegram 附带远程直达入口。
-- **Telegram 双向远程控制**：可选开启安全远程指令监听（严格校验 `chat_id`），在手机端随时发送 `/status`、`/accounts`、`/switch`、`/help` 查看状态与一键热切号。
+- **Telegram 双向远程运维与应急控制**：可选开启安全远程指令监听（严格校验 `chat_id` 并自动同步 Telegram `/` 命令菜单），手机端随时发送 `/status`、`/remote`（获取最新公网/局域网访问地址、密码与直达按钮）、`/launch`（远程启动本机反重力）、`/tunnel [on|off|restart]`（远程启停/重启公网隧道）、`/accounts`（含 `待验证` / `已封禁` 等 403 精细标签）、`/switch [序号|邮箱]`（智能或指定切号）、`/stats`、`/kick`（一键下线全部远程设备）与 `/setpass <新密码>`（手机端应急改密并踢出旧设备）。
+- **主动安全与账号异常预警**：公网远程密码连续输错触发锁定时同步推送安全告警至通知渠道并持久化登录审计日志（`remote_audit.json`）；账号池中任意账号新跌入 403 受限（短信待验证 / 封禁 / 地区受限）或凭据失效时，自动推送一次精准预警并附带官方验证/解封申诉链接。
 - **远程网页控制台 (`/remote`) 与常驻公网访问**：
   - 1:1 复刻 Antigravity 极简界面（支持左下角亮色/深色主题切换、PWA 移动端自适应与 Network-First 缓存防旧版残留），直连本机 `language_server` 原生接口（零 CDP 依赖），支持桌面端项目列表折叠状态与跨端已读基线同步、**Antigravity 原生风格实时任务进度卡片（计时、步骤清单进度条、活跃心跳、子代理状态与最近操作轨迹）**、**会话交付件（Artifacts）在线预览/复制/下载**、**AI 截图与上传图片内联灯箱查看**、完整 Markdown 排版（引用块、分隔线、任务复选框与宽表格滚动）、**任务进行中消息自动排队（支持排队列表、单条取消、立即发送与重启持久化兜底）**、长对话悬浮回到底部按钮、断网自动重连提示条、后台标签页暂停轮询省电、动态标签页进度标题与可选浏览器桌面通知、记住上次所选模型、上传附件、停止生成、`/` 快捷提示词模板、无滚动条双列用量弹窗、交互式审批卡片及右上角现代双进度条额度胶囊切号；
   - 内置 HMAC 密码鉴权、防爆破限速、外部请求完全隔离本机管理接口，以及**反重力未启动实时拦截与远程一键拉起**（本机 Antigravity 客户端未运行时自动拦截展示「反重力未启动」页并每 4 秒自动监测恢复，已鉴权会话支持一键远程启动反重力）；
@@ -197,6 +198,17 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.5 (2026-12-04) — Telegram 全功能远程运维闭环、安全告警联动与账号异常主动预警
+- 🤖 **Telegram 双向远程运维指令全面升级 & `/` 命令菜单自动同步**：
+  - 新增 `/remote`（别名 `/url`、`/access`）：仅向已授权 `chat_id` 返回最新公网隧道/自定义域名地址、局域网/本机地址、客户端在线状态与远程访问密码，存在公网 HTTPS 地址时自动附带「打开远程控制台」内联快捷按钮。
+  - 新增 `/launch`（远程拉起本机 Antigravity 客户端）、`/tunnel [on|off|restart|status]`（手机端远程启停/重启 Cloudflare 公网隧道并返回新地址与按钮）、`/kick`（立即轮换会话盐值强制下线全部远程设备）与 `/setpass <新密码>`（手机端应急改密、自动踢出旧设备且运行日志严格脱敏不记录明文密码）。
+  - 升级 `/switch [序号|邮箱关键词]` 支持按 `/accounts` 序号或邮箱指定热切号，`/accounts` 与 `/status` 同步透出 `待验证` / `已封禁` / `地区受限` 等 403 精细标签；启动监听时通过 `setMyCommands` 自动注册 Telegram 原生命令补全菜单。
+- 🛡️ **公网防爆破多渠道安全告警 & 登录审计持久化**：
+  - `RemoteAuthManager` 审计日志持久化至 `remote_audit.json`（服务重启不丢失）；公网连续输错 5 次密码触发 60 秒锁定时，除本机桌面提醒外，同步向已启用的 Telegram / 飞书等通知渠道推送来源 IP 安全告警与应急处置提示（`/kick`、`/setpass`）。
+- 🚨 **账号新触发 403 / 失效主动预警 & 在线更新链路修复**：
+  - 监控引擎启动时自动建立账号池状态基线，运行期间若有账号从健康态首次跌入 `FORBIDDEN`（待短信验证 / 反重力封禁 / 地区受限）或 `EXPIRED`，自动去重推送一次精准预警并附带对应 Google 官方验证链接或解封申诉表单链接。
+  - 修复在线检查更新 / 插件自动更新在配置本地代理、非 Git ZIP 解压版与 Windows 服务平滑重启时的兼容问题，并实时透出后台自动更新检测状态；修复本机 HTTP 服务对未鉴权 `POST` 提前返回 401/403 时未排空请求体导致的 Windows `WinError 10053` 偶发重置问题。
 
 ### v3.7.4 (2026-12-04) — 403 受限原因精准诊断、反重力离线拦截与远程一键唤醒
 - 🔍 **账号池 403 受限原因精细分类与官方链接提取**：
