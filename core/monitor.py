@@ -1013,6 +1013,27 @@ class AntigravityMonitor:
 
         threading.Thread(target=_worker, name="OrbitTunnelWatchdog", daemon=True).start()
 
+    _auto_update_status_lock = threading.Lock()
+    _auto_update_status: dict = {
+        "state": "idle",
+        "last_check_time": "",
+        "last_message": "",
+    }
+
+    @classmethod
+    def get_auto_update_status(cls) -> dict:
+        with cls._auto_update_status_lock:
+            return dict(cls._auto_update_status)
+
+    @classmethod
+    def _set_auto_update_status(cls, state: str, message: str):
+        with cls._auto_update_status_lock:
+            cls._auto_update_status = {
+                "state": state,
+                "last_check_time": time.strftime("%H:%M:%S"),
+                "last_message": message,
+            }
+
     def _ensure_orbit_auto_update(self):
         """当用户开启「自动更新插件」时，定时静默检测 GitHub 新版本并在任务空闲时自动拉取更新与平滑重启"""
         custom = self.config.get("customization", {}) or {}
@@ -1035,6 +1056,7 @@ class AntigravityMonitor:
 
         self._last_orbit_auto_update_check = now_ts
         self._orbit_auto_updating = True
+        self._set_auto_update_status("checking", "后台正在自动检查 GitHub 新版本...")
 
         def _worker():
             try:
@@ -1042,30 +1064,43 @@ class AntigravityMonitor:
                 from core.api_bridge import OrbitApi
                 if LocalizationManager.is_any_task_running():
                     Logger.log("[AutoUpdate] 检测到任务正在执行，本次自动更新检查延后至空闲期执行", echo=False)
+                    self._set_auto_update_status("deferred", "当前有任务正在运行，待空闲后自动检查更新")
                     self._last_orbit_auto_update_check = time.time() - 1740.0
                     return
                 api = OrbitApi()
                 chk = api.check_orbit_update()
-                if not (chk and chk.get("success") and chk.get("has_update")):
+                if not (chk and chk.get("success")):
+                    self._set_auto_update_status("error", (chk or {}).get("message") or "自动检查失败")
+                    return
+                if not chk.get("has_update"):
+                    self._set_auto_update_status("up_to_date", chk.get("message") or "当前已是最新版本")
                     return
                 if LocalizationManager.is_any_task_running():
                     Logger.log("[AutoUpdate] 检测到新版本，但当前有任务正在执行，延后至空闲期自动应用", echo=False)
+                    self._set_auto_update_status("deferred", f"发现新版本 ({chk.get('remote_commit', '')})，等待任务空闲后自动更新")
                     self._last_orbit_auto_update_check = time.time() - 1740.0
                     return
                 remote_sha = chk.get("remote_commit", "")
                 Logger.log(f"[AutoUpdate] 检测到 Orbit 新版本 ({remote_sha})，开始自动拉取并平滑重启...")
+                self._set_auto_update_status("updating", f"正在自动拉取新版本 ({remote_sha})...")
                 res = api.apply_orbit_update()
                 if res and res.get("updated"):
                     msg = res.get("message") or "Orbit 插件已自动更新至最新版本"
                     Logger.log(f"[AutoUpdate] {msg}")
+                    self._set_auto_update_status("updated", msg)
                     try:
                         LocalizationManager.show_desktop_floating_toast("Antigravity Orbit 自动更新", msg, variant="success")
                     except Exception:
                         pass
                 elif res and not res.get("success"):
-                    Logger.log(f"[AutoUpdate] 自动更新未能完成: {res.get('message', '')}", echo=False)
+                    err_m = res.get("message", "")
+                    Logger.log(f"[AutoUpdate] 自动更新未能完成: {err_m}", echo=False)
+                    self._set_auto_update_status("error", err_m or "自动更新未能完成")
+                else:
+                    self._set_auto_update_status("up_to_date", (res or {}).get("message") or "当前已是最新版本")
             except Exception as ue:
                 Logger.log(f"[AutoUpdate] 自动更新巡检异常: {ue}", echo=False)
+                self._set_auto_update_status("error", f"自动更新巡检异常: {ue}")
             finally:
                 self._orbit_auto_updating = False
 

@@ -108,6 +108,7 @@ class OrbitApi:
             "config": cfg,
             "status": {
                 "app_version": APP_VERSION,
+                "auto_update_status": self._get_auto_update_status_safe(),
                 "installed": loc.get("installed", False),
                 "install_dir": loc.get("install_dir", ""),
                 "client_version": loc.get("client_version", ""),
@@ -676,53 +677,88 @@ class OrbitApi:
     # ------------------------------------------------------------------
     # 在线检查更新与一键升级 API
     # ------------------------------------------------------------------
-    def check_orbit_update(self) -> dict:
-        """检查 GitHub 仓库是否有新提交可供更新（优先 git ls-remote 实时探测，规避 GitHub REST API CDN 缓存延迟与限流）"""
-        repo_dir = Path(__file__).resolve().parent.parent
-        local_commit = ""
+    @staticmethod
+    def _get_auto_update_status_safe() -> dict:
         try:
-            r_loc = subprocess.run(
-                ["git", "rev-parse", "--short", "HEAD"],
-                cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
-                timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if r_loc.returncode == 0:
-                local_commit = r_loc.stdout.strip()
+            from core.monitor import AntigravityMonitor
+            return AntigravityMonitor.get_auto_update_status()
         except Exception:
-            pass
+            return {}
+
+    def _build_git_proxy_env(self) -> dict:
+        env = os.environ.copy()
+        proxy_url = self._account_mgr._get_proxy_url()
+        if proxy_url:
+            env["HTTPS_PROXY"] = proxy_url
+            env["HTTP_PROXY"] = proxy_url
+            env["ALL_PROXY"] = proxy_url
+            env["https_proxy"] = proxy_url
+            env["http_proxy"] = proxy_url
+            env["all_proxy"] = proxy_url
+        return env
+
+    @staticmethod
+    def _parse_semver_tuple(ver_str: str) -> tuple:
+        parts = []
+        for token in str(ver_str or "").strip().lstrip("vV").split("."):
+            num = "".join(ch for ch in token if ch.isdigit())
+            parts.append(int(num) if num else 0)
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts[:3])
+
+    def check_orbit_update(self) -> dict:
+        """检查 GitHub 仓库是否有新版本/新提交可供更新（支持 Git 源码库与非 Git ZIP 安装，强制注入代理并防本地领先误报）"""
+        repo_dir = Path(__file__).resolve().parent.parent
+        is_git_repo = (repo_dir / ".git").exists()
+        local_commit = ""
+        local_full = ""
+        if is_git_repo:
+            try:
+                r_loc = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if r_loc.returncode == 0:
+                    local_full = r_loc.stdout.strip()
+                    local_commit = local_full[:7]
+            except Exception:
+                pass
 
         proxy_url = self._account_mgr._get_proxy_url()
+        git_env = self._build_git_proxy_env()
+        remote_full = ""
         remote_commit = ""
         remote_message = ""
         remote_date = ""
+        remote_version = ""
 
-        # 1. 优先通过 git ls-remote 获取 GitHub origin/main 实时最新 SHA（零缓存延迟、无 REST API 限流）
-        try:
-            env = os.environ.copy()
-            if proxy_url:
-                env.setdefault("HTTPS_PROXY", proxy_url)
-                env.setdefault("HTTP_PROXY", proxy_url)
-            r_ls = subprocess.run(
-                ["git", "ls-remote", "origin", "refs/heads/main"],
-                cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env=env,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if r_ls.returncode == 0 and "refs/heads/main" in (r_ls.stdout or ""):
-                remote_commit = r_ls.stdout.strip().split()[0][:7]
-        except Exception:
-            pass
+        # 1. 优先通过 git ls-remote 获取 GitHub origin/main 实时最新 SHA（零 CDN 缓存延迟、无 REST API 限流）
+        if is_git_repo:
+            try:
+                r_ls = subprocess.run(
+                    ["git", "ls-remote", "origin", "refs/heads/main"],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=git_env,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if r_ls.returncode == 0 and "refs/heads/main" in (r_ls.stdout or ""):
+                    remote_full = r_ls.stdout.strip().split()[0].strip()
+                    remote_commit = remote_full[:7]
+            except Exception:
+                pass
 
-        # 2. 补充拉取提交摘要与日期（若 REST API 命中缓存与 ls-remote SHA 不一致，以 ls-remote SHA 为准）
+        # 2. 补充拉取 GitHub REST API 提交摘要/日期（非 Git 环境也作为远端 SHA 来源）
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
         try:
             import requests
-            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             resp = requests.get(
                 "https://api.github.com/repos/akasls/Antigravity-Orbit/commits/main",
                 headers={
@@ -735,8 +771,10 @@ class OrbitApi:
             )
             if resp.status_code == 200:
                 data = resp.json()
-                sha = str(data.get("sha") or "")[:7]
-                if not remote_commit:
+                sha_full = str(data.get("sha") or "").strip()
+                sha = sha_full[:7]
+                if not remote_commit and sha:
+                    remote_full = sha_full
                     remote_commit = sha
                 if sha and remote_commit and (sha.startswith(remote_commit) or remote_commit.startswith(sha)):
                     commit_obj = data.get("commit") or {}
@@ -745,26 +783,100 @@ class OrbitApi:
         except Exception:
             pass
 
-        if not remote_commit:
+        # 3. 非 Git ZIP 安装或发现远端不同 SHA 时，额外读取远端 core/config.py 的 APP_VERSION 以便友好展示版本号
+        if (not is_git_repo) or (remote_commit and local_commit and remote_commit != local_commit):
+            try:
+                import re as _re
+                import requests
+                r_cfg = requests.get(
+                    "https://raw.githubusercontent.com/akasls/Antigravity-Orbit/main/core/config.py",
+                    headers={"User-Agent": "Antigravity-Orbit", "Cache-Control": "no-cache"},
+                    proxies=proxies,
+                    timeout=6,
+                )
+                if r_cfg.status_code == 200:
+                    m_ver = _re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', r_cfg.text)
+                    if m_ver:
+                        remote_version = m_ver.group(1).strip()
+            except Exception:
+                pass
+
+        if not remote_commit and not remote_version:
             return {
                 "success": False,
                 "has_update": False,
                 "app_version": APP_VERSION,
                 "local_commit": local_commit,
+                "is_git_repo": is_git_repo,
+                "auto_update_status": self._get_auto_update_status_safe(),
                 "message": "无法连接 GitHub 检查更新，请检查网络或代理设置",
             }
 
-        has_update = bool(local_commit and remote_commit and not remote_commit.startswith(local_commit) and not local_commit.startswith(remote_commit))
+        # 精准判断是否有远端更新：
+        # - Git 仓库：若 remote_full 已是本地 HEAD 的祖先（含相等或本地领先未推送），均判定为无需拉取；
+        # - 非 Git ZIP 安装：对比语义化版本号 remote_version > APP_VERSION。
+        has_update = False
+        local_ahead = False
+        if is_git_repo and local_commit and remote_commit:
+            if not (remote_commit.startswith(local_commit) or local_commit.startswith(remote_commit)):
+                # 检查远端提交是否已存在于本地历史中且为 HEAD 祖先（例如开发者本地有未推送提交），避免误报“有新版本”
+                check_ref = remote_full or remote_commit
+                try:
+                    r_cat = subprocess.run(
+                        ["git", "cat-file", "-t", check_ref],
+                        cwd=str(repo_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
+                    if r_cat.returncode == 0 and (r_cat.stdout or "").strip() == "commit":
+                        r_anc = subprocess.run(
+                            ["git", "merge-base", "--is-ancestor", check_ref, "HEAD"],
+                            cwd=str(repo_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=4,
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                        )
+                        if r_anc.returncode == 0:
+                            local_ahead = True
+                            has_update = False
+                        else:
+                            has_update = True
+                    else:
+                        has_update = True
+                except Exception:
+                    has_update = True
+        elif not is_git_repo and remote_version:
+            has_update = self._parse_semver_tuple(remote_version) > self._parse_semver_tuple(APP_VERSION)
+
+        ver_tag = f"v{remote_version} · {remote_commit}" if (remote_version and remote_commit) else (f"v{remote_version}" if remote_version else remote_commit)
         summary_suffix = f"：{remote_message}" if remote_message else ""
+        if has_update:
+            msg = (
+                f"发现新版本 ({ver_tag}){summary_suffix}"
+                if is_git_repo
+                else f"发现新版本 ({ver_tag})，当前为非 Git 安装，请前往 GitHub 下载最新包"
+            )
+        elif local_ahead:
+            msg = f"当前本地版本领先远端 (v{APP_VERSION} · {local_commit})"
+        else:
+            msg = f"当前已是最新版本 (v{APP_VERSION} · {local_commit or remote_commit})"
+
         return {
             "success": True,
             "has_update": has_update,
+            "is_git_repo": is_git_repo,
+            "local_ahead": local_ahead,
             "app_version": APP_VERSION,
+            "remote_version": remote_version or APP_VERSION,
             "local_commit": local_commit or "unknown",
             "remote_commit": remote_commit,
             "remote_message": remote_message,
             "remote_date": remote_date,
-            "message": f"发现新版本提交 ({remote_commit}){summary_suffix}" if has_update else f"当前已是最新版本 (v{APP_VERSION} · {local_commit or remote_commit})",
+            "auto_update_status": self._get_auto_update_status_safe(),
+            "message": msg,
         }
 
     def apply_orbit_update(self) -> dict:
@@ -773,11 +885,7 @@ class OrbitApi:
         if not (repo_dir / ".git").exists():
             return {"success": False, "updated": False, "message": "当前目录非 Git 源码仓库，请前往 GitHub 下载最新版"}
         try:
-            env = os.environ.copy()
-            proxy_url = self._account_mgr._get_proxy_url()
-            if proxy_url:
-                env.setdefault("HTTPS_PROXY", proxy_url)
-                env.setdefault("HTTP_PROXY", proxy_url)
+            env = self._build_git_proxy_env()
             res = subprocess.run(
                 ["git", "pull", "--ff-only", "origin", "main"],
                 cwd=str(repo_dir),
@@ -792,7 +900,11 @@ class OrbitApi:
             out = (res.stdout or "").strip()
             err = (res.stderr or "").strip()
             if res.returncode != 0:
-                return {"success": False, "updated": False, "message": f"拉取更新失败：{(err or out)[:240]}"}
+                hint = ""
+                low_e = (err + " " + out).lower()
+                if "local changes" in low_e or "would be overwritten" in low_e or "not possible to fast-forward" in low_e:
+                    hint = "（检测到本地存在未提交修改或分叉，请先清理本地改动后再更新）"
+                return {"success": False, "updated": False, "message": f"拉取更新失败：{(err or out)[:200]}{hint}"}
 
             already = "Already up to date" in out or "已经是最新的" in out
             if not already:
@@ -823,7 +935,7 @@ class OrbitApi:
                 return {
                     "success": True,
                     "updated": True,
-                    "message": f"最新代码已拉取完成{patch_note}，后台服务正在平滑重启生效（约 2 秒后自动恢复）",
+                    "message": f"最新代码已拉取完成{patch_note}，后台服务正在平滑重启生效（约 2 秒后自动刷新）",
                 }
             return {"success": True, "updated": False, "message": "当前代码已是最新，无需更新"}
         except Exception as e:
@@ -838,12 +950,13 @@ class OrbitApi:
             f"import os, time, subprocess; time.sleep({float(delay_sec):.2f}); "
             "env_stop = os.environ.copy(); env_stop['ORBIT_INTERNAL_RESTART'] = '1'; "
             f"subprocess.run([{py_exe!r}, 'main.py', 'stop'], cwd={str(repo_dir)!r}, env=env_stop); "
-            "time.sleep(0.7); "
+            "time.sleep(0.8); "
             f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
         )
         popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
         if os.name == "nt":
-            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            # Windows 下避免同时传入互斥的 CREATE_NO_WINDOW 与 DETACHED_PROCESS
+            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         else:
             popen_kw["start_new_session"] = True
         subprocess.Popen([py_exe, "-c", restart_script], **popen_kw)

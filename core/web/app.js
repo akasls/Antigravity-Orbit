@@ -900,6 +900,16 @@ function renderConfigForm() {
   // 4. 系统设置
   setCheckbox('custom-close-tray', Boolean(cfg.close_to_tray));
   setCheckbox('custom-orbit-auto-update', Boolean(custom.orbit_auto_update));
+  // 动态同步版本号徽标与后台自动更新巡检状态
+  const appVer = (appState.status && appState.status.app_version) || '';
+  if (appVer) {
+    document.querySelectorAll('.badge-version').forEach(el => { el.textContent = `v${appVer}`; });
+  }
+  const autoUpdSt = (appState.status && appState.status.auto_update_status) || null;
+  const updDescEl = document.getElementById('orbit-update-status-desc');
+  if (updDescEl && autoUpdSt && autoUpdSt.last_check_time && autoUpdSt.last_message) {
+    updDescEl.textContent = `上次后台巡检 (${autoUpdSt.last_check_time})：${autoUpdSt.last_message}`;
+  }
   const activeInterval = custom.quota_refresh_active_interval !== undefined 
     ? custom.quota_refresh_active_interval 
     : (custom.quota_refresh_interval || 60);
@@ -2204,7 +2214,10 @@ async function handleApplyOrbitUpdate() {
     if (res && res.success) {
       if (descEl) descEl.textContent = res.message || '更新完成';
       showToast(res.message || '更新完成', 'success');
-      if (res.updated && btnApply) btnApply.style.display = 'none';
+      if (res.updated) {
+        if (btnApply) btnApply.style.display = 'none';
+        setTimeout(() => { try { window.location.reload(); } catch (_) {} }, 2800);
+      }
     } else {
       showToast((res && res.message) || '在线更新失败', 'error');
     }

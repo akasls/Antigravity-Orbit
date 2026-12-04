@@ -128,8 +128,8 @@ def cmd_start(args):
         except Exception:
             pass
 
-        # 回退为标准 Popen
-        subprocess.Popen([runner, str(main_py), "run"], cwd=str(PROJECT_ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+        # 回退为标准 Popen（避免同时传入互斥的 CREATE_NO_WINDOW 与 DETACHED_PROCESS）
+        subprocess.Popen([runner, str(main_py), "run"], cwd=str(PROJECT_ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
         print("🚀 Antigravity 监控服务已在后台启动！")
 
     else:
@@ -175,11 +175,12 @@ def cmd_stop(args):
             killed_pids = set()
             for line in output.strip().splitlines():
                 parts = line.split()
-                if len(parts) >= 5 and f":{port}" in parts[1]:
+                if len(parts) >= 5 and parts[1].endswith(f":{port}"):
                     pid = parts[-1]
                     if not pid.isdigit() or int(pid) <= 0 or pid in killed_pids:
                         continue
-                    if "LISTENING" not in line and "ESTABLISHED" not in line:
+                    # 仅终止真正监听该端口的守护服务进程，切勿误杀 ESTABLISHED 客户端连接进程
+                    if "LISTENING" not in line:
                         continue
                     killed_pids.add(pid)
                     kill_res = subprocess.run(f"taskkill /F /PID {pid}", shell=True, capture_output=True)

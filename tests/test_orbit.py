@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.0")
+        self.assertEqual(APP_VERSION, "3.7.4")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -4359,6 +4359,109 @@ console.log('NODE_PROXY_PATCH_OK');
         self.assertIn('id="btn-launch-ag"', rem_html)
         self.assertIn("/api/remote/launch_antigravity", rem_js)
         self.assertIn("picker-copy-link", rem_js)
+
+    def test_orbit_updater_real_git_pull_and_auto_update(self):
+        """使用真实临时 bare Git 仓库 + 克隆副本端到端验证：检测远端新提交、防本地领先误报、真实 git pull 更新与自动更新状态追踪"""
+        import os
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        import core.api_bridge as ab
+        from core.api_bridge import OrbitApi
+        from core.monitor import AntigravityMonitor
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            bare_repo = td_p / "origin.git"
+            work_a = td_p / "work_a"
+            work_b = td_p / "work_b"
+
+            def _git(args, cwd):
+                r = subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@local", *args],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, f"git {args} failed: {r.stderr}\n{r.stdout}")
+                return r.stdout.strip()
+
+            bare_repo.mkdir()
+            _git(["init", "--bare", "-b", "main"], bare_repo)
+            _git(["clone", str(bare_repo), str(work_a)], td_p)
+            _git(["checkout", "-b", "main"], work_a)
+            (work_a / "core").mkdir(exist_ok=True)
+            (work_a / "core" / "api_bridge.py").write_text("# v1\n", encoding="utf-8")
+            (work_a / "version.txt").write_text("v1\n", encoding="utf-8")
+            _git(["add", "."], work_a)
+            _git(["commit", "-m", "init v1"], work_a)
+            _git(["push", "-u", "origin", "main"], work_a)
+
+            # work_b 停留在 v1；work_a 推送新提交 v2 到 origin/main
+            _git(["clone", "-b", "main", str(bare_repo), str(work_b)], td_p)
+            (work_a / "version.txt").write_text("v2-updated\n", encoding="utf-8")
+            _git(["add", "version.txt"], work_a)
+            _git(["commit", "-m", "feat: release v2"], work_a)
+            _git(["push", "origin", "main"], work_a)
+            v2_sha = _git(["rev-parse", "--short", "HEAD"], work_a)
+
+            api = OrbitApi()
+            fake_bridge_file = str(work_b / "core" / "api_bridge.py")
+
+            # 1. check_orbit_update 必须精准检测到远端新提交 v2
+            with patch.object(ab, "__file__", fake_bridge_file), \
+                 patch.object(api._account_mgr, "_get_proxy_url", return_value=""), \
+                 patch("requests.get", side_effect=OSError("offline test")):
+                chk1 = api.check_orbit_update()
+            self.assertTrue(chk1["success"])
+            self.assertTrue(chk1["has_update"])
+            self.assertTrue(chk1["remote_commit"].startswith(v2_sha[:7]))
+
+            # 2. apply_orbit_update 真实拉取代码更新磁盘文件并调用平滑重启
+            with patch.object(ab, "__file__", fake_bridge_file), \
+                 patch.object(api._account_mgr, "_get_proxy_url", return_value=""), \
+                 patch.object(ab.LocalizationManager, "get_status", return_value={"installed": False}), \
+                 patch.object(OrbitApi, "_spawn_daemon_restart") as mock_restart:
+                upd = api.apply_orbit_update()
+            self.assertTrue(upd["success"])
+            self.assertTrue(upd["updated"])
+            mock_restart.assert_called_once()
+            self.assertEqual((work_b / "version.txt").read_text(encoding="utf-8").strip(), "v2-updated")
+
+            # 3. 更新后再次 check_orbit_update 返回已是最新
+            with patch.object(ab, "__file__", fake_bridge_file), \
+                 patch.object(api._account_mgr, "_get_proxy_url", return_value=""), \
+                 patch("requests.get", side_effect=OSError("offline test")):
+                chk2 = api.check_orbit_update()
+            self.assertTrue(chk2["success"])
+            self.assertFalse(chk2["has_update"])
+
+            # 4. 本地新增未推送提交（领先远端）不应误报 has_update=True
+            (work_b / "local_dev.txt").write_text("dev\n", encoding="utf-8")
+            _git(["add", "local_dev.txt"], work_b)
+            _git(["commit", "-m", "local ahead commit"], work_b)
+            with patch.object(ab, "__file__", fake_bridge_file), \
+                 patch.object(api._account_mgr, "_get_proxy_url", return_value=""), \
+                 patch("requests.get", side_effect=OSError("offline test")):
+                chk3 = api.check_orbit_update()
+            self.assertTrue(chk3["success"])
+            self.assertFalse(chk3["has_update"])
+            self.assertTrue(chk3["local_ahead"])
+
+        # 5. 验证 _build_git_proxy_env 会显式覆盖空代理环境变量
+        api_p = OrbitApi()
+        with patch.dict(os.environ, {"HTTPS_PROXY": "", "HTTP_PROXY": ""}, clear=False), \
+             patch.object(api_p._account_mgr, "_get_proxy_url", return_value="http://127.0.0.1:10808"):
+            env_g = api_p._build_git_proxy_env()
+        self.assertEqual(env_g["HTTPS_PROXY"], "http://127.0.0.1:10808")
+        self.assertEqual(env_g["HTTP_PROXY"], "http://127.0.0.1:10808")
+
+        # 6. 验证 AntigravityMonitor.get_auto_update_status 可记录并对外透出状态
+        AntigravityMonitor._set_auto_update_status("up_to_date", "当前已是最新版本")
+        st_auto = AntigravityMonitor.get_auto_update_status()
+        self.assertEqual(st_auto["state"], "up_to_date")
+        self.assertTrue(bool(st_auto["last_check_time"]))
 
 if __name__ == "__main__":
     unittest.main()
