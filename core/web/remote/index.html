@@ -13,6 +13,29 @@
   <link rel="stylesheet" href="/remote/app.css">
 </head>
 <body>
+  <!-- 反重力客户端未启动提示界面 -->
+  <div id="offline-ag-view" class="login-view" style="display: none;">
+    <div class="login-card ag-offline-card">
+      <div class="login-logo">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 22 12 17 22 22 12 2"/></svg>
+        <span>Antigravity Orbit</span>
+      </div>
+      <div class="ag-offline-icon" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+      </div>
+      <h1>反重力未启动</h1>
+      <p id="ag-offline-subtitle" class="login-sub">当前电脑上的 Antigravity 客户端未运行，请先在本机启动反重力后再访问远程控制台。</p>
+      <div class="ag-offline-status" id="ag-offline-status">
+        <span class="ag-offline-dot"></span>
+        <span id="ag-offline-status-text">正在自动监测客户端启动状态…</span>
+      </div>
+      <div class="ag-offline-actions">
+        <button type="button" class="btn-primary btn-block" id="btn-launch-ag" style="display: none;">远程启动反重力</button>
+        <button type="button" class="btn-primary btn-block" id="btn-recheck-ag">立即重新检测</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 登录界面 -->
   <div id="login-view" class="login-view" style="display: none;">
     <div class="login-card">

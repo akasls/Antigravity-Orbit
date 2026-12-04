@@ -135,7 +135,7 @@ pip install -r requirements.txt
 
 ### 1. 账号池与零中断内存热切号
 - **Windows 原生凭据集成**：直接读写系统 Credential Manager（`gemini:antigravity`），完整对齐 Antigravity 2.36.0+ `StoredToken` 结构（`consumer` 认证方式、`id_token`、`id_token_email` 与 `expires_in`）。
-- **双周期额度监控、搜索筛选与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；支持账号搜索框与 `全部` / `可用` / `受限 / 异常` 状态筛选，当前生效账号始终置顶首位，支持受限账号（403/401）真实推理检测与原生报错诊断。
+- **双周期额度监控、搜索筛选、403 精准诊断与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；支持账号搜索框、`全部` / `可用` / `受限 / 异常` 状态筛选与**「重检异常」**专项复检，当前生效账号始终置顶首位；深度解析 Google 403 `error.details` 与 `ineligibleTiers`，精准区分**「待验证（短信/安全验证）」**、**「反重力已封禁（ToS 违规）」**、**「地区受限」**与**「资格受限」**，支持 `loadCodeAssist` 提前短路拦截减少无效请求，并在诊断弹窗一键复制 Google 官方专属验证链接或解封申诉表单链接。
 - **多途径导入与导出**：支持一键导入当前客户端账号、Google OAuth 网页授权（防重复消费 + 自动识别回调地址）、**CPA 格式文件/整个文件夹批量导入 (`antigravity-*.json`)**、Cockpit Tools JSON 批量导入、多行 Refresh Token 导入；导出支持 **CPA 格式（单账号 `.json` / 多账号 `.zip` 文件包）**、Cockpit 兼容格式与完整备份格式。
 - **内存级零中断热切号 (Zero-Kill In-Memory Hot-Switch)**：通过 Go 1.20+ `pclntab` 动态符号解析（适配 2.36.0 `(*AuthClient).endSession` 与 `(*Server).AuthLogout` 5 处内存补丁），在不杀 `language_server.exe`、不关闭窗口、不弹确认框的前提下原地切换账号，并通过非阻塞轻提示告知切换结果。
 - **额度耗尽自动切换与无缝续跑**：后台每 15 秒通过本地回环 `GetUserStatus` 实时嗅探活跃账号额度，同时前端捕获 429 / 额度耗尽错误时立即自动切换至最健康备用账号、在客户端与通知渠道发送非阻塞切号提示并在 1.5 秒后自动点击重试续跑原任务，确保长/短任务零中断。
@@ -169,7 +169,7 @@ pip install -r requirements.txt
 - **Telegram 双向远程控制**：可选开启安全远程指令监听（严格校验 `chat_id`），在手机端随时发送 `/status`、`/accounts`、`/switch`、`/help` 查看状态与一键热切号。
 - **远程网页控制台 (`/remote`) 与常驻公网访问**：
   - 1:1 复刻 Antigravity 极简界面（支持左下角亮色/深色主题切换、PWA 移动端自适应与 Network-First 缓存防旧版残留），直连本机 `language_server` 原生接口（零 CDP 依赖），支持桌面端项目列表折叠状态与跨端已读基线同步、**Antigravity 原生风格实时任务进度卡片（计时、步骤清单进度条、活跃心跳、子代理状态与最近操作轨迹）**、**会话交付件（Artifacts）在线预览/复制/下载**、**AI 截图与上传图片内联灯箱查看**、完整 Markdown 排版（引用块、分隔线、任务复选框与宽表格滚动）、**任务进行中消息自动排队（支持排队列表、单条取消、立即发送与重启持久化兜底）**、长对话悬浮回到底部按钮、断网自动重连提示条、后台标签页暂停轮询省电、动态标签页进度标题与可选浏览器桌面通知、记住上次所选模型、上传附件、停止生成、`/` 快捷提示词模板、无滚动条双列用量弹窗、交互式审批卡片及右上角现代双进度条额度胶囊切号；
-  - 内置 HMAC 密码鉴权、防爆破限速、外部请求完全隔离本机管理接口；
+  - 内置 HMAC 密码鉴权、防爆破限速、外部请求完全隔离本机管理接口，以及**反重力未启动实时拦截与远程一键拉起**（本机 Antigravity 客户端未运行时自动拦截展示「反重力未启动」页并每 4 秒自动监测恢复，已鉴权会话支持一键远程启动反重力）；
   - 支持**自定义固定公网地址**（内置 Tailscale Funnel / Cloudflare Zero Trust / Nginx 配置教程）、**本地离线 SVG 二维码**扫码直连、同局域网自动探测高速切换，以及**独立常驻 Cloudflare 公网隧道**（Orbit 重启不换地址 + 30 秒掉线自动重连 + 地址变更自动通知）。
 - **配置一键备份与迁移**：在 Orbit 设置中支持导出脱敏/完整配置备份（含所有开关、提示词模板与全局 `AGENTS.md`）并一键导入恢复。
 
@@ -197,6 +197,15 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.4 (2026-12-04) — 403 受限原因精准诊断、反重力离线拦截与远程一键唤醒
+- 🔍 **账号池 403 受限原因精细分类与官方链接提取**：
+  - 深度解析 Google `error.details`（`ErrorInfo.reason`、`metadata.validation_url`、`Help.links`）与 `ineligibleTiers`，精准区分 **待验证（`VALIDATION_REQUIRED` 短信/身份验证）**、**反重力已封禁（`TOS_VIOLATION` 等封停）**、**地区受限**、**Workspace/资格受限** 与通用 403，卡片标签与诊断弹窗清晰展示对应原因与处理建议，并支持一键复制 Google 官方专属验证链接或 Antigravity 官方解封申诉表单链接。
+  - 在 `loadCodeAssist` 阶段新增**提前短路检测**：命中 `VALIDATION_REQUIRED` / 封禁 / 地区受限等硬拦截时保留真实 `Pro`/`Ultra` 套餐信息并立即返回，跳过后续 3 次无效配额/推理请求，大幅提速全池刷新并降低风控压力。
+  - 账号池新增**「重检异常」**按钮（仅重新检测 `FORBIDDEN` / `EXPIRED` / `ERROR` 账号，不重复刷新健康账号）；远程网页端 `/remote` 账号选择弹窗同步透出 `待验证` / `已封禁` 等精细标签与一键「复制验证/申诉链接」按钮。
+- 🔌 **远程网页「反重力未启动」拦截页与已鉴权远程启动**：
+  - 新增跨平台反重力在线状态检测 `RemoteController.is_antigravity_online`（Windows / macOS / Linux + 2s 短缓存）并接入 `/api/remote/auth_status`、`/api/remote/login` 与 `/api/remote/overview`；本机 Antigravity 未运行时，远程网页自动拦截展示「反重力未启动」提示页（每 4 秒自动监测上线恢复），已登录使用中若反重力退出也会自动切回拦截页。
+  - 新增严格鉴权的 `POST /api/remote/launch_antigravity` 接口：仅对**已登录鉴权**的远程会话在离线页展示「远程启动反重力」按钮，一键拉起本机客户端并自动恢复进入控制台。
 
 ### v3.7.3 (2026-12-03) — 远程网页控制台体验精修：实时任务进度卡片、交付件/图片预览、现代额度组件与通知全链路直达
 - 📊 **Antigravity 原生风格实时任务进度卡片 & 误报错误气泡过滤**：

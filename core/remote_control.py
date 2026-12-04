@@ -2856,6 +2856,7 @@ class RemoteController:
         items = []
         for a in summary.get("accounts", []):
             q = a.get("quota") or {}
+            f_info = q.get("forbidden_info") if isinstance(q.get("forbidden_info"), dict) else None
             items.append({
                 "id": a.get("id", ""),
                 "email": a.get("email", ""),
@@ -2866,19 +2867,61 @@ class RemoteController:
                 "claude_5h_percent": q.get("claude_5h_percent", q.get("five_hour_percent", 0)),
                 "gemini_5h_percent": q.get("gemini_5h_percent", q.get("five_hour_percent", 0)),
                 "error": str(q.get("error") or ""),
+                "forbidden_info": (
+                    {
+                        "reason_type": str(f_info.get("reason_type") or ""),
+                        "short_tag": str(f_info.get("short_tag") or ""),
+                        "title": str(f_info.get("title") or ""),
+                        "action_url": str(f_info.get("action_url") or ""),
+                        "action_label": str(f_info.get("action_label") or ""),
+                    }
+                    if f_info else None
+                ),
             })
         return {"success": True, "accounts": items}
 
     @classmethod
+    def launch_antigravity(cls) -> Dict[str, Any]:
+        """由已鉴权的远程控制台一键拉起本机 Antigravity 客户端"""
+        if cls.is_antigravity_online(force_refresh=True):
+            return {"success": True, "already_running": True, "message": "Antigravity 客户端已在运行中"}
+        try:
+            from core.localization import LocalizationManager
+            ok, msg = LocalizationManager.launch_antigravity()
+            with cls._ag_online_lock:
+                cls._ag_online_cache_ts = 0.0
+            return {"success": bool(ok), "message": msg or ("已触发启动 Antigravity 客户端" if ok else "启动失败")}
+        except Exception as e:
+            return {"success": False, "message": f"远程启动失败: {e}"}
+
+    _ag_online_lock = threading.Lock()
+    _ag_online_cache_ts: float = 0.0
+    _ag_online_cache_val: bool = False
+
+    @classmethod
+    def is_antigravity_online(cls, force_refresh: bool = False, ttl_sec: float = 2.0) -> bool:
+        """检测本机 Antigravity 客户端是否在线运行（带 2s 短缓存避免频繁拉起进程查询）"""
+        now = time.time()
+        if not force_refresh:
+            with cls._ag_online_lock:
+                if cls._ag_online_cache_ts > 0 and (now - cls._ag_online_cache_ts) < ttl_sec:
+                    return cls._ag_online_cache_val
+        running = False
+        try:
+            from core.localization import LocalizationManager
+            running = bool(LocalizationManager.is_running())
+        except Exception:
+            running = False
+        with cls._ag_online_lock:
+            cls._ag_online_cache_ts = time.time()
+            cls._ag_online_cache_val = running
+        return running
+
+    @classmethod
     def get_overview(cls, port: int = 49222) -> Dict[str, Any]:
-        from core.localization import LocalizationManager
         from core.account_pool import AccountPoolManager
 
-        ag_running = False
-        try:
-            ag_running = LocalizationManager.is_running()
-        except Exception:
-            pass
+        ag_running = cls.is_antigravity_online(force_refresh=True)
         cdp_ready = cls._get_cdp_page_ws() is not None
 
         mgr = AccountPoolManager()

@@ -522,6 +522,19 @@ function renderAccountPool() {
     return Math.min(c5h, cW, g5h, gW) >= 40 && q.status !== 'EXHAUSTED';
   }).length;
   const lowCount = accounts.length - healthyCount;
+  const abnormalCount = accounts.filter(acc => {
+    const st = String((acc.quota || {}).status || 'HEALTHY').toUpperCase();
+    return st === 'FORBIDDEN' || st === 'EXPIRED' || st === 'ERROR';
+  }).length;
+  const btnRefAbn = document.getElementById('btn-refresh-abnormal-quotas');
+  if (btnRefAbn) {
+    if (abnormalCount > 0) {
+      btnRefAbn.style.display = 'inline-flex';
+      btnRefAbn.textContent = `重检异常 (${abnormalCount})`;
+    } else {
+      btnRefAbn.style.display = 'none';
+    }
+  }
 
   if (totalEl) totalEl.textContent = accounts.length;
   if (proEl) proEl.textContent = proCount;
@@ -564,6 +577,9 @@ function renderAccountPool() {
       st,
       statusLabelMap[st] || '',
       acc.is_active ? '使用中 当前 活跃' : '',
+      (q.forbidden_info && q.forbidden_info.short_tag) || '',
+      (q.forbidden_info && q.forbidden_info.title) || '',
+      (q.forbidden_info && q.forbidden_info.reason_type) || '',
       q.error || '',
     ].join(' ').toLowerCase();
     return hay.includes(searchQuery);
@@ -640,12 +656,15 @@ function renderAccountPool() {
     const fillG5h = getProgressColorClass(g5h);
     const fillGW = getProgressColorClass(gW);
 
+    const fInfo = (q.status === 'FORBIDDEN' && q.forbidden_info && typeof q.forbidden_info === 'object') ? q.forbidden_info : null;
     const minPct = Math.min(c5h, cW, g5h, gW);
     let statusBadge = `<button class="status-tag status-tag-btn status-tag-healthy" onclick="showAccountStatusModal('${acc.id}')" title="点击查看账号健康状态与诊断详情">正常</button>`;
     if (appState.isSyncingPool || refreshingAccountIds.has(acc.id) || q.status === 'SYNCING') {
       statusBadge = '<span class="status-tag status-syncing">刷新中</span>';
     } else if (q.status === 'FORBIDDEN') {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-forbidden" onclick="showAccountStatusModal('${acc.id}')" title="点击查看受限原因与诊断详情">受限</button>`;
+      const fTag = escapeHtml((fInfo && fInfo.short_tag) || '受限');
+      const fTagCls = (fInfo && fInfo.reason_type === 'VALIDATION_REQUIRED') ? 'status-tag-verify' : 'status-tag-forbidden';
+      statusBadge = `<button class="status-tag status-tag-btn ${fTagCls}" onclick="showAccountStatusModal('${acc.id}')" title="点击查看受限原因与官方处理链接">${fTag}</button>`;
     } else if (q.status === 'EXPIRED') {
       statusBadge = `<button class="status-tag status-tag-btn status-tag-expired" onclick="showAccountStatusModal('${acc.id}')" title="点击查看失效原因与诊断详情">已失效</button>`;
     } else if (q.status === 'ERROR') {
@@ -657,11 +676,19 @@ function renderAccountPool() {
     }
 
     const isAbnormal = (q.status === 'FORBIDDEN' || q.status === 'EXPIRED' || q.status === 'ERROR');
-    const anomalyPrefix = q.status === 'FORBIDDEN' ? '账号受限 (403)' : (q.status === 'EXPIRED' ? '授权已失效 (401)' : '状态异常');
+    let anomalyPrefix = q.status === 'FORBIDDEN' ? '账号受限 (403)' : (q.status === 'EXPIRED' ? '授权已失效 (401)' : '状态异常');
+    if (fInfo) {
+      if (fInfo.reason_type === 'VALIDATION_REQUIRED') anomalyPrefix = '需安全验证 (403)';
+      else if (fInfo.reason_type === 'TOS_VIOLATION') anomalyPrefix = '反重力已封禁 (403)';
+      else if (fInfo.reason_type === 'REGION_RESTRICTED') anomalyPrefix = '地区受限 (403)';
+      else if (fInfo.reason_type === 'WORKSPACE_RESTRICTED') anomalyPrefix = '资格受限 (403)';
+    }
     const anomalyBrief = escapeHtml(
-      (q.error && String(q.error).trim())
-        ? String(q.error).trim()
-        : (q.status === 'FORBIDDEN' ? 'Google 拒绝访问，账号已被限制使用 Antigravity' : '点击查看详细报错原因')
+      (fInfo && fInfo.title)
+        ? fInfo.title
+        : ((q.error && String(q.error).trim())
+            ? String(q.error).trim()
+            : (q.status === 'FORBIDDEN' ? 'Google 拒绝访问，账号已被限制使用 Antigravity' : '点击查看详细报错原因'))
     );
     const anomalyBannerHtml = isAbnormal ? `
         <button type="button" class="account-anomaly-banner" onclick="showAccountStatusModal('${acc.id}')" title="点击查看完整异常原因与诊断详情">
@@ -1633,6 +1660,10 @@ function setupEvents() {
   const btnRefreshAll = document.getElementById('btn-refresh-all-quotas');
   if (btnRefreshAll) {
     btnRefreshAll.addEventListener('click', handleRefreshAllQuotas);
+  }
+  const btnRefreshAbnormal = document.getElementById('btn-refresh-abnormal-quotas');
+  if (btnRefreshAbnormal) {
+    btnRefreshAbnormal.addEventListener('click', handleRefreshAbnormalQuotas);
   }
 
   // 5. Google OAuth 网页登录弹窗
@@ -2629,6 +2660,29 @@ async function handleRestartApp() {
   showToast(res.message, res.success ? "success" : "error");
 }
 
+async function handleRefreshAbnormalQuotas() {
+  if (!window.pywebview || !window.pywebview.api) return;
+  const btn = document.getElementById('btn-refresh-abnormal-quotas');
+  if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+  showToast("正在重新检测受限与异常账号...", "info");
+  try {
+    const res = await window.pywebview.api.refresh_abnormal_quotas();
+    showToast((res && res.message) || "异常账号重检完成", (res && res.success) ? "success" : "error");
+    if (res && res.data) {
+      appState.account_pool = res.data;
+    } else {
+      const data = await window.pywebview.api.get_account_pool();
+      if (data && data.success && data.data) appState.account_pool = data.data;
+      else if (data && data.accounts) appState.account_pool = data;
+    }
+    renderAccountPool();
+  } catch (e) {
+    showToast("重检异常账号失败: " + e, "error");
+  } finally {
+    if (btn) { btn.disabled = false; btn.classList.remove('loading'); }
+  }
+}
+
 async function handleRefreshAllQuotas() {
   if (!window.pywebview || !window.pywebview.api) return;
   const btn = document.getElementById('btn-refresh-all-quotas');
@@ -2767,6 +2821,9 @@ window.showAccountStatusModal = function(accountId) {
   const statusBadgeEl = document.getElementById('diag-status-badge');
   const statusDescEl = document.getElementById('diag-status-desc');
   const errorTextEl = document.getElementById('diag-error-text');
+  const actionBoxEl = document.getElementById('diag-action-box');
+  const actionLabelEl = document.getElementById('diag-action-label');
+  const actionUrlEl = document.getElementById('diag-action-url-text');
 
   const q = acc.quota || {};
   const status = q.status || 'HEALTHY';
@@ -2782,24 +2839,48 @@ window.showAccountStatusModal = function(accountId) {
       : (acc.email || "A").charAt(0).toUpperCase();
   }
 
-  // 状态识别与描述
+  // 状态识别与精细原因分类
   let badgeHtml = '';
+  let statusTitle = '';
   let statusSummary = '';
+  let descToneCls = '';
+  let actionUrl = '';
+  let actionLabel = '';
 
   const rawErr = q.error ? String(q.error).trim() : '';
+  const fInfo = (status === 'FORBIDDEN' && q.forbidden_info && typeof q.forbidden_info === 'object') ? q.forbidden_info : null;
 
   if (status === 'FORBIDDEN') {
-    badgeHtml = '<span class="status-tag status-tag-forbidden">受限 (403 Forbidden)</span>';
-    statusSummary = 'Google 官方接口拒绝访问 (403 Forbidden)。该账号当前受安全风控或权限策略拦截。';
+    const rType = (fInfo && fInfo.reason_type) || '';
+    if (rType === 'VALIDATION_REQUIRED') {
+      badgeHtml = '<span class="status-tag status-tag-verify">需安全验证 (403)</span>';
+      descToneCls = 'diag-warn';
+    } else if (rType === 'TOS_VIOLATION') {
+      badgeHtml = '<span class="status-tag status-tag-forbidden">反重力已封禁 (403)</span>';
+      descToneCls = 'diag-danger';
+    } else if (rType === 'REGION_RESTRICTED') {
+      badgeHtml = '<span class="status-tag status-tag-forbidden">地区受限 (403)</span>';
+      descToneCls = 'diag-warn';
+    } else if (rType === 'WORKSPACE_RESTRICTED') {
+      badgeHtml = '<span class="status-tag status-tag-forbidden">资格受限 (403)</span>';
+      descToneCls = 'diag-warn';
+    } else {
+      badgeHtml = '<span class="status-tag status-tag-forbidden">受限 (403 Forbidden)</span>';
+      descToneCls = 'diag-danger';
+    }
+    statusTitle = (fInfo && fInfo.title) || 'Google 官方接口拒绝访问 (403 Forbidden)';
+    statusSummary = (fInfo && fInfo.summary) || 'Google 官方接口拒绝访问 (403 Forbidden)。该账号当前受安全风控或权限策略拦截。';
+    actionUrl = (fInfo && fInfo.action_url) ? String(fInfo.action_url).trim() : '';
+    actionLabel = (fInfo && fInfo.action_label) || '官方处理链接';
   } else if (status === 'EXPIRED') {
     badgeHtml = '<span class="status-tag status-tag-expired">授权失效 (401 Unauthorized)</span>';
-    statusSummary = 'Google OAuth 登录凭据 (Refresh Token) 已过期或已被 Google 服务端撤销。';
+    statusSummary = 'Google OAuth 登录凭据 (Refresh Token) 已过期或已被 Google 服务端撤销，请重新 OAuth 登录或更新 Token。';
   } else if (status === 'ERROR') {
     badgeHtml = '<span class="status-tag status-tag-error">同步异常 / 网络通信受阻</span>';
-    statusSummary = '本地客户端与 Google 官方服务器通信失败，未成功获取最新额度。';
+    statusSummary = '本地客户端与 Google 官方服务器通信失败，未成功获取最新额度，请检查代理节点状态。';
   } else if (status === 'EXHAUSTED') {
     badgeHtml = '<span class="status-tag status-tag-exhausted">配额耗尽 (429 Rate Limit)</span>';
-    statusSummary = '该账号当前周期内的模型调用配额已用尽 (HTTP 429 Too Many Requests)。';
+    statusSummary = '该账号当前周期内的模型调用配额已用尽 (HTTP 429 Too Many Requests)，等待周期重置或切换备用账号即可。';
   } else if (status === 'LOW') {
     badgeHtml = '<span class="status-tag status-tag-low">配额紧张 (低于 40%)</span>';
     statusSummary = '当前账号可用配额偏低，建议开启自动热切换或准备备用账号。';
@@ -2809,12 +2890,42 @@ window.showAccountStatusModal = function(accountId) {
   }
 
   if (statusBadgeEl) statusBadgeEl.innerHTML = badgeHtml;
-  if (statusDescEl) statusDescEl.textContent = statusSummary;
+  if (statusDescEl) {
+    statusDescEl.className = `account-diag-summary-text ${descToneCls}`.trim();
+    if (statusTitle) {
+      statusDescEl.innerHTML = `<div class="account-diag-summary-title">${escapeHtml(statusTitle)}</div><div class="account-diag-summary-body">${escapeHtml(statusSummary)}</div>`;
+    } else {
+      statusDescEl.textContent = statusSummary;
+    }
+  }
+  if (actionBoxEl && actionLabelEl && actionUrlEl) {
+    if (actionUrl) {
+      actionLabelEl.textContent = actionLabel;
+      actionUrlEl.textContent = actionUrl;
+      actionBoxEl.style.display = 'block';
+    } else {
+      actionUrlEl.textContent = '';
+      actionBoxEl.style.display = 'none';
+    }
+  }
   if (errorTextEl) {
-    errorTextEl.textContent = rawErr || (status === 'FORBIDDEN' ? 'Google API 拒绝访问 (HTTP 403 Forbidden)：无访问权限或账号受限' : '无详细报错信息 (状态正常)');
+    const codePrefix = (fInfo && fInfo.reason_code) ? `[${fInfo.reason_code}] ` : '';
+    const detailTxt = rawErr || (status === 'FORBIDDEN' ? 'Google API 拒绝访问 (HTTP 403 Forbidden)：无访问权限或账号受限' : '无详细报错信息 (状态正常)');
+    errorTextEl.textContent = codePrefix && !detailTxt.includes(codePrefix.trim()) ? `${codePrefix}${detailTxt}` : detailTxt;
   }
 
   modal.classList.add('active');
+};
+
+window.handleCopyDiagnosticActionUrl = function() {
+  const urlEl = document.getElementById('diag-action-url-text');
+  const txt = urlEl ? urlEl.textContent.trim() : '';
+  if (!txt) return;
+  navigator.clipboard.writeText(txt).then(() => {
+    showToast("处理链接已复制到剪贴板", "success");
+  }).catch(() => {
+    showToast("复制失败，请手动选中上方链接复制", "error");
+  });
 };
 
 window.handleCloseAccountStatusModal = function() {

@@ -4116,6 +4116,250 @@ console.log('NODE_PROXY_PATCH_OK');
         self.assertIn("md-quote", js_txt)
         self.assertIn("md-task", js_txt)
 
+    def test_remote_antigravity_offline_gate_and_recovery(self):
+        """验证反重力客户端未启动时，/api/remote/auth_status 与 /api/remote/login 准确返回离线状态，远程页拦截展示「反重力未启动」"""
+        import socket
+        import urllib.request
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+        from core.utils import SingleInstanceLock
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+
+        cfg_obj = {
+            "customization": {
+                "remote_access_enabled": True,
+                "remote_access_password": "pw-offline-123",
+            }
+        }
+        online_state = {"val": False}
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+        self.assertTrue(lock.acquire())
+        try:
+            with patch("core.config.load_config", return_value=cfg_obj), \
+                 patch("core.localization.LocalizationManager.is_running", side_effect=lambda: online_state["val"]):
+                # 1. 反重力离线时 auth_status 返回 antigravity_running=False
+                RemoteController._ag_online_cache_ts = 0.0
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/remote/auth_status?refresh=1", timeout=3) as resp:
+                    st1 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st1["enabled"])
+                self.assertFalse(st1["antigravity_running"])
+
+                # 2. 反重力启动后带 refresh=1 立即检测恢复为 True
+                online_state["val"] = True
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/remote/auth_status?refresh=1", timeout=3) as resp:
+                    st2 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(st2["antigravity_running"])
+        finally:
+            lock.release()
+            RemoteController._ag_online_cache_ts = 0.0
+
+        # 3. 校验远程前端离线拦截页结构与逻辑存在
+        root = Path(__file__).resolve().parent.parent
+        html_txt = (root / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
+        js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="offline-ag-view"', html_txt)
+        self.assertIn("反重力未启动", html_txt)
+        self.assertIn(".ag-offline-card", css_txt)
+        self.assertIn("function showAgOffline", js_txt)
+        self.assertIn("antigravity_running === false", js_txt)
+
+    def test_403_forbidden_reason_classification_and_links(self):
+        """验证账号池 403 受限原因精细区分（短信安全验证 / 反重力封禁申诉 / 地区受限 / 资格受限 / 通用 403）及官方链接提取"""
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        # 1. Google VALIDATION_REQUIRED（短信/身份验证）应提取专属 validation_url
+        val_url = "https://accounts.google.com/v3/signin/continue?plt=DEMO_TOKEN&flowName=GlifWebSignIn"
+        val_payload = {
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "metadata": {
+                            "validation_url": val_url,
+                            "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert",
+                        },
+                    }
+                ],
+            }
+        }
+        info_val = AccountPoolManager.classify_forbidden_error(val_payload, "")
+        self.assertEqual(info_val["reason_type"], "VALIDATION_REQUIRED")
+        self.assertEqual(info_val["short_tag"], "待验证")
+        self.assertEqual(info_val["action_url"], val_url)
+        self.assertIn("安全验证", info_val["title"])
+
+        # 2. 反重力封禁 / ToS 违规 -> 明确提示已封禁并附带官方解封申诉表单链接
+        tos_payload = {
+            "error": {
+                "code": 403,
+                "message": "Antigravity has been disabled in this account for violation of Terms of Service.",
+                "status": "PERMISSION_DENIED",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"}],
+            }
+        }
+        info_tos = AccountPoolManager.classify_forbidden_error(tos_payload, "")
+        self.assertEqual(info_tos["reason_type"], "TOS_VIOLATION")
+        self.assertEqual(info_tos["short_tag"], "已封禁")
+        self.assertEqual(info_tos["action_url"], AccountPoolManager.ANTIGRAVITY_APPEAL_URL)
+
+        # 3. 地区/IP 不受支持 -> 无需申诉表单，引导切换节点
+        info_geo = AccountPoolManager.classify_forbidden_error(
+            {"error": {"code": 403, "message": "Antigravity is not available in your country."}},
+            "",
+        )
+        self.assertEqual(info_geo["reason_type"], "REGION_RESTRICTED")
+        self.assertEqual(info_geo["short_tag"], "地区受限")
+        self.assertEqual(info_geo["action_url"], "")
+
+        # 4. Workspace / 组织策略或年龄限制
+        info_ws = AccountPoolManager.classify_forbidden_error(
+            {"error": {"code": 403, "message": "Your Google Workspace administrator has disabled this service."}},
+            "",
+        )
+        self.assertEqual(info_ws["reason_type"], "WORKSPACE_RESTRICTED")
+        self.assertEqual(info_ws["short_tag"], "资格受限")
+
+        # 5. 其他通用 403 -> 提供备选申诉表单链接
+        info_other = AccountPoolManager.classify_forbidden_error(
+            {"error": {"code": 403, "message": "Permission denied on resource."}},
+            "",
+        )
+        self.assertEqual(info_other["reason_type"], "PERMISSION_DENIED_OTHER")
+        self.assertEqual(info_other["action_url"], AccountPoolManager.ANTIGRAVITY_APPEAL_URL)
+
+        # 6. 端到端 fetch_account_quota_data：loadCodeAssist 已返回 VALIDATION_REQUIRED 时应提前短路（只发 1 次请求，跳过后续 3 次无效接口），同时保留 Pro 套餐与 validationUrl
+        called_urls = []
+        def fake_req(method, url, headers=None, json_data=None, timeout=12):
+            called_urls.append(url)
+            if "loadCodeAssist" in url:
+                return 200, {
+                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                    "ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "validationUrl": val_url}],
+                }, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {"groups": []}, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {}}, ""
+            if "generateContent" in url:
+                return 403, val_payload, "Verify your account to continue."
+            return 404, None, "not found"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=fake_req):
+            q = AccountPoolManager.fetch_account_quota_data("fake-access-token", check_inference=True)
+        self.assertEqual(q["status"], "FORBIDDEN")
+        self.assertEqual(q["tier_display"], "Pro")
+        self.assertEqual(q["forbidden_info"]["reason_type"], "VALIDATION_REQUIRED")
+        self.assertEqual(q["forbidden_info"]["action_url"], val_url)
+        self.assertEqual(len(called_urls), 1, f"Should short-circuit at loadCodeAssist, called: {called_urls}")
+
+        # 6b. 当 loadCodeAssist 干净放行而 generateContent 403 时，仍能捕获 ToS 封禁并写入申诉链接
+        called_tos = []
+        def fake_req_tos(method, url, headers=None, json_data=None, timeout=12):
+            called_tos.append(url)
+            if "loadCodeAssist" in url:
+                return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {"groups": []}, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {}}, ""
+            if "generateContent" in url:
+                return 403, tos_payload, "violation of Terms of Service"
+            return 404, None, "not found"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=fake_req_tos):
+            q_tos = AccountPoolManager.fetch_account_quota_data("fake-access-token", check_inference=True)
+        self.assertEqual(q_tos["status"], "FORBIDDEN")
+        self.assertEqual(q_tos["forbidden_info"]["reason_type"], "TOS_VIOLATION")
+        self.assertEqual(q_tos["forbidden_info"]["action_url"], AccountPoolManager.ANTIGRAVITY_APPEAL_URL)
+
+        # 7. refresh_abnormal_quotas 仅重检异常号，绝不重复刷新正常账号
+        mgr = AccountPoolManager()
+        mgr._pool_cache = {
+            "active_account_id": "acc-ok",
+            "accounts": [
+                {"id": "acc-ok", "email": "ok@gmail.com", "quota": {"status": "HEALTHY"}},
+                {"id": "acc-403", "email": "v@gmail.com", "quota": {"status": "FORBIDDEN"}},
+                {"id": "acc-401", "email": "e@gmail.com", "quota": {"status": "EXPIRED"}},
+            ],
+        }
+        refreshed_ids = []
+        def fake_single(aid, force_inference_check=False):
+            refreshed_ids.append(aid)
+            return True, {"status": "HEALTHY" if aid == "acc-403" else "EXPIRED"}, "ok"
+        with patch.object(mgr, "load_pool", return_value=mgr._pool_cache), \
+             patch.object(mgr, "refresh_single_account_quota", side_effect=fake_single):
+            ok_abn, rec_cnt, tot_cnt, _ = mgr.refresh_abnormal_quotas(interval_sec=0)
+        self.assertTrue(ok_abn)
+        self.assertEqual(refreshed_ids, ["acc-403", "acc-401"])
+        self.assertEqual(rec_cnt, 1)
+        self.assertEqual(tot_cnt, 2)
+
+        # 8. 远程 /api/remote/launch_antigravity 必须严格鉴权，鉴权后触发启动，且不包含已排除的「浏览器打开/清理封禁」按钮
+        import socket
+        import urllib.error
+        import urllib.request
+        from core.remote_control import get_auth_manager
+        from core.utils import SingleInstanceLock
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        cfg_obj = {"customization": {"remote_access_enabled": True, "remote_access_password": "pw-launch-123"}}
+        lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+        self.assertTrue(lock.acquire())
+        try:
+            with patch("core.config.load_config", return_value=cfg_obj), \
+                 patch("core.localization.LocalizationManager.is_running", return_value=False), \
+                 patch("core.localization.LocalizationManager.launch_antigravity", return_value=(True, "已触发启动")) as mock_launch:
+                # 未登录调用必须返回 401
+                req_noauth = urllib.request.Request(f"http://127.0.0.1:{port}/api/remote/launch_antigravity", data=b"{}", method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_noauth, timeout=3)
+                self.assertEqual(ctx_err.exception.code, 401)
+                mock_launch.assert_not_called()
+
+                # 登录后调用返回 200 并拉起反重力
+                tok = get_auth_manager().issue_session_token("pw-launch-123")
+                req_auth = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/remote/launch_antigravity",
+                    data=b"{}",
+                    headers={"Cookie": f"orbit_remote_session={tok}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_auth, timeout=3) as resp_l:
+                    l_res = json.loads(resp_l.read().decode("utf-8"))
+                self.assertTrue(l_res["success"])
+                mock_launch.assert_called_once()
+        finally:
+            lock.release()
+
+        # 9. 前端资产检查（含重检异常、远程 403 标签与远程启动按钮）
+        root = Path(__file__).resolve().parent.parent
+        html_txt = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        css_txt = (root / "core" / "web" / "app.css").read_text(encoding="utf-8")
+        js_txt = (root / "core" / "web" / "app.js").read_text(encoding="utf-8")
+        rem_html = (root / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        rem_js = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="diag-action-box"', html_txt)
+        self.assertIn('id="btn-refresh-abnormal-quotas"', html_txt)
+        self.assertIn("handleCopyDiagnosticActionUrl", html_txt)
+        self.assertIn("status-tag-verify", css_txt)
+        self.assertIn("handleRefreshAbnormalQuotas", js_txt)
+        self.assertIn('id="btn-launch-ag"', rem_html)
+        self.assertIn("/api/remote/launch_antigravity", rem_js)
+        self.assertIn("picker-copy-link", rem_js)
+
 if __name__ == "__main__":
     unittest.main()
 

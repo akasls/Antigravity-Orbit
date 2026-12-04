@@ -289,6 +289,9 @@ class LocalizationManager:
             elif sys.platform == "darwin":
                 res = cls._run_subp(["pgrep", "-f", "Antigravity"], capture_output=True)
                 return res.returncode == 0
+            else:
+                res = cls._run_subp(["pgrep", "-fi", "antigravity"], capture_output=True)
+                return res.returncode == 0
         except Exception:
             pass
         return False

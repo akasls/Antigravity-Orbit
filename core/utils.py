@@ -210,14 +210,21 @@ class SingleInstanceLock:
                         # 远程控制鉴权状态与受保护 GET 接口
                         if req_path == "/api/remote/auth_status":
                             from core.config import load_config
-                            from core.remote_control import get_auth_manager
+                            from core.remote_control import get_auth_manager, RemoteController
                             custom = load_config().get("customization", {})
                             enabled = bool(custom.get("remote_access_enabled", False))
                             pw = str(custom.get("remote_access_password", "")).strip()
                             auth = get_auth_manager()
                             tok = auth.extract_token_from_headers(self.headers)
                             authed = bool(enabled and pw and auth.verify_session_token(tok, pw))
-                            self._send_json(200, {"enabled": enabled, "configured": bool(pw), "authenticated": authed})
+                            force_ag = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+                            ag_running = RemoteController.is_antigravity_online(force_refresh=force_ag)
+                            self._send_json(200, {
+                                "enabled": enabled,
+                                "configured": bool(pw),
+                                "authenticated": authed,
+                                "antigravity_running": ag_running,
+                            })
                             return
 
                         if req_path.startswith("/api/remote/"):
@@ -420,7 +427,13 @@ class SingleInstanceLock:
                                 cookie_val = f"{auth.COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SEC}"
                                 if is_https:
                                     cookie_val += "; Secure"
-                                self._send_json(200, {"success": True, "message": "登录成功", "token": tok}, extra_headers={"Set-Cookie": cookie_val})
+                                from core.remote_control import RemoteController
+                                ag_running = RemoteController.is_antigravity_online(force_refresh=True)
+                                self._send_json(
+                                    200,
+                                    {"success": True, "message": "登录成功", "token": tok, "antigravity_running": ag_running},
+                                    extra_headers={"Set-Cookie": cookie_val},
+                                )
                             except Exception as err:
                                 self._send_json(500, {"success": False, "message": str(err)})
                             return
@@ -520,6 +533,9 @@ class SingleInstanceLock:
                                 if req_path == "/api/remote/ui_state":
                                     res = RemoteController.update_remote_ui_state(req_json)
                                     self._send_json(200, res)
+                                    return
+                                if req_path == "/api/remote/launch_antigravity":
+                                    self._send_json(200, RemoteController.launch_antigravity())
                                     return
                                 if req_path == "/api/remote/queue/delete":
                                     res = RemoteController.delete_queued_message(

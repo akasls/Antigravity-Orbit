@@ -60,11 +60,13 @@
     notifAsked: false,
     unseenScrollCount: 0,
     isAppVisible: false,
+    isAgOffline: false,
     netFailCount: 0,
     isOffline: false,
     pollConvTimer: null,
     pollMsgTimer: null,
     pollOverviewTimer: null,
+    agOfflineTimer: null,
     deferredPwaPrompt: null,
     lanChecked: false,
   };
@@ -344,6 +346,13 @@
     state.pollConvTimer = state.pollMsgTimer = state.pollOverviewTimer = state.progressTickTimer = null;
   }
 
+  function clearAgOfflineTimer() {
+    if (state.agOfflineTimer) {
+      clearInterval(state.agOfflineTimer);
+      state.agOfflineTimer = null;
+    }
+  }
+
   function startTimers() {
     clearTimers();
     if (!state.isAppVisible || document.hidden) return;
@@ -357,7 +366,7 @@
     }, 5000);
     state.pollOverviewTimer = setInterval(() => {
       if (!document.hidden) refreshOverview();
-    }, 15000);
+    }, 8000);
     state.progressTickTimer = setInterval(() => {
       if (!document.hidden && state.isRunning && state.taskProgress) {
         tickTaskProgressClock();
@@ -374,19 +383,60 @@
     }
   }
 
-  function showLogin(subMsg) {
+  function showAgOffline(subMsg, isAuthenticated = false) {
     state.isAppVisible = false;
+    state.isAgOffline = true;
     clearTimers();
     setOfflineState(false);
     state.readBaselineSeeded = false;
     $('app-view').style.display = 'none';
+    $('login-view').style.display = 'none';
+    const offView = $('offline-ag-view');
+    if (offView) offView.style.display = 'flex';
+    const sub = $('ag-offline-subtitle');
+    if (sub) {
+      sub.textContent = subMsg || '当前电脑上的 Antigravity 客户端未运行，请先在本机启动反重力后再访问远程控制台。';
+    }
+    const launchBtn = $('btn-launch-ag');
+    const recheckBtn = $('btn-recheck-ag');
+    if (launchBtn) {
+      launchBtn.style.display = isAuthenticated ? 'block' : 'none';
+    }
+    if (recheckBtn) {
+      recheckBtn.className = isAuthenticated ? 'btn-secondary btn-block' : 'btn-primary btn-block';
+    }
+    document.title = '反重力未启动 · Antigravity Orbit';
+    if (!state.agOfflineTimer) {
+      state.agOfflineTimer = setInterval(() => {
+        if (!document.hidden && state.isAgOffline) {
+          checkAuth();
+        }
+      }, 4000);
+    }
+  }
+
+  function showLogin(subMsg) {
+    state.isAppVisible = false;
+    state.isAgOffline = false;
+    clearTimers();
+    clearAgOfflineTimer();
+    setOfflineState(false);
+    state.readBaselineSeeded = false;
+    const offView = $('offline-ag-view');
+    if (offView) offView.style.display = 'none';
+    $('app-view').style.display = 'none';
     $('login-view').style.display = 'flex';
     if (subMsg) $('login-subtitle').textContent = subMsg;
+    document.title = 'Antigravity Orbit';
     $('login-password').focus();
   }
 
   function showApp() {
     state.isAppVisible = true;
+    state.isAgOffline = false;
+    clearAgOfflineTimer();
+    const offView = $('offline-ag-view');
+    if (offView) offView.style.display = 'none';
     $('login-view').style.display = 'none';
     $('app-view').style.display = 'flex';
     refreshOverview();
@@ -506,9 +556,14 @@
     });
   }
 
-  async function checkAuth() {
+  async function checkAuth(forceRefresh = false) {
     try {
-      const st = await fetch('/api/remote/auth_status', { credentials: 'same-origin' }).then(r => r.json());
+      const stUrl = forceRefresh ? '/api/remote/auth_status?refresh=1' : '/api/remote/auth_status';
+      const st = await fetch(stUrl, { credentials: 'same-origin' }).then(r => r.json());
+      if (st && st.antigravity_running === false) {
+        showAgOffline(undefined, Boolean(st.authenticated));
+        return;
+      }
       if (!st.enabled) { showLogin('请先在本机 Orbit 设置中开启「远程网页控制」'); return; }
       if (!st.configured) { showLogin('请先在本机 Orbit 设置中设置远程访问密码'); return; }
       if (st.authenticated) showApp();
@@ -685,6 +740,10 @@
     try {
       const ov = await api('/api/remote/overview');
       if (!ov || !ov.success) return;
+      if (ov.antigravity_running === false) {
+        showAgOffline(undefined, true);
+        return;
+      }
       const acc = ov.active_account;
       if (acc) {
         $('acc-email').textContent = acc.email || '未登录';
@@ -1682,7 +1741,11 @@
       }).then(r => r.json());
       if (res && res.success) {
         $('login-password').value = '';
-        showApp();
+        if (res.antigravity_running === false) {
+          showAgOffline(undefined, true);
+        } else {
+          showApp();
+        }
       } else {
         $('login-error').textContent = (res && res.message) || '密码错误';
       }
@@ -1980,15 +2043,20 @@
     });
   }
 
-  // 切换账号弹窗：拉取账号池，支持选择指定账号或自动切至最优备用账号
+  // 切换账号弹窗：拉取账号池，支持选择指定账号或自动切至最优备用账号（同步 403 精细标签与验证/申诉链接）
   function getAccountStatusLabel(acc) {
     if (acc.is_active) return { text: '当前', cls: 'active' };
-    if (acc.error) return { text: '受限', cls: 'err' };
+    const fInfo = acc.forbidden_info && typeof acc.forbidden_info === 'object' ? acc.forbidden_info : null;
+    if (fInfo) {
+      const isVerify = fInfo.reason_type === 'VALIDATION_REQUIRED';
+      return { text: fInfo.short_tag || (isVerify ? '待验证' : '受限'), cls: isVerify ? 'warn' : 'err' };
+    }
+    if (acc.error || String(acc.status || '').toUpperCase() === 'FORBIDDEN') return { text: '受限', cls: 'err' };
     const st = String(acc.status || '').toLowerCase();
     if (st === 'exhausted' || (acc.claude_5h_percent === 0 && acc.gemini_5h_percent === 0)) {
       return { text: '耗尽', cls: 'err' };
     }
-    if (st === 'warning') return { text: '紧张', cls: '' };
+    if (st === 'warning' || st === 'low') return { text: '紧张', cls: 'warn' };
     return { text: '可用', cls: 'ok' };
   }
 
@@ -2011,27 +2079,42 @@
     ];
     for (const acc of state.poolAccounts) {
       const st = getAccountStatusLabel(acc);
+      const fInfo = acc.forbidden_info && typeof acc.forbidden_info === 'object' ? acc.forbidden_info : null;
       const isSelected = state.selectedSwitchAccountId === acc.id;
       const disabledAttr = acc.is_active ? 'disabled' : '';
-      const metaText = acc.error
-        ? `${acc.tier || 'Free'} · ${acc.error}`
-        : `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% · G ${acc.gemini_5h_percent}%`;
+      const metaText = fInfo && fInfo.title
+        ? `${acc.tier || 'Free'} · ${fInfo.title}`
+        : (acc.error
+            ? `${acc.tier || 'Free'} · ${acc.error}`
+            : `${acc.tier || 'Free'} · C ${acc.claude_5h_percent}% · G ${acc.gemini_5h_percent}%`);
+      const copyUrl = fInfo && fInfo.action_url ? String(fInfo.action_url).trim() : '';
+      const copyBtnLabel = fInfo && fInfo.reason_type === 'VALIDATION_REQUIRED' ? '复制验证链接' : '复制申诉链接';
       parts.push(`
-        <button type="button" class="picker-item ${isSelected ? 'selected' : ''}" data-pick-acc="${esc(acc.id)}" ${disabledAttr}>
+        <div class="picker-item ${isSelected ? 'selected' : ''} ${acc.is_active ? 'disabled' : ''}" role="button" tabindex="${acc.is_active ? '-1' : '0'}" data-pick-acc="${esc(acc.id)}" ${disabledAttr}>
           <div class="picker-main">
             <div class="picker-title-row">
               <span class="picker-email" title="${esc(acc.email)}">${esc(acc.email)}</span>
             </div>
-            <div class="picker-meta">${esc(metaText)}</div>
+            <div class="picker-meta" title="${esc(metaText)}">${esc(metaText)}</div>
           </div>
-          <span class="picker-badge ${st.cls}">${esc(st.text)}</span>
-        </button>
+          <div class="picker-right-col">
+            <span class="picker-badge ${st.cls}">${esc(st.text)}</span>
+            ${copyUrl ? `<button type="button" class="picker-copy-link" data-copy-url="${esc(copyUrl)}">${copyBtnLabel}</button>` : ''}
+          </div>
+        </div>
       `);
     }
     listEl.innerHTML = parts.join('');
-    listEl.querySelectorAll('.picker-item:not(:disabled)').forEach(btn => {
-      btn.addEventListener('click', () => {
-        state.selectedSwitchAccountId = btn.getAttribute('data-pick-acc') || '';
+    listEl.querySelectorAll('.picker-copy-link').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const url = btn.getAttribute('data-copy-url') || '';
+        if (url) copyPlainText(url, () => toast('处理链接已复制到剪贴板', 'ok'));
+      });
+    });
+    listEl.querySelectorAll('.picker-item:not(.disabled):not(:disabled)').forEach(item => {
+      item.addEventListener('click', () => {
+        state.selectedSwitchAccountId = item.getAttribute('data-pick-acc') || '';
         renderAccountPicker();
       });
     });
@@ -2326,8 +2409,49 @@
     });
   }
 
+  if ($('btn-launch-ag')) {
+    $('btn-launch-ag').addEventListener('click', async () => {
+      const btn = $('btn-launch-ag');
+      const statusTxt = $('ag-offline-status-text');
+      btn.disabled = true;
+      btn.textContent = '正在启动反重力...';
+      try {
+        const res = await api('/api/remote/launch_antigravity', { method: 'POST', body: '{}' });
+        if (res && res.success) {
+          toast(res.message || '已触发启动 Antigravity', 'ok');
+          if (statusTxt) statusTxt.textContent = '已触发本机启动 Antigravity，正在等待上线…';
+          setTimeout(() => checkAuth(true), 2200);
+        } else {
+          toast((res && res.message) || '远程启动失败', 'err');
+        }
+      } catch (e) {
+        toast('远程启动异常: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '远程启动反重力';
+      }
+    });
+  }
+  if ($('btn-recheck-ag')) {
+    $('btn-recheck-ag').addEventListener('click', async () => {
+      const btn = $('btn-recheck-ag');
+      btn.disabled = true;
+      btn.textContent = '检测中...';
+      try {
+        await checkAuth(true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '立即重新检测';
+      }
+    });
+  }
+
   // 页面切后台/息屏暂停轮询省电省流，切回前台立即补偿刷新并复位标题完成徽标
   document.addEventListener('visibilitychange', () => {
+    if (state.isAgOffline) {
+      if (!document.hidden) checkAuth();
+      return;
+    }
     if (!state.isAppVisible) return;
     if (document.hidden) {
       clearTimers();

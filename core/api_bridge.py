@@ -1090,6 +1090,15 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "message": f"批量刷新失败: {e}"}
 
+    def refresh_abnormal_quotas(self, interval_sec: float = 0.8) -> dict:
+        """仅批量重检受限/失效/异常账号"""
+        try:
+            ok, recovered, total, msg = self._account_mgr.refresh_abnormal_quotas(interval_sec=interval_sec)
+            pool = self._account_mgr.get_accounts_summary()
+            return {"success": ok, "message": msg, "recovered": recovered, "total": total, "data": pool}
+        except Exception as e:
+            return {"success": False, "message": f"重检异常账号失败: {e}"}
+
     def delete_account(self, account_id: str) -> dict:
         """移除账号"""
         try:

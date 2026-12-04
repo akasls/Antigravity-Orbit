@@ -102,6 +102,82 @@ html, body {
 .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-block { width: 100%; }
 
+/* 反重力未启动提示页 */
+.ag-offline-card {
+  text-align: center;
+  max-width: 390px;
+}
+.ag-offline-card .login-logo {
+  justify-content: center;
+}
+.ag-offline-icon {
+  width: 52px;
+  height: 52px;
+  margin: 4px auto 14px;
+  border-radius: 14px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ag-offline-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 12px;
+  margin-bottom: 18px;
+  border-radius: 99px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ag-offline-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+.ag-offline-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.picker-badge.warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+html[data-theme="dark"] .picker-badge.warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+.picker-right-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.picker-copy-link {
+  border: 1px solid var(--border-input);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.picker-copy-link:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
 /* 图标按钮 */
 .icon-btn {
   background: transparent;
@@ -1215,7 +1291,7 @@ html[data-theme="dark"] .tp-subagent-chip {
   color: var(--text);
   transition: background 0.12s ease, border-color 0.12s ease;
 }
-.picker-item:hover:not(:disabled) {
+.picker-item:hover:not(:disabled):not(.disabled) {
   background: var(--hover);
   border-color: var(--border-input);
 }
@@ -1224,7 +1300,8 @@ html[data-theme="dark"] .tp-subagent-chip {
   background: var(--active);
   box-shadow: 0 0 0 1px var(--primary);
 }
-.picker-item:disabled {
+.picker-item:disabled,
+.picker-item.disabled {
   opacity: 0.68;
   cursor: default;
 }

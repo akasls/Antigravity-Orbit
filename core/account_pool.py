@@ -847,6 +847,195 @@ class AccountPoolManager:
             return True, data, "成功获取用户信息"
         return False, None, f"获取用户信息失败 (HTTP {code}): {text}"
 
+    ANTIGRAVITY_APPEAL_URL = (
+        "https://docs.google.com/forms/d/e/"
+        "1FAIpQLScOJWibQ_-hYuVv63kJTgEqlgAaOwRLGFTbXm-QY1gz8U0CGA/viewform?pli=1"
+    )
+
+    @classmethod
+    def classify_forbidden_error(
+        cls,
+        resp_data: Any,
+        raw_text: str = "",
+        ineligible_tiers: Any = None,
+    ) -> Dict[str, Any]:
+        """解析 Google 403 / ineligibleTiers 原始响应，精准区分短信身份验证、反重力封禁申诉、地区限制与账号资格受限"""
+        reason_code = ""
+        err_msg = ""
+        validation_url = ""
+        appeal_url = ""
+        learn_more_url = ""
+
+        if isinstance(resp_data, dict):
+            err_obj = resp_data.get("error")
+            if isinstance(err_obj, dict):
+                err_msg = str(err_obj.get("message") or "").strip()
+                details = err_obj.get("details")
+                if isinstance(details, list):
+                    for d in details:
+                        if not isinstance(d, dict):
+                            continue
+                        if not reason_code and d.get("reason"):
+                            reason_code = str(d.get("reason")).strip()
+                        meta = d.get("metadata")
+                        if isinstance(meta, dict):
+                            if not validation_url and meta.get("validation_url"):
+                                validation_url = str(meta.get("validation_url")).strip()
+                            if not appeal_url and (meta.get("appeal_url") or meta.get("unban_url")):
+                                appeal_url = str(meta.get("appeal_url") or meta.get("unban_url")).strip()
+                            if not learn_more_url and meta.get("validation_learn_more_url"):
+                                learn_more_url = str(meta.get("validation_learn_more_url")).strip()
+                        links = d.get("links")
+                        if isinstance(links, list):
+                            for lk in links:
+                                if not isinstance(lk, dict):
+                                    continue
+                                u = str(lk.get("url") or "").strip()
+                                desc = str(lk.get("description") or "").lower()
+                                if not u:
+                                    continue
+                                if ("accounts.google.com" in u or "verify" in desc) and not validation_url:
+                                    validation_url = u
+                                elif ("docs.google.com/forms" in u or "appeal" in desc or "appeal" in u.lower()) and not appeal_url:
+                                    appeal_url = u
+                                elif ("support.google.com" in u or "learn more" in desc) and not learn_more_url:
+                                    learn_more_url = u
+            elif isinstance(err_obj, str):
+                err_msg = err_obj.strip()
+
+        if isinstance(ineligible_tiers, list):
+            for item in ineligible_tiers:
+                if not isinstance(item, dict):
+                    continue
+                if not reason_code and item.get("reasonCode"):
+                    reason_code = str(item.get("reasonCode")).strip()
+                if not err_msg and (item.get("validationErrorMessage") or item.get("reasonMessage")):
+                    err_msg = str(item.get("validationErrorMessage") or item.get("reasonMessage")).strip()
+                if not validation_url and item.get("validationUrl"):
+                    validation_url = str(item.get("validationUrl")).strip()
+                if not learn_more_url and item.get("validationLearnMoreUrl"):
+                    learn_more_url = str(item.get("validationLearnMoreUrl")).strip()
+
+        if not err_msg and raw_text:
+            err_msg = str(raw_text).strip()
+
+        rc_up = reason_code.upper()
+        hay = f"{rc_up} {err_msg} {raw_text or ''}".lower()
+
+        # 1. Google 账号安全/短信验证 (VALIDATION_REQUIRED / Verify your account)
+        if (
+            rc_up == "VALIDATION_REQUIRED"
+            or "validation_required" in hay
+            or "verify your account" in hay
+            or bool(validation_url)
+        ):
+            return {
+                "reason_type": "VALIDATION_REQUIRED",
+                "reason_code": reason_code or "VALIDATION_REQUIRED",
+                "short_tag": "待验证",
+                "title": "需要完成 Google 账号安全验证（短信 / 身份验证）",
+                "summary": (
+                    "该账号并非反重力永久封禁，而是触发了 Google 安全验证（VALIDATION_REQUIRED）。"
+                    "请复制下方 Google 官方专属验证链接，在已登录该账号的浏览器中完成短信/身份验证后，点击「重新检测此账号」即可恢复。"
+                    if validation_url
+                    else "该账号触发了 Google 安全验证（VALIDATION_REQUIRED），并非反重力功能被封。请先点击右下角「重新检测此账号」获取官方专属验证链接，或在浏览器登录该 Google 账号完成安全/短信验证。"
+                ),
+                "action_url": validation_url,
+                "action_label": "Google 官方专属验证链接",
+                "learn_more_url": learn_more_url,
+                "raw_message": err_msg,
+            }
+
+        # 2. 反重力功能被封禁 / 违反服务条款 (ToS Violation / Disabled / Suspended / Banned)
+        if (
+            any(k in rc_up for k in ("TOS", "VIOLATION", "ABUSE", "SUSPEND", "BANNED", "DISABLED"))
+            or any(k in hay for k in (
+                "violation of terms of service",
+                "terms of service",
+                "disabled in this account",
+                "has been disabled",
+                "account has been suspended",
+                "suspended",
+                "banned",
+                "policy violation",
+                "appeal",
+            ))
+        ):
+            target_appeal = appeal_url or cls.ANTIGRAVITY_APPEAL_URL
+            return {
+                "reason_type": "TOS_VIOLATION",
+                "reason_code": reason_code or "TOS_VIOLATION",
+                "short_tag": "已封禁",
+                "title": "Antigravity 功能已被封禁 / 停用（违反服务条款或风控封停）",
+                "summary": "Google 已停用该账号的 Antigravity 服务权限（不是普通的短信验证）。如需申请解封恢复，请复制下方 Google 官方解封申诉表单链接提交申诉。",
+                "action_url": target_appeal,
+                "action_label": "Antigravity 官方解封申诉表单",
+                "learn_more_url": learn_more_url,
+                "raw_message": err_msg,
+            }
+
+        # 3. 地区 / 节点不支持
+        if (
+            any(k in rc_up for k in ("REGION", "LOCATION", "COUNTRY", "GEO"))
+            or any(k in hay for k in (
+                "not available in your country",
+                "not available in your region",
+                "unsupported region",
+                "unsupported location",
+                "country is not supported",
+                "location is not supported",
+            ))
+        ):
+            return {
+                "reason_type": "REGION_RESTRICTED",
+                "reason_code": reason_code or "UNSUPPORTED_REGION",
+                "short_tag": "地区受限",
+                "title": "所在地区或代理节点不受支持",
+                "summary": "当前代理出口地区或账号归属地不在 Antigravity 服务支持范围内，无需申诉解封。请切换至美国、日本、新加坡等受支持地区节点后重新检测。",
+                "action_url": "",
+                "action_label": "",
+                "learn_more_url": learn_more_url,
+                "raw_message": err_msg,
+            }
+
+        # 4. Workspace 组织策略 / 年龄 / 账号类型不符
+        if (
+            any(k in rc_up for k in ("WORKSPACE", "ORGANIZATION", "ADMIN", "ENTERPRISE", "MANAGED", "UNDERAGE", "AGE", "INELIGIBLE"))
+            or any(k in hay for k in (
+                "workspace",
+                "administrator",
+                "organization",
+                "managed account",
+                "underage",
+                "minimum age",
+                "not eligible",
+            ))
+        ):
+            return {
+                "reason_type": "WORKSPACE_RESTRICTED",
+                "reason_code": reason_code or "ACCOUNT_INELIGIBLE",
+                "short_tag": "资格受限",
+                "title": "账号类型受限（Workspace 组织策略或资格不符）",
+                "summary": "该账号可能属于 Google Workspace 企业/教育托管账号（需管理员开启权限）或未满足个人账号年龄/资格条件，建议检查管理员设置或改用个人 Google 账号。",
+                "action_url": "",
+                "action_label": "",
+                "learn_more_url": learn_more_url,
+                "raw_message": err_msg,
+            }
+
+        # 5. 其他 403 权限拒绝（附带备选解封申诉表单）
+        return {
+            "reason_type": "PERMISSION_DENIED_OTHER",
+            "reason_code": reason_code or "PERMISSION_DENIED",
+            "short_tag": "受限",
+            "title": "Google 接口拒绝访问（403 Permission Denied）",
+            "summary": "Google 返回了 403 权限拦截，未附带短信验证链接。若切换节点与重新登录后仍持续 403，大概率为 Antigravity 权限被风控限制，可复制下方官方解封申诉表单尝试申诉。",
+            "action_url": appeal_url or cls.ANTIGRAVITY_APPEAL_URL,
+            "action_label": "Antigravity 官方解封申诉表单（备选）",
+            "learn_more_url": learn_more_url,
+            "raw_message": err_msg,
+        }
+
     @classmethod
     def fetch_account_quota_data(
         cls,
@@ -897,9 +1086,17 @@ class AccountPoolManager:
                 err_msg = raw_text.strip()
             return err_msg or default_msg
 
-        def _finalize_status(status_code: str, err_msg: str) -> Dict[str, Any]:
+        def _finalize_status(
+            status_code: str,
+            err_msg: str,
+            forbidden_info: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
             quota_result["status"] = status_code
             quota_result["error"] = err_msg
+            if forbidden_info:
+                quota_result["forbidden_info"] = forbidden_info
+            else:
+                quota_result.pop("forbidden_info", None)
             quota_result["five_hour_fraction"] = 0.0
             quota_result["five_hour_percent"] = 0
             quota_result["five_hour_pct"] = 0
@@ -914,6 +1111,7 @@ class AccountPoolManager:
             return quota_result
 
         # 1. 查询 loadCodeAssist 识别订阅计划与账号准入资格 (严格拦截 403 受限与 ineligibleTiers)
+        assist_ineligible: List[Dict[str, Any]] = []
         try:
             assist_payload = {
                 "metadata": {
@@ -938,29 +1136,22 @@ class AccountPoolManager:
             if code == 401:
                 return _finalize_status("EXPIRED", "登录凭据已过期，请重新登录")
             if code == 403 or "PERMISSION_DENIED" in (assist_err or ""):
+                err_txt = _extract_api_error(assist_data, assist_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
                 return _finalize_status(
                     "FORBIDDEN",
-                    _extract_api_error(assist_data, assist_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
+                    err_txt,
+                    forbidden_info=cls.classify_forbidden_error(assist_data, assist_err or err_txt),
                 )
             if code == 200 and isinstance(assist_data, dict):
                 paid_tier = assist_data.get("paidTier") or {}
                 current_tier = assist_data.get("currentTier") or {}
                 ineligible = assist_data.get("ineligibleTiers") or []
-                # 若账号无任何有效订阅/免费资格且 Google 返回了明确的 ineligibleTiers 受限原因，直接判定为受限 (FORBIDDEN)
-                if not paid_tier and not current_tier and isinstance(ineligible, list) and len(ineligible) > 0:
-                    reasons = []
-                    for item in ineligible:
-                        if isinstance(item, dict):
-                            r_code = item.get("reasonCode") or ""
-                            r_msg = item.get("reasonMessage") or ""
-                            if r_msg or r_code:
-                                reasons.append(f"[{r_code}] {r_msg}".strip() if r_code else r_msg)
-                    reason_text = "; ".join(reasons) or "Google 返回账号不符合 Antigravity 使用资格 (ineligibleTiers)"
-                    return _finalize_status("FORBIDDEN", reason_text)
+                if isinstance(ineligible, list):
+                    assist_ineligible = [x for x in ineligible if isinstance(x, dict)]
 
+                # 先提取套餐等级（确保即使被 VALIDATION_REQUIRED 拦截，仍保留真实 Pro / Ultra 套餐徽标）
                 tier_id = paid_tier.get("id") or current_tier.get("id") or ""
                 tier_name = paid_tier.get("name") or current_tier.get("name") or ""
-
                 if "pro" in tier_id.lower() or "pro" in tier_name.lower():
                     quota_result["subscription_tier"] = "PRO"
                     quota_result["tier_display"] = "Pro"
@@ -977,6 +1168,37 @@ class AccountPoolManager:
                         quota_result["project_id"] = proj
                     elif isinstance(proj, dict) and proj.get("id"):
                         quota_result["project_id"] = proj.get("id")
+
+                # 短路检测：若 ineligibleTiers 已明确返回账号级拦截码（如 VALIDATION_REQUIRED / 封禁 / 地区受限），
+                # 或账号无任何有效订阅/免费资格，直接返回 FORBIDDEN 并提取验证/申诉链接，跳过后续 3 次无效请求以提速并降低风控风险。
+                hard_block_codes = (
+                    "VALIDATION_REQUIRED",
+                    "TOS_VIOLATION",
+                    "ACCOUNT_SUSPENDED",
+                    "SUSPENDED",
+                    "BANNED",
+                    "DISABLED",
+                    "UNSUPPORTED_REGION",
+                    "UNSUPPORTED_LOCATION",
+                )
+                has_hard_block = any(
+                    any(k in str(item.get("reasonCode") or "").upper() for k in hard_block_codes)
+                    or bool(item.get("validationUrl"))
+                    for item in assist_ineligible
+                )
+                if has_hard_block or (not paid_tier and not current_tier and len(assist_ineligible) > 0):
+                    reasons = []
+                    for item in assist_ineligible:
+                        r_code = str(item.get("reasonCode") or "").strip()
+                        r_msg = str(item.get("validationErrorMessage") or item.get("reasonMessage") or "").strip()
+                        if r_msg or r_code:
+                            reasons.append(f"[{r_code}] {r_msg}".strip() if (r_code and r_code not in r_msg) else (r_msg or r_code))
+                    reason_text = "; ".join(reasons) or "Google 返回账号不符合 Antigravity 使用资格 (ineligibleTiers)"
+                    return _finalize_status(
+                        "FORBIDDEN",
+                        reason_text,
+                        forbidden_info=cls.classify_forbidden_error(None, reason_text, ineligible_tiers=assist_ineligible),
+                    )
         except Exception:
             pass
 
@@ -1019,9 +1241,11 @@ class AccountPoolManager:
             claude_found = True
             gemini_found = True
         elif code == 403 or "PERMISSION_DENIED" in (err_text or ""):
+            s_msg = _extract_api_error(summary_data, err_text, "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限")
             return _finalize_status(
                 "FORBIDDEN",
-                _extract_api_error(summary_data, err_text, "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限")
+                s_msg,
+                forbidden_info=cls.classify_forbidden_error(summary_data, err_text or s_msg, ineligible_tiers=assist_ineligible),
             )
         elif code == 200 and isinstance(summary_data, dict):
             groups = summary_data.get("groups") or []
@@ -1121,9 +1345,11 @@ class AccountPoolManager:
         if m_code == 401:
             return _finalize_status("EXPIRED", "登录授权已失效，请重新登录或更新 Token")
         elif m_code == 403 or "PERMISSION_DENIED" in (m_err or ""):
+            m_msg = _extract_api_error(models_data, m_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
             return _finalize_status(
                 "FORBIDDEN",
-                _extract_api_error(models_data, m_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
+                m_msg,
+                forbidden_info=cls.classify_forbidden_error(models_data, m_err or m_msg, ineligible_tiers=assist_ineligible),
             )
         elif m_code == 200 and isinstance(models_data, dict):
             for m_id, m_info in models_data.get("models", {}).items():
@@ -1201,7 +1427,11 @@ class AccountPoolManager:
                     g_err,
                     "Google API 拒绝访问 (403 Forbidden)：该账号已被限制使用 Antigravity",
                 )
-                return _finalize_status("FORBIDDEN", detail_msg)
+                return _finalize_status(
+                    "FORBIDDEN",
+                    detail_msg,
+                    forbidden_info=cls.classify_forbidden_error(g_data, g_err or detail_msg, ineligible_tiers=assist_ineligible),
+                )
             elif g_code == 200:
                 quota_result["inference_verified_at"] = int(time.time())
 
@@ -1337,6 +1567,9 @@ class AccountPoolManager:
                     quota["status"] = "LOW"
                 else:
                     quota["status"] = "HEALTHY"
+            # 兼容历史缓存的 403 账号：即使尚未重新刷新，也即时提供受限原因分类
+            if quota.get("status") == "FORBIDDEN" and not isinstance(quota.get("forbidden_info"), dict):
+                quota["forbidden_info"] = self.classify_forbidden_error(None, str(quota.get("error") or ""))
             acc_copy["quota"] = quota
             last_ts = quota.get("last_refreshed", 0)
             acc_copy["last_refreshed_text"] = _format_time_ago(last_ts)
@@ -2186,6 +2419,40 @@ class AccountPoolManager:
             self._is_refreshing_all = False
 
         return True, success_count, f"成功刷新 {success_count}/{len(account_ids)} 个账号的额度"
+
+    def refresh_abnormal_quotas(self, interval_sec: float = 0.8) -> Tuple[bool, int, int, str]:
+        """仅重新检测受限 (403) / 失效 (401) / 异常账号，不重复刷新健康账号以提速并减少请求"""
+        self.load_pool()
+        abnormal_ids = []
+        for a in self._pool_cache.get("accounts", []):
+            aid = a.get("id")
+            st = str((a.get("quota") or {}).get("status") or "HEALTHY").upper()
+            if aid and st in ("FORBIDDEN", "EXPIRED", "ERROR"):
+                abnormal_ids.append(aid)
+        if not abnormal_ids:
+            return True, 0, 0, "当前没有待重检的受限或异常账号"
+
+        self._is_refreshing_all = True
+        recovered_count = 0
+        try:
+            for i, acc_id in enumerate(abnormal_ids):
+                if i > 0 and interval_sec > 0:
+                    time.sleep(interval_sec)
+                try:
+                    ok, quota, _ = self.refresh_single_account_quota(acc_id, force_inference_check=True)
+                    if ok and isinstance(quota, dict) and str(quota.get("status") or "").upper() in ("HEALTHY", "LOW"):
+                        recovered_count += 1
+                except Exception as e:
+                    print(f"[AccountPool] 重检异常账号 {acc_id} 失败: {e}", file=sys.stderr)
+        finally:
+            self._is_refreshing_all = False
+
+        return (
+            True,
+            recovered_count,
+            len(abnormal_ids),
+            f"已重检 {len(abnormal_ids)} 个异常账号，其中 {recovered_count} 个已恢复可用",
+        )
 
     def delete_account(self, account_id: str) -> Tuple[bool, str]:
         """从账号池中安全移除账号 (受原子 I/O 锁保护)"""

@@ -7,7 +7,7 @@
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Antigravity Orbit</title>
-  <link rel="stylesheet" href="app.css?v=3.7.0">
+  <link rel="stylesheet" href="app.css?v=3.7.4">
 </head>
 <body>
 
@@ -172,6 +172,7 @@
             <button type="button" class="filter-pill" data-filter="usable">可用</button>
             <button type="button" class="filter-pill" data-filter="abnormal">受限 / 异常</button>
           </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-abnormal-quotas" style="display: none;" title="仅重新检测待验证/受限/失效账号，不重复刷新正常账号">重检异常</button>
           <span class="account-search-count" id="account-search-count"></span>
         </div>
 
@@ -1546,8 +1547,17 @@
           <div id="diag-status-badge"></div>
         </div>
 
-        <!-- 状态简要描述 -->
+        <!-- 状态简要描述（含明确受限原因分类与处置说明） -->
         <div id="diag-status-desc" class="account-diag-summary-text"></div>
+
+        <!-- 官方验证 / 解封申诉链接一键复制区（按受限原因动态展示） -->
+        <div id="diag-action-box" class="account-diag-action-box" style="display: none;">
+          <div class="account-diag-action-head">
+            <span id="diag-action-label" class="account-diag-action-label">官方处理链接</span>
+            <button type="button" class="btn btn-xs btn-primary" id="btn-copy-diag-action-url" onclick="handleCopyDiagnosticActionUrl()">复制链接</button>
+          </div>
+          <div id="diag-action-url-text" class="account-diag-url-box" title="点击复制或选中链接"></div>
+        </div>
 
         <!-- 详细接口报错 -->
         <div class="account-diag-section">
@@ -1569,6 +1579,6 @@
   <!-- 浮动无感 Toast 容器 -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="app.js?v=3.7.0"></script>
+  <script src="app.js?v=3.7.4"></script>
 </body>
 </html>
