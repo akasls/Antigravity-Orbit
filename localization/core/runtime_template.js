@@ -21,11 +21,15 @@
     }
 
     const phrases = PHRASE_REPLACEMENTS; // Array of [english, chinese] sorted by length DESC
-    const visitedNodes = new WeakSet();
+    const translatedTextMap = new WeakMap(); // 记录每个文本节点最近一次翻译后的值，既高速短路又支持 React 复用节点二次翻译
 
     // 标签白名单与黑名单定义
     const BLOCKED_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'INPUT', 'TEXTAREA', 'SVG', 'CANVAS', 'SYMBOL', 'PATH']);
-    const ALWAYS_TRANSLATE_ROLES = new Set(['menu', 'menuitem', 'menubar', 'dialog', 'tooltip', 'tab', 'button', 'status', 'alert']);
+    const ALWAYS_TRANSLATE_ROLES = new Set([
+        'menu', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'menubar',
+        'listbox', 'option', 'combobox', 'dialog', 'tooltip', 'tab', 'button',
+        'switch', 'radio', 'radiogroup', 'status', 'alert'
+    ]);
 
     // 真实代码与聊天正文禁区类名
     const BLOCKED_LEAF_CLASSES = [
@@ -56,18 +60,29 @@
     ]);
 
     /**
-     * 判断当前节点是否为直接交互型 UI 控件 (按钮、链接、选项等)
+     * 判断当前节点是否为直接交互型 UI 控件 (按钮、链接、菜单项、选项等；穿透内部 span/div 包装层)
      */
     function isDirectUiControl(node) {
         if (!node) return false;
         const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
         if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-        const tag = el.tagName;
-        if (tag === 'BUTTON' || tag === 'A' || tag === 'OPTION' || tag === 'LABEL') return true;
-        const role = (el.getAttribute('role') || '').toLowerCase();
-        if (role === 'button' || role === 'menuitem' || role === 'tab' || role === 'option') return true;
-        const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
-        if (cls.includes('btn') || cls.includes('button') || cls.includes('menu-item') || cls.includes('tab-item')) return true;
+        if (el.closest) {
+            if (el.closest('button, a, option, label, [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="tab"], [role="option"], [role="switch"], [role="radio"], [data-radix-collection-item]')) {
+                return true;
+            }
+        }
+        let cur = el;
+        for (let depth = 0; cur && depth < 4; depth++) {
+            if (cur.nodeType === Node.ELEMENT_NODE) {
+                const tag = cur.tagName;
+                if (tag === 'BUTTON' || tag === 'A' || tag === 'OPTION' || tag === 'LABEL') return true;
+                const role = (cur.getAttribute('role') || '').toLowerCase();
+                if (role === 'button' || role === 'menuitem' || role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'tab' || role === 'option' || role === 'switch' || role === 'radio') return true;
+                const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
+                if (cls.includes('btn') || cls.includes('button') || cls.includes('menu-item') || cls.includes('tab-item')) return true;
+            }
+            cur = cur.parentElement;
+        }
         return false;
     }
 
@@ -77,7 +92,7 @@
     function isUiControl(node) {
         let el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
         let depth = 0;
-        while (el && depth < 8) {
+        while (el && depth < 10) {
             if (el.nodeType === Node.ELEMENT_NODE) {
                 const role = el.getAttribute('role');
                 if (role && ALWAYS_TRANSLATE_ROLES.has(role.toLowerCase())) return true;
@@ -99,6 +114,10 @@
 
                 if (el.hasAttribute('data-radix-popper-content-wrapper') ||
                     el.hasAttribute('data-floating-ui-portal') ||
+                    el.hasAttribute('data-floating-ui-focusable') ||
+                    el.hasAttribute('data-base-ui-focusable') ||
+                    el.hasAttribute('data-popup') ||
+                    el.hasAttribute('data-side') ||
                     el.hasAttribute('data-radix-dropdown-menu-content')) {
                     return true;
                 }
@@ -400,6 +419,30 @@
             return norm.replace(/files?\s+changed/gi, IS_TRADITIONAL ? '個檔案已變更' : '个文件已修改');
         }
 
+        // 3.16 2.38.0 新增动态文案（配额百分比、对比度警告、侧栏计数、Cookie 删除错误）
+        if (/^(\d+)%\s+left$/i.test(norm)) {
+            return norm.replace(/^(\d+)%\s+left$/i, IS_TRADITIONAL ? '剩餘 $1%' : '剩余 $1%');
+        }
+        if (/^Low contrast ratio \(([\d.]+):1\)\. Text may be hard to read\.?$/i.test(norm)) {
+            return norm.replace(/^Low contrast ratio \(([\d.]+):1\)\. Text may be hard to read\.?$/i,
+                IS_TRADITIONAL ? '對比度較低 ($1:1)，文字可能難以辨認。' : '对比度较低 ($1:1)，文字可能难以辨认。');
+        }
+        if (/^Show more \((\d+)\)$/i.test(norm)) {
+            return norm.replace(/^Show more \((\d+)\)$/i, IS_TRADITIONAL ? '顯示更多 ($1)' : '显示更多 ($1)');
+        }
+        if (/^Show submitted \((\d+)\)$/i.test(norm)) {
+            return norm.replace(/^Show submitted \((\d+)\)$/i, IS_TRADITIONAL ? '顯示已提交 ($1)' : '显示已提交 ($1)');
+        }
+        if (/^Show all \((\d+)\)$/i.test(norm)) {
+            return norm.replace(/^Show all \((\d+)\)$/i, IS_TRADITIONAL ? '顯示全部 ($1)' : '显示全部 ($1)');
+        }
+        if (/^Hide non-admin \((\d+)\)$/i.test(norm)) {
+            return norm.replace(/^Hide non-admin \((\d+)\)$/i, IS_TRADITIONAL ? '隱藏非管理員 ($1)' : '隐藏非管理员 ($1)');
+        }
+        if (/^Couldn't delete cookies for\s+(.+)$/i.test(norm)) {
+            return norm.replace(/^Couldn't delete cookies for\s+(.+)$/i, IS_TRADITIONAL ? '無法刪除 $1 的 Cookie' : '无法删除 $1 的 Cookie');
+        }
+
         // 4. 长句滑动替换 (长度 >= 15 的词条优先替换)
         let modified = raw;
         let matchedPhrase = false;
@@ -428,15 +471,18 @@
      * 翻译 DOM 元素及其属性
      */
     function translateElement(el) {
-        if (!el || visitedNodes.has(el)) return;
+        if (!el) return;
 
         // 1. 属性翻译 (placeholder, title, aria-label, data-tooltip)
+        // 允许输入框/文本域翻译 placeholder/aria-label/title（仅改提示属性，绝不触碰用户输入值 .value）
+        const isInputHintHost = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
         const isControl = isUiControl(el);
-        if (isControl || !isInsideBlockedZone(el)) {
+        if (isInputHintHost || isControl || !isInsideBlockedZone(el)) {
             for (const attr of ['placeholder', 'title', 'aria-label', 'data-tooltip']) {
                 const val = el.getAttribute(attr);
-                if (val && !visitedNodes.has(el)) {
-                    const trans = translateString(val, el);
+                if (val) {
+                    // 属性值允许单字动词直接翻译（传入 null 跳过正文单字限制）
+                    const trans = translateString(val, null);
                     if (trans && trans !== val) {
                         el.setAttribute(attr, trans);
                     }
@@ -444,7 +490,8 @@
             }
         }
 
-        // 2. 检查子节点
+        // 2. 检查子节点（INPUT/TEXTAREA/SCRIPT/STYLE/SVG 无需递归子节点）
+        if (BLOCKED_TAGS.has(el.tagName)) return;
         if (el.shadowRoot) translateNode(el.shadowRoot);
         for (const child of el.childNodes) {
             translateNode(child);
@@ -459,10 +506,9 @@
 
         try {
             if (node.nodeType === Node.TEXT_NODE) {
-                if (visitedNodes.has(node)) return;
-
                 const original = node.nodeValue;
                 if (!original || original.trim().length < 1) return;
+                if (translatedTextMap.get(node) === original) return;
 
                 // 骨架屏占位与禁区过滤
                 if (original.toLowerCase().includes('pack.info')) return;
@@ -471,7 +517,7 @@
                 const trans = translateString(original, node);
                 if (trans && trans !== original) {
                     node.nodeValue = trans;
-                    visitedNodes.add(node);
+                    translatedTextMap.set(node, trans);
                 }
             } else if (node.nodeType === Node.ELEMENT_NODE) {
                 translateElement(node);
@@ -2712,23 +2758,29 @@
         if (!root) return results;
         const containerNode = root.body || root;
         const fullText = containerNode.textContent || '';
-        // 极速短路：页面中未出现模型弹窗特征词时直接返回，零性能开销
+        // 极速短路：页面中未出现模型弹窗特征词（含中英文）时直接返回，零性能开销
         if (
             !fullText.includes('View Usage') &&
             !fullText.includes('查看用量') &&
             !fullText.includes('查看使用量') &&
             !fullText.includes('Upgrade to AI Ultra') &&
-            !fullText.includes('Higher limits on AI Ultra')
+            !fullText.includes('升级到 AI Ultra') &&
+            !fullText.includes('升級至 AI Ultra') &&
+            !fullText.includes('Higher limits on AI Ultra') &&
+            !fullText.includes('AI Ultra 享更高限额') &&
+            !fullText.includes('AI Ultra 享更高限額')
         ) {
             return results;
         }
 
         const isModelMenuText = (tc) => (
             (tc.includes('Gemini') || tc.includes('Claude') || tc.includes('Orchestrator')) &&
-            (tc.includes('View Usage') || tc.includes('查看用量') || tc.includes('查看使用量') || tc.includes('Upgrade to AI Ultra') || tc.includes('Higher limits on AI Ultra'))
+            (tc.includes('View Usage') || tc.includes('查看用量') || tc.includes('查看使用量') ||
+             tc.includes('Upgrade to AI Ultra') || tc.includes('升级到 AI Ultra') || tc.includes('升級至 AI Ultra') ||
+             tc.includes('Higher limits on AI Ultra') || tc.includes('AI Ultra 享更高限额') || tc.includes('AI Ultra 享更高限額'))
         );
 
-        const anchorRe = /^(?:View Usage|查看用量|查看使用量|Upgrade to AI Ultra|Higher limits on AI Ultra)(?:\s*[›>→])?$/i;
+        const anchorRe = /^(?:View Usage|查看用量|查看使用量|Upgrade to AI Ultra|升级到 AI Ultra|升級至 AI Ultra|Higher limits on AI Ultra|AI Ultra 享更高限额|AI Ultra 享更高限額)(?:\s*[›>→])?$/i;
         const nodes = containerNode.querySelectorAll('button, a, span, div');
         for (let i = 0; i < nodes.length; i++) {
             const el = nodes[i];
@@ -2790,7 +2842,7 @@
                     else break;
                 }
                 hideWithPrevDivider(row);
-            } else if (/^(?:Upgrade to AI Ultra|Higher limits on AI Ultra)$/i.test(t)) {
+            } else if (/^(?:Upgrade to AI Ultra|升级到 AI Ultra|升級至 AI Ultra|Higher limits on AI Ultra|AI Ultra 享更高限额|AI Ultra 享更高限額)$/i.test(t)) {
                 let box = el;
                 while (box.parentElement && box.parentElement !== pop && !isModelListBlock(box.parentElement)) {
                     const pt = (box.parentElement.textContent || '').trim();

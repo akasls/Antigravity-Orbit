@@ -5053,7 +5053,8 @@ function runScenario(hideFooter) {
 process.stdout.write(JSON.stringify({ resShow: runScenario(false), resHide: runScenario(true) }));
 """
         proc = subprocess.run(
-            ["node", "-e", node_script],
+            ["node", "-"],
+            input=node_script,
             cwd=str(root_dir),
             capture_output=True,
             text=True,
@@ -5075,6 +5076,231 @@ process.stdout.write(JSON.stringify({ resShow: runScenario(false), resHide: runS
         self.assertIn("none", hide["div2Display"])
         self.assertEqual(hide["m1Display"], "")
         self.assertEqual(hide["m2Display"], "")
+
+    def test_v238_deep_localization_dicts_and_runtime_engine(self):
+        """验证 2.38.0 简繁词库一致性及外观/快捷键/驱动模型/浏览器/右键菜单/Customize Sidebar 深度汉化与代码禁区隔离"""
+        import json
+        import subprocess
+
+        root_dir = Path(__file__).parent.parent
+        cn_path = root_dir / "localization" / "dictionaries" / "v238_updates.json"
+        tw_path = root_dir / "localization" / "dictionaries_tw" / "v238_updates.json"
+        cn_dict = json.loads(cn_path.read_text(encoding="utf-8"))
+        tw_dict = json.loads(tw_path.read_text(encoding="utf-8"))
+
+        self.assertGreaterEqual(len(cn_dict), 200)
+        self.assertEqual(set(cn_dict.keys()), set(tw_dict.keys()), "zh-CN and zh-TW v238_updates.json keys must match 100%")
+        for k, v in cn_dict.items():
+            self.assertTrue(isinstance(v, str) and len(v.strip()) > 0, f"Empty CN translation for {k}")
+        for k, v in tw_dict.items():
+            self.assertTrue(isinstance(v, str) and len(v.strip()) > 0, f"Empty TW translation for {k}")
+
+        node_script = r"""
+const vm = require('vm');
+const { LocalizationEngine } = require('./localization/core/engine');
+
+class MockText {
+    constructor(val) { this.nodeType = 3; this.nodeValue = val; this.parentElement = null; this.parentNode = null; }
+}
+class MockEl {
+    constructor(tag, attrs = {}) {
+        this.nodeType = 1;
+        this.tagName = tag.toUpperCase();
+        this.attributes = { ...attrs };
+        this.className = attrs.class || '';
+        this.id = attrs.id || '';
+        this.children = [];
+        this.childNodes = [];
+        this.parentElement = null;
+        this.parentNode = null;
+        this.style = { _map: {}, setProperty(k, v) { this._map[k] = v; }, removeProperty(k) { delete this._map[k]; } };
+    }
+    appendChild(n) {
+        n.parentNode = this;
+        n.parentElement = this;
+        this.childNodes.push(n);
+        if (n.nodeType === 1) this.children.push(n);
+        return n;
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+    setAttribute(k, v) { this.attributes[k] = String(v); if (k === 'class') this.className = String(v); }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
+    getBoundingClientRect() { return { width: 260, height: 320, left: 100, top: 100, right: 360, bottom: 420 }; }
+    matches(sel) {
+        return sel.split(',').some((p) => {
+            p = p.trim();
+            if (!p) return false;
+            if (p.startsWith('#')) return this.id === p.slice(1);
+            if (p.startsWith('.')) return this.className.split(/\s+/).includes(p.slice(1));
+            if (p.startsWith('[')) {
+                const m = p.match(/^\[([^=\]*]+)(\*)?(?:="([^"]*)")?\]$/);
+                if (!m) return false;
+                const val = this.getAttribute(m[1]);
+                if (val === null) return false;
+                if (m[3] === undefined) return true;
+                return m[2] === '*' ? val.includes(m[3]) : val === m[3];
+            }
+            return this.tagName === p.toUpperCase();
+        });
+    }
+    closest(sel) {
+        let c = this;
+        while (c) {
+            if (c.nodeType === 1 && c.matches(sel)) return c;
+            c = c.parentElement;
+        }
+        return null;
+    }
+    querySelectorAll(sel) {
+        const res = [];
+        const walk = (n) => {
+            for (const ch of n.children) {
+                if (ch.matches(sel)) res.push(ch);
+                walk(ch);
+            }
+        };
+        walk(this);
+        return res;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    get textContent() { return this.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : c.textContent).join(' '); }
+}
+
+const engine = new LocalizationEngine();
+const script = engine.generateRuntimeScript(false, {
+    language: 'zh-CN',
+    hide_model_menu_footer: true,
+    auto_retry_on_error: false,
+    auto_switch_on_low_quota: false,
+    notify_on_quota_exhausted: false,
+}, false, null);
+
+const docEl = new MockEl('html');
+const body = new MockEl('body');
+docEl.appendChild(body);
+
+const addTextEl = (parent, tag, text, attrs = {}) => {
+    const el = new MockEl(tag, attrs);
+    const tn = new MockText(text);
+    el.appendChild(tn);
+    parent.appendChild(el);
+    return { el, tn };
+};
+
+// 1. Customize Sidebar + 外观 + 快捷键 + 驱动模型 + 浏览器
+const tCustomize = addTextEl(body, 'div', 'Customize Sidebar', { 'data-popup': 'true' });
+const tAutoResolve = addTextEl(body, 'div', 'Auto-Resolve', { 'data-popup': 'true' });
+const tShowMore = addTextEl(body, 'button', 'Show more (12)');
+const tResetPreset = addTextEl(body, 'button', 'Reset to preset');
+const tContrastWarn = addTextEl(body, 'div', 'Low contrast ratio (2.4:1). Text may be hard to read.');
+const tKeyScheme = addTextEl(body, 'div', 'Keybinding Scheme');
+const tAcceptStep = addTextEl(body, 'div', 'Accept Step');
+const tOrch = addTextEl(body, 'div', 'Orchestrator Settings');
+const tQuotaLeft = addTextEl(body, 'span', '85% left');
+const tSiteAccess = addTextEl(body, 'div', 'Site Access');
+const tCookies = addTextEl(body, 'div', 'Cookies by Site');
+const tShowExp = addTextEl(body, 'div', 'Show in File Explorer', { role: 'menuitem' });
+const tMoveGroup = addTextEl(body, 'div', 'Move to Group', { role: 'menuitem' });
+
+// 2. 嵌套 span 菜单项的单字动词（必须穿透 span 识别 role="menuitem" 并汉化）
+const menuItemDel = new MockEl('div', { role: 'menuitem' });
+const spanDel = new MockEl('span');
+const tnDel = new MockText('Delete');
+spanDel.appendChild(tnDel);
+menuItemDel.appendChild(spanDel);
+body.appendChild(menuItemDel);
+
+// 3. 输入框 placeholder（必须翻译 placeholder，绝不污染代码区）
+const searchInput = new MockEl('input', { placeholder: 'Search sites...' });
+body.appendChild(searchInput);
+
+// 4. 代码块禁区（绝不误译 Delete / apt update）
+const codeEl = new MockEl('code');
+const tnCode = new MockText('Delete');
+codeEl.appendChild(tnCode);
+body.appendChild(codeEl);
+
+let observerCb = null;
+const doc = {
+    readyState: 'complete',
+    documentElement: docEl,
+    head: new MockEl('head'),
+    body,
+    createElement: (t) => new MockEl(t),
+    getElementById: () => null,
+    querySelector: (s) => docEl.querySelector(s),
+    querySelectorAll: (s) => docEl.querySelectorAll(s),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+};
+const sandbox = {
+    window: { addEventListener: () => {}, removeEventListener: () => {}, innerWidth: 1400, innerHeight: 900, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    document: doc,
+    Element: function Element() {},
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    MutationObserver: class { constructor(cb) { observerCb = cb; } observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    fetch: () => Promise.resolve({ ok: false, json: () => Promise.resolve({}) }),
+};
+sandbox.window.document = doc;
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+
+vm.runInNewContext(script, sandbox);
+
+// 5. 模拟 React 复用已翻译文本节点切换至新英文文案并触发 characterData 回调
+tKeyScheme.tn.nodeValue = 'Browser File Downloads';
+if (observerCb) observerCb([{ type: 'characterData', target: tKeyScheme.tn, addedNodes: [] }]);
+
+process.stdout.write(JSON.stringify({
+    customize: tCustomize.tn.nodeValue,
+    autoResolve: tAutoResolve.tn.nodeValue,
+    showMore: tShowMore.tn.nodeValue,
+    resetPreset: tResetPreset.tn.nodeValue,
+    contrastWarn: tContrastWarn.tn.nodeValue,
+    recycledNode: tKeyScheme.tn.nodeValue,
+    acceptStep: tAcceptStep.tn.nodeValue,
+    orch: tOrch.tn.nodeValue,
+    quotaLeft: tQuotaLeft.tn.nodeValue,
+    siteAccess: tSiteAccess.tn.nodeValue,
+    cookies: tCookies.tn.nodeValue,
+    showExp: tShowExp.tn.nodeValue,
+    moveGroup: tMoveGroup.tn.nodeValue,
+    nestedDelete: tnDel.nodeValue,
+    inputPlaceholder: searchInput.getAttribute('placeholder'),
+    codeProtected: tnCode.nodeValue,
+}));
+"""
+        proc = subprocess.run(
+            ["node", "-"],
+            input=node_script,
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node localization test failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["customize"], "自定义侧边栏")
+        self.assertEqual(res["autoResolve"], "自动归档已解决")
+        self.assertEqual(res["showMore"], "显示更多 (12)")
+        self.assertEqual(res["resetPreset"], "重置为预设")
+        self.assertEqual(res["contrastWarn"], "对比度较低 (2.4:1)，文字可能难以辨认。")
+        self.assertEqual(res["recycledNode"], "浏览器文件下载")
+        self.assertEqual(res["acceptStep"], "批准当前步骤")
+        self.assertEqual(res["orch"], "编排器设置 (Orchestrator)")
+        self.assertEqual(res["quotaLeft"], "剩余 85%")
+        self.assertEqual(res["siteAccess"], "站点访问权限")
+        self.assertEqual(res["cookies"], "按站点管理 Cookie")
+        self.assertEqual(res["showExp"], "在文件资源管理器中显示")
+        self.assertEqual(res["moveGroup"], "移动到分组")
+        self.assertEqual(res["nestedDelete"], "删除")
+        self.assertEqual(res["inputPlaceholder"], "搜索站点...")
+        self.assertEqual(res["codeProtected"], "Delete")
 
 if __name__ == "__main__":
     unittest.main()
