@@ -702,6 +702,28 @@ class SingleInstanceLock:
                 pass
 
 class Logger:
+    MAX_LOG_BYTES = 2 * 1024 * 1024   # 超过 2MB 时自动截断，防止长期运行无限膨胀
+    KEEP_LOG_BYTES = 512 * 1024       # 截断后保留最新 512KB 日志
+
+    @classmethod
+    def _rotate_if_needed(cls, log_path: Path):
+        try:
+            if not log_path.exists():
+                return
+            size = log_path.stat().st_size
+            if size <= cls.MAX_LOG_BYTES:
+                return
+            with open(log_path, "rb") as f:
+                f.seek(max(0, size - cls.KEEP_LOG_BYTES))
+                tail = f.read()
+            nl = tail.find(b"\n")
+            if 0 <= nl < len(tail) - 1:
+                tail = tail[nl + 1:]
+            with open(log_path, "wb") as f:
+                f.write(tail)
+        except Exception:
+            pass
+
     @staticmethod
     def log(msg: str, echo: bool = True):
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -709,7 +731,9 @@ class Logger:
         if echo:
             print(formatted)
         try:
-            with open(LOG_FILE, "a", encoding="utf-8") as f:
+            log_path = Path(LOG_FILE)
+            Logger._rotate_if_needed(log_path)
+            with open(log_path, "a", encoding="utf-8") as f:
                 f.write(formatted + "\n")
         except Exception:
             pass

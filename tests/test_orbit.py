@@ -20,13 +20,16 @@ class TestOrbitCore(unittest.TestCase):
         from unittest.mock import patch
         from core.skills_optimizer import SkillsOptimizer
         from core.localization import LocalizationManager
+        import core.utils as _core_utils
 
         self._tmp_cfg_dir = tempfile.TemporaryDirectory()
         self._old_orbit_cfg_dir = os.environ.get("ORBIT_CONFIG_DIR")
         os.environ["ORBIT_CONFIG_DIR"] = self._tmp_cfg_dir.name
 
+        self._patcher_log_file = patch.object(_core_utils, "LOG_FILE", Path(self._tmp_cfg_dir.name) / "watch_log.txt")
         self._patcher_skills = patch.object(SkillsOptimizer, "set_pruned", return_value=(True, "Mocked"))
         self._patcher_heal = patch.object(LocalizationManager, "auto_heal_if_updated", return_value=(False, "Mocked"))
+        self._patcher_log_file.start()
         self._patcher_skills.start()
         self._patcher_heal.start()
 
@@ -34,6 +37,7 @@ class TestOrbitCore(unittest.TestCase):
         import os
         self._patcher_heal.stop()
         self._patcher_skills.stop()
+        self._patcher_log_file.stop()
         if self._old_orbit_cfg_dir is None:
             os.environ.pop("ORBIT_CONFIG_DIR", None)
         else:
@@ -4110,7 +4114,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v3", sw_txt)
+        self.assertIn("orbit-remote-v4", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5301,6 +5305,142 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(res["nestedDelete"], "删除")
         self.assertEqual(res["inputPlaceholder"], "搜索站点...")
         self.assertEqual(res["codeProtected"], "Delete")
+
+    def test_v376_runtime_version_observer_throttle_log_rotation_and_sw(self):
+        """验证运行时版本三端对齐、MutationObserver 120ms 流式节流、watch_log 自动轮转与 PWA v4 缓存"""
+        import json
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        import core.utils as core_utils
+        from core.config import APP_VERSION
+        from core.localization import LocalizationManager
+
+        root_dir = Path(__file__).parent.parent
+        # 1. 运行时版本三端严格对齐
+        self.assertEqual(LocalizationManager.ORBIT_RUNTIME_VERSION, APP_VERSION)
+        asar_js = (root_dir / "localization" / "core" / "asar_patcher.js").read_text(encoding="utf-8")
+        self.assertEqual(asar_js.count(f"runtime_version: '{APP_VERSION}'"), 2)
+        rt_js = (root_dir / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn(f"window.__orbitRuntimeVersion = '{APP_VERSION}'", rt_js)
+        self.assertIn("if (!/[A-Za-z]/.test(raw)) return null;", rt_js)
+        self.assertIn("if (norm.length < 15) return null;", rt_js)
+
+        # 2. PWA Service Worker 缓存版本为 orbit-remote-v4
+        sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
+        self.assertIn("orbit-remote-v4", sw_txt)
+
+        # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "watch_log.txt"
+            line_unit = ("[2026-12-05 12:00:00] " + ("测试日志内容" * 16) + "\n").encode("utf-8")
+            repeat_n = (2 * 1024 * 1024 // len(line_unit)) + 50
+            log_p.write_bytes(line_unit * repeat_n)
+            self.assertGreater(log_p.stat().st_size, core_utils.Logger.MAX_LOG_BYTES)
+            with patch.object(core_utils, "LOG_FILE", log_p):
+                core_utils.Logger.log("轮转后最新日志条目", echo=False)
+            new_size = log_p.stat().st_size
+            self.assertLessEqual(new_size, core_utils.Logger.KEEP_LOG_BYTES + 4096)
+            txt = log_p.read_text(encoding="utf-8")
+            self.assertIn("轮转后最新日志条目", txt)
+            self.assertTrue(txt.startswith("[2026-12-05 12:00:00]"))
+
+        # 4. 验证 MutationObserver 在连续 25 次流式输出回调中节流合并全页巡检（绝不重复扫 25 次）
+        node_script = r"""
+const vm = require('vm');
+const { LocalizationEngine } = require('./localization/core/engine');
+
+let queryCount = 0;
+let observerCb = null;
+const scheduledTimers = [];
+const emptyEl = {
+    nodeType: 1, tagName: 'BODY', children: [], childNodes: [], className: '', id: '', textContent: '',
+    getAttribute: () => null, setAttribute: () => {}, hasAttribute: () => false,
+    querySelectorAll: () => { queryCount++; return []; },
+    querySelector: () => null,
+    style: { setProperty: () => {}, removeProperty: () => {} },
+};
+const doc = {
+    readyState: 'complete',
+    documentElement: emptyEl,
+    head: emptyEl,
+    body: emptyEl,
+    createElement: () => ({ ...emptyEl }),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => { queryCount++; return []; },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+};
+let fakeNow = 10000;
+const engine = new LocalizationEngine();
+const script = engine.generateRuntimeScript(false, {
+    language: 'zh-CN',
+    hide_ide_buttons: true,
+    hide_feedback_button: true,
+    auto_retry_on_error: false,
+    auto_switch_on_low_quota: false,
+    notify_on_quota_exhausted: false,
+}, false, null);
+
+const sandbox = {
+    Date: Object.assign(function() { return new Date(fakeNow); }, { now: () => fakeNow }),
+    window: { addEventListener: () => {}, removeEventListener: () => {}, innerWidth: 1400, innerHeight: 900, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+    document: doc,
+    Element: function Element() {},
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    MutationObserver: class { constructor(cb) { observerCb = cb; } observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    setInterval: () => 1, clearInterval: () => {},
+    setTimeout: (fn, ms) => { scheduledTimers.push({ fn, ms }); return scheduledTimers.length; },
+    clearTimeout: () => {},
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    fetch: () => Promise.resolve({ ok: false, json: () => Promise.resolve({}) }),
+};
+sandbox.window.document = doc;
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+
+vm.runInNewContext(script, sandbox);
+// 清零启动期计数，模拟 AI 流式输出在 50ms 内连续触发 25 次 DOM 变动
+queryCount = 0;
+scheduledTimers.length = 0;
+fakeNow += 500;
+for (let i = 0; i < 25; i++) {
+    fakeNow += 2;
+    observerCb([{ type: 'childList', addedNodes: [] }]);
+}
+const queriesDuringBurst = queryCount;
+const timersScheduledDuringBurst = scheduledTimers.length;
+// 推进时间并执行尾部合并定时任务
+fakeNow += 200;
+if (scheduledTimers[0]) scheduledTimers[0].fn();
+const queriesAfterTrailing = queryCount;
+
+process.stdout.write(JSON.stringify({
+    runtimeVersion: sandbox.window.__orbitRuntimeVersion,
+    queriesDuringBurst,
+    timersScheduledDuringBurst,
+    queriesAfterTrailing,
+}));
+"""
+        proc = subprocess.run(
+            ["node", "-"],
+            input=node_script,
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node throttle test failed:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["runtimeVersion"], APP_VERSION)
+        self.assertEqual(out["timersScheduledDuringBurst"], 1)
+        # 25 次高频变动期间仅执行 1 次首部全页巡检（远小于 25 倍）
+        self.assertLess(out["queriesDuringBurst"], 15)
+        self.assertGreater(out["queriesAfterTrailing"], out["queriesDuringBurst"])
 
 if __name__ == "__main__":
     unittest.main()

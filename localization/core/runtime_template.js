@@ -246,6 +246,8 @@
      */
     function translateString(raw, node = null) {
         if (!raw || raw.length < 1) return null;
+        // 极速短路：不含任何英文字母的文本（如已汉化中文、纯数字/符号）直接跳过，零查表开销
+        if (!/[A-Za-z]/.test(raw)) return null;
         const norm = normalize(raw);
         if (!norm) return null;
 
@@ -443,7 +445,9 @@
             return norm.replace(/^Couldn't delete cookies for\s+(.+)$/i, IS_TRADITIONAL ? '無法刪除 $1 的 Cookie' : '无法删除 $1 的 Cookie');
         }
 
-        // 4. 长句滑动替换 (长度 >= 15 的词条优先替换)
+        // 4. 长句滑动替换 (仅针对长度 >= 15 的文本，避免短词无意义遍历全量短语表)
+        if (norm.length < 15) return null;
+
         let modified = raw;
         let matchedPhrase = false;
         for (const [en, cn] of phrases) {
@@ -454,15 +458,17 @@
         }
         if (matchedPhrase) return modified;
 
-        let modifiedNorm = norm;
-        let matchedNorm = false;
-        for (const [en, cn] of phrases) {
-            if (en.length >= 15 && modifiedNorm.includes(en)) {
-                modifiedNorm = modifiedNorm.split(en).join(cn);
-                matchedNorm = true;
+        if (norm !== raw) {
+            let modifiedNorm = norm;
+            let matchedNorm = false;
+            for (const [en, cn] of phrases) {
+                if (en.length >= 15 && modifiedNorm.includes(en)) {
+                    modifiedNorm = modifiedNorm.split(en).join(cn);
+                    matchedNorm = true;
+                }
             }
+            if (matchedNorm) return modifiedNorm;
         }
-        if (matchedNorm) return modifiedNorm;
 
         return null;
     }
@@ -1688,6 +1694,8 @@
     // 启动智能自愈周期轮询 (每秒检测一次)
     const healingTimer = setInterval(runHealingCheckCycle, 1000);
     let activeObserver = null;
+    let observerSweepTimer = null;
+    let lastObserverSweepTs = 0;
     let autoDismissTimer = null;
     let startupBurstTimer = null;
     const trackedShadowRoots = new Set();
@@ -1850,7 +1858,7 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.7.0';
+        window.__orbitRuntimeVersion = '3.7.6';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
@@ -1859,6 +1867,7 @@
             try { if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; } } catch (e) {}
             try { if (overviewPollTimer) { clearInterval(overviewPollTimer); overviewPollTimer = null; } } catch (e) {}
             try { if (overviewSwitchDebounceTimer) { clearTimeout(overviewSwitchDebounceTimer); overviewSwitchDebounceTimer = null; } } catch (e) {}
+            try { if (observerSweepTimer) { clearTimeout(observerSweepTimer); observerSweepTimer = null; } } catch (e) {}
             try { if (activeObserver) { activeObserver.disconnect(); activeObserver = null; } } catch (e) {}
             try {
                 if (window.__orbitModelMenuClickHandler) {
@@ -2965,7 +2974,8 @@
 
         if (activeObserver) return;
 
-        activeObserver = new MutationObserver((mutations) => {
+        const runDomMaintenanceSweep = () => {
+            lastObserverSweepTs = Date.now();
             if (cfg.hide_ide_buttons === true || cfg.clean_ui === true) {
                 removeIdeHeaderButtons(root);
             }
@@ -2992,6 +3002,30 @@
             mountOverviewOrbitWidget(document);
             try { applyModelMenuFooterHider(document); } catch (_) {}
             autoDismissAntigravityPopups(document);
+        };
+
+        const scheduleDomMaintenanceSweep = () => {
+            const elapsed = Date.now() - lastObserverSweepTs;
+            if (elapsed >= 120) {
+                if (observerSweepTimer) {
+                    clearTimeout(observerSweepTimer);
+                    observerSweepTimer = null;
+                }
+                runDomMaintenanceSweep();
+                return;
+            }
+            if (!observerSweepTimer) {
+                observerSweepTimer = setTimeout(() => {
+                    observerSweepTimer = null;
+                    runDomMaintenanceSweep();
+                }, Math.max(20, 120 - elapsed));
+            }
+        };
+
+        activeObserver = new MutationObserver((mutations) => {
+            // 1. 全页 DOM 巡检合并至 120ms 首尾节流，避免 AI 流式输出时每帧重复扫描全页
+            scheduleDomMaintenanceSweep();
+            // 2. 仅对本次新增节点或变更文本节点即时翻译，保证弹窗与菜单零延迟
             for (const m of mutations) {
                 if (m.type === 'childList') {
                     for (const n of m.addedNodes) {
