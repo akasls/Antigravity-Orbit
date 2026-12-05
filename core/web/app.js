@@ -203,11 +203,6 @@ function switchToTab(tabName) {
     refreshRemoteTunnelStatusUI();
     loadRemoteSecurityStatus();
   }
-
-  // 7. 切换至第三方 API 独立页时加载服务商列表
-  if (tabName === 'custom_api') {
-    loadCustomApiProviders();
-  }
 }
 
 /**
@@ -230,7 +225,6 @@ async function loadInitialData() {
       // 初次载入完成，平滑关闭全屏骨架同步状态
       appState.isSyncingPool = false;
       renderAll();
-      loadCustomApiProviders();
       isAppInitializing = false;
     }
   } catch (err) {
@@ -850,6 +844,7 @@ function renderConfigForm() {
   setCheckbox('custom-clean-ui', Boolean(custom.clean_ui || custom.hide_ide_buttons));
   setCheckbox('custom-clean-sidebar', custom.clean_sidebar_and_menu !== false);
   setCheckbox('custom-hide-feedback', Boolean(custom.hide_feedback_button));
+  setCheckbox('custom-hide-model-menu-footer', Boolean(custom.hide_model_menu_footer));
   setCheckbox('custom-start-maximized', Boolean(custom.start_maximized));
   setCheckbox('custom-prune-skills', custom.prune_guide_skills !== false);
 
@@ -1362,6 +1357,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.hide_ide_buttons = cfg.customization.clean_ui;
     cfg.customization.clean_sidebar_and_menu = getCheckbox('custom-clean-sidebar');
     cfg.customization.hide_feedback_button = getCheckbox('custom-hide-feedback');
+    cfg.customization.hide_model_menu_footer = getCheckbox('custom-hide-model-menu-footer');
     cfg.customization.start_maximized = getCheckbox('custom-start-maximized');
   }
 
@@ -1814,16 +1810,6 @@ function setupEvents() {
   const btnExportFull = document.getElementById('btn-export-backup-full');
   const btnImportBackup = document.getElementById('btn-import-backup');
   const inputImportBackup = document.getElementById('input-import-orbit-backup');
-
-  // 第三方模型 API 管理按钮
-  const btnAddCustomProv = document.getElementById('btn-add-custom-provider');
-  const btnSaveCustomProvs = document.getElementById('btn-save-custom-providers');
-  if (btnAddCustomProv) {
-    btnAddCustomProv.addEventListener('click', handleAddCustomProvider);
-  }
-  if (btnSaveCustomProvs) {
-    btnSaveCustomProvs.addEventListener('click', handleSaveCustomProviders);
-  }
 
   if (btnExportRedacted) {
     btnExportRedacted.addEventListener('click', () => handleExportOrbitBackup(false));
@@ -3900,287 +3886,4 @@ function renderMockData() {
   };
   renderAll();
   renderUsageDashboard();
-}
-
-// =========================================================================
-// 第三方模型 API（独立开发引擎）管理逻辑
-// =========================================================================
-let customProvidersState = [];
-
-async function loadCustomApiProviders() {
-  if (!window.pywebview || !window.pywebview.api || typeof window.pywebview.api.get_custom_api_providers !== 'function') {
-    return;
-  }
-  try {
-    const res = await window.pywebview.api.get_custom_api_providers();
-    if (res && res.success) {
-      customProvidersState = Array.isArray(res.providers) ? res.providers.map(p => ({ ...p, api_key: '' })) : [];
-      const sel = document.getElementById('custom-agent-approval-mode');
-      if (sel && res.command_approval_mode) {
-        sel.value = res.command_approval_mode === 'auto' ? 'auto' : 'ask';
-      }
-      const selThink = document.getElementById('custom-agent-thinking-effort');
-      if (selThink && res.thinking_effort) {
-        selThink.value = res.thinking_effort;
-      }
-      renderCustomApiProviders();
-    }
-  } catch (err) {
-    console.error('加载第三方 API 配置失败:', err);
-  }
-}
-
-function handleAddCustomProvider() {
-  customProvidersState = collectCustomProvidersFromDom();
-  customProvidersState.push({
-    id: 'prov_' + Math.random().toString(36).slice(2, 10),
-    name: '',
-    protocol: 'openai',
-    base_url: '',
-    api_key: '',
-    has_api_key: false,
-    api_key_masked: '',
-    models: [],
-    enabled: true,
-    proxy: ''
-  });
-  renderCustomApiProviders();
-}
-
-function collectCustomProvidersFromDom() {
-  const listEl = document.getElementById('custom-api-providers-list');
-  if (!listEl) return customProvidersState;
-  const cards = listEl.querySelectorAll('.custom-provider-item');
-  const out = [];
-  cards.forEach((card, idx) => {
-    const base = customProvidersState[idx] || {};
-    const name = (card.querySelector('.cp-name')?.value || '').trim();
-    const protocol = (card.querySelector('.cp-protocol')?.value || 'openai').trim();
-    const base_url = (card.querySelector('.cp-url')?.value || '').trim();
-    const api_key_in = (card.querySelector('.cp-key')?.value || '').trim();
-    const modelsRaw = (card.querySelector('.cp-models')?.value || '').trim();
-    const proxy = (card.querySelector('.cp-proxy')?.value || '').trim();
-    const enabled = Boolean(card.querySelector('.cp-enabled')?.checked);
-    const models = modelsRaw.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
-    out.push({
-      id: base.id || ('prov_' + Math.random().toString(36).slice(2, 10)),
-      name: name || '第三方 API',
-      protocol: protocol === 'anthropic' ? 'anthropic' : 'openai',
-      base_url,
-      api_key: api_key_in || (base.has_api_key ? '__KEEP__' : ''),
-      has_api_key: Boolean(api_key_in || base.has_api_key),
-      api_key_masked: base.api_key_masked || '',
-      models,
-      enabled,
-      proxy
-    });
-  });
-  return out;
-}
-
-function renderCustomApiProviders() {
-  const listEl = document.getElementById('custom-api-providers-list');
-  if (!listEl) return;
-  if (!customProvidersState.length) {
-    listEl.innerHTML = '<div style="font-size: 12.5px; color: var(--text-muted); padding: 12px; text-align: center; border: 1px dashed var(--border-color); border-radius: 8px;">暂未配置第三方 API 服务商，点击右上角「+ 添加服务商」开始接入（支持 OpenAI 兼容 / Anthropic 原生协议）</div>';
-    return;
-  }
-
-  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  listEl.innerHTML = customProvidersState.map((p, idx) => {
-    const modelsText = Array.isArray(p.models) ? p.models.join(', ') : String(p.models || '');
-    const keyPlaceholder = p.has_api_key
-      ? `已保存 (${p.api_key_masked || '***'})，留空保持不变`
-      : (p.protocol === 'anthropic' ? 'sk-ant-...' : 'sk-...');
-    return `
-      <div class="custom-provider-item" data-idx="${idx}" style="border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; background: var(--bg-card, transparent); display: flex; flex-direction: column; gap: 8px;">
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px;">
-            <label class="switch" style="transform: scale(0.88);">
-              <input type="checkbox" class="cp-enabled" ${p.enabled !== false ? 'checked' : ''}>
-              <span class="slider"></span>
-            </label>
-            <input type="text" class="input-clean cp-name" value="${esc(p.name)}" placeholder="服务商名称 (如 DeepSeek / Claude)" style="max-width: 170px;">
-            <select class="select-clean cp-protocol" style="max-width: 175px;">
-              <option value="openai" ${p.protocol !== 'anthropic' ? 'selected' : ''}>OpenAI 兼容协议</option>
-              <option value="anthropic" ${p.protocol === 'anthropic' ? 'selected' : ''}>Anthropic 原生协议</option>
-            </select>
-          </div>
-          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-            <button type="button" class="btn btn-secondary btn-sm cp-btn-fetch">获取模型</button>
-            <button type="button" class="btn btn-secondary btn-sm cp-btn-test">测试连接</button>
-            <button type="button" class="btn btn-secondary btn-sm cp-btn-del" style="color: #dc2626;">删除</button>
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <input type="text" class="input-clean cp-url" value="${esc(p.base_url)}" placeholder="Base URL (例如: https://api.deepseek.com/v1)">
-          <div style="display: flex; gap: 6px; align-items: center;">
-            <input type="password" class="input-clean cp-key" value="${esc(p.api_key && p.api_key !== '__KEEP__' ? p.api_key : '')}" placeholder="${esc(keyPlaceholder)}" autocomplete="new-password" style="flex: 1;">
-            <button type="button" class="btn btn-secondary btn-sm cp-btn-eye" style="padding: 4px 8px; flex-shrink: 0;" title="显示或隐藏 API Key">显示</button>
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <input type="text" class="input-clean cp-models" value="${esc(modelsText)}" placeholder="模型列表，逗号分隔（也可点上方「获取模型」自动拉取勾选）">
-          <input type="text" class="input-clean cp-proxy" value="${esc(p.proxy)}" placeholder="专属代理 (可选，如 http://127.0.0.1:10808，本机地址自动直连)">
-        </div>
-        <div class="cp-fetched-picker" style="display: none; border-top: 1px dashed var(--border-color); padding-top: 8px; margin-top: 2px;"></div>
-      </div>
-    `;
-  }).join('');
-
-  listEl.querySelectorAll('.custom-provider-item').forEach((card, idx) => {
-    const btnFetch = card.querySelector('.cp-btn-fetch');
-    const btnDel = card.querySelector('.cp-btn-del');
-    const btnTest = card.querySelector('.cp-btn-test');
-    const pickerEl = card.querySelector('.cp-fetched-picker');
-    const modelsInput = card.querySelector('.cp-models');
-
-    const parseCurrentModels = () =>
-      (modelsInput?.value || '').split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
-
-    const renderFetchedPicker = (fetchedModels, filterText = '') => {
-      if (!pickerEl) return;
-      const q = String(filterText || '').trim().toLowerCase();
-      const selectedSet = new Set(parseCurrentModels());
-      const filtered = q ? fetchedModels.filter(m => m.toLowerCase().includes(q)) : fetchedModels;
-      pickerEl.style.display = 'block';
-      pickerEl.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-          <input type="text" class="input-clean cp-picker-search" value="${esc(filterText)}" placeholder="搜索已获取的模型 (共 ${fetchedModels.length} 个，已选 ${selectedSet.size} 个)..." style="flex:1;min-width:180px;padding:4px 8px;font-size:12px;">
-          <div style="display:flex;gap:6px;">
-            <button type="button" class="btn btn-secondary btn-sm cp-pick-all">全选筛选</button>
-            <button type="button" class="btn btn-secondary btn-sm cp-pick-clear">清空</button>
-            <button type="button" class="btn btn-secondary btn-sm cp-pick-close">收起</button>
-          </div>
-        </div>
-        <div class="cp-picker-grid" style="display:flex;flex-wrap:wrap;gap:6px;max-height:170px;overflow-y:auto;padding:2px 0;">
-          ${filtered.slice(0, 150).map(m => {
-            const active = selectedSet.has(m);
-            return `<button type="button" class="cp-model-chip" data-mid="${esc(m)}" style="font-size:11.5px;padding:3px 9px;border-radius:999px;cursor:pointer;border:1px solid ${active ? '#10b981' : 'var(--border-color)'};background:${active ? 'rgba(16,185,129,0.14)' : 'transparent'};color:${active ? '#059669' : 'var(--text-secondary)'};">${active ? '✓ ' : '+ '}${esc(m)}</button>`;
-          }).join('')}
-          ${filtered.length > 150 ? `<div style="width:100%;font-size:11px;color:var(--text-muted);">仅展示前 150 个结果，请输入关键词缩小筛选范围</div>` : ''}
-        </div>
-      `;
-      const searchIn = pickerEl.querySelector('.cp-picker-search');
-      if (searchIn) {
-        searchIn.focus();
-        searchIn.setSelectionRange(searchIn.value.length, searchIn.value.length);
-        searchIn.addEventListener('input', () => renderFetchedPicker(fetchedModels, searchIn.value));
-      }
-      pickerEl.querySelectorAll('.cp-model-chip').forEach(chip => {
-        chip.addEventListener('click', () => {
-          const mid = chip.getAttribute('data-mid');
-          const cur = parseCurrentModels();
-          const pos = cur.indexOf(mid);
-          if (pos >= 0) cur.splice(pos, 1);
-          else cur.push(mid);
-          if (modelsInput) modelsInput.value = cur.join(', ');
-          renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
-        });
-      });
-      pickerEl.querySelector('.cp-pick-all')?.addEventListener('click', () => {
-        const cur = new Set(parseCurrentModels());
-        filtered.slice(0, 50).forEach(m => cur.add(m));
-        if (modelsInput) modelsInput.value = Array.from(cur).join(', ');
-        renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
-      });
-      pickerEl.querySelector('.cp-pick-clear')?.addEventListener('click', () => {
-        if (modelsInput) modelsInput.value = '';
-        renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
-      });
-      pickerEl.querySelector('.cp-pick-close')?.addEventListener('click', () => {
-        pickerEl.style.display = 'none';
-      });
-    };
-
-    if (btnFetch) {
-      btnFetch.addEventListener('click', async () => {
-        if (!window.pywebview?.api?.fetch_custom_api_models) return;
-        const snapshot = collectCustomProvidersFromDom();
-        customProvidersState = snapshot;
-        const item = snapshot[idx];
-        if (!item) return;
-        const origTxt = btnFetch.textContent;
-        btnFetch.disabled = true;
-        btnFetch.textContent = '拉取中...';
-        try {
-          const res = await window.pywebview.api.fetch_custom_api_models(item);
-          if (res && res.success && Array.isArray(res.models) && res.models.length) {
-            showToast(res.message || `已获取 ${res.models.length} 个模型`, 'success');
-            renderFetchedPicker(res.models, '');
-          } else {
-            showToast((res && res.message) || '未能获取到模型列表', 'error');
-          }
-        } catch (err) {
-          showToast('获取模型列表异常: ' + err, 'error');
-        } finally {
-          btnFetch.disabled = false;
-          btnFetch.textContent = origTxt;
-        }
-      });
-    }
-    const btnEye = card.querySelector('.cp-btn-eye');
-    const keyInput = card.querySelector('.cp-key');
-    if (btnEye && keyInput) {
-      btnEye.addEventListener('click', () => {
-        const show = keyInput.type === 'password';
-        keyInput.type = show ? 'text' : 'password';
-        btnEye.textContent = show ? '隐藏' : '显示';
-      });
-    }
-    if (btnDel) {
-      btnDel.addEventListener('click', () => {
-        const provName = (card.querySelector('.cp-name')?.value || '').trim() || '该第三方服务商';
-        if (!confirm(`确定删除服务商「${provName}」吗？（删除后需点击右上角「保存配置」生效）`)) return;
-        customProvidersState = collectCustomProvidersFromDom();
-        customProvidersState.splice(idx, 1);
-        renderCustomApiProviders();
-      });
-    }
-    if (btnTest) {
-      btnTest.addEventListener('click', async () => {
-        const snapshot = collectCustomProvidersFromDom();
-        customProvidersState = snapshot;
-        const item = snapshot[idx];
-        if (!item) return;
-        const origTxt = btnTest.textContent;
-        btnTest.disabled = true;
-        btnTest.textContent = '测试中...';
-        try {
-          const res = await window.pywebview.api.test_custom_api_provider(item);
-          if (res && res.success) {
-            showToast(res.message || '连接测试成功', 'success');
-          } else {
-            showToast((res && res.message) || '连接测试失败', 'error');
-          }
-        } catch (err) {
-          showToast('测试请求异常: ' + err, 'error');
-        } finally {
-          btnTest.disabled = false;
-          btnTest.textContent = origTxt;
-        }
-      });
-    }
-  });
-}
-
-async function handleSaveCustomProviders() {
-  if (!window.pywebview || !window.pywebview.api || typeof window.pywebview.api.save_custom_api_providers !== 'function') {
-    return;
-  }
-  const list = collectCustomProvidersFromDom();
-  const mode = (document.getElementById('custom-agent-approval-mode')?.value || 'ask') === 'auto' ? 'auto' : 'ask';
-  const effort = document.getElementById('custom-agent-thinking-effort')?.value || 'auto';
-  try {
-    const res = await window.pywebview.api.save_custom_api_providers(list, mode, effort);
-    if (res && res.success) {
-      customProvidersState = Array.isArray(res.providers) ? res.providers.map(p => ({ ...p, api_key: '' })) : [];
-      renderCustomApiProviders();
-      showToast(res.message || '已保存第三方模型 API 配置', 'success');
-    } else {
-      showToast((res && res.message) || '保存失败', 'error');
-    }
-  } catch (err) {
-    showToast('保存第三方 API 配置异常: ' + err, 'error');
-  }
 }

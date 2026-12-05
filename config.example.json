@@ -18,6 +18,7 @@
     "clean_ui": false,
     "clean_sidebar_and_menu": true,
     "hide_feedback_button": false,
+    "hide_model_menu_footer": false,
     "opt_gpu": false,
     "opt_max_heap": false,
     "opt_nosleep": false,

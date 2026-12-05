@@ -184,6 +184,7 @@ class LocalizationEngine {
             clean_ui: false,
             clean_sidebar_and_menu: true,
             hide_feedback_button: false,
+            hide_model_menu_footer: false,
             compact_ui_mode: false,
             opt_gpu: false,
             opt_max_heap: false,

@@ -160,15 +160,8 @@ class OrbitApi:
     def save_and_apply(self, new_cfg: dict) -> dict:
         """保存配置并实时生效 (支持正在运行中的客户端秒级动态生效代理与补丁)"""
         try:
-            import copy
             cfg = load_config()
-            safe_in = copy.deepcopy(new_cfg) if isinstance(new_cfg, dict) else {}
-            # 第三方 API 服务商配置由 save_custom_api_providers 专属维护，避免其他开关自动保存时用旧内存快照覆盖已保存的服务商与密钥
-            if isinstance(safe_in.get("customization"), dict):
-                safe_in["customization"].pop("custom_api_providers", None)
-                safe_in["customization"].pop("custom_agent_command_approval", None)
-                safe_in["customization"].pop("custom_agent_thinking_effort", None)
-            deep_merge(cfg, safe_in)
+            deep_merge(cfg, new_cfg)
 
             # 自动维护并规范化代理地址（兼容误贴协议头、IPv6 及协议别名）
             custom = cfg.get("customization", {})
@@ -287,15 +280,8 @@ class OrbitApi:
     def save_and_restart(self, new_cfg: dict) -> dict:
         """保存「性能汉化」各项设定，并应用生效 (若检测到任务运行中则免重启热注入，绝不掉线)"""
         try:
-            import copy
             cfg = load_config()
-            safe_in = copy.deepcopy(new_cfg) if isinstance(new_cfg, dict) else {}
-            # 第三方 API 服务商配置由 save_custom_api_providers 专属维护，避免其他开关自动保存时用旧内存快照覆盖已保存的服务商与密钥
-            if isinstance(safe_in.get("customization"), dict):
-                safe_in["customization"].pop("custom_api_providers", None)
-                safe_in["customization"].pop("custom_agent_command_approval", None)
-                safe_in["customization"].pop("custom_agent_thinking_effort", None)
-            deep_merge(cfg, safe_in)
+            deep_merge(cfg, new_cfg)
 
             custom = cfg.get("customization", {})
             if isinstance(custom, dict):
@@ -574,10 +560,6 @@ class OrbitApi:
                 cust = cfg.get("customization", {})
                 if isinstance(cust, dict) and cust.get("remote_access_password"):
                     cust["remote_access_password"] = "__REDACTED__"
-                if isinstance(cust, dict) and isinstance(cust.get("custom_api_providers"), list):
-                    for prov in cust["custom_api_providers"]:
-                        if isinstance(prov, dict) and prov.get("api_key"):
-                            prov["api_key"] = "__REDACTED__"
                 ch = cfg.get("channels", {})
                 tg = ch.get("telegram", {})
                 if isinstance(tg, dict) and tg.get("bot_token"):
@@ -634,17 +616,6 @@ class OrbitApi:
                 in_cust = clean_in.get("customization", {})
                 if isinstance(in_cust, dict) and in_cust.get("remote_access_password") == "__REDACTED__":
                     in_cust.pop("remote_access_password", None)
-                current_cfg = load_config()
-                if isinstance(in_cust, dict) and isinstance(in_cust.get("custom_api_providers"), list):
-                    existing_provs = {
-                        str(p.get("id") or ""): p
-                        for p in (current_cfg.get("customization", {}).get("custom_api_providers") or [])
-                        if isinstance(p, dict) and p.get("id")
-                    }
-                    for prov in in_cust["custom_api_providers"]:
-                        if isinstance(prov, dict) and prov.get("api_key") == "__REDACTED__":
-                            old_p = existing_provs.get(str(prov.get("id") or ""))
-                            prov["api_key"] = old_p.get("api_key", "") if old_p else ""
                 in_ch = clean_in.get("channels", {})
                 if isinstance(in_ch, dict):
                     tg = in_ch.get("telegram", {})
@@ -658,6 +629,7 @@ class OrbitApi:
                             if item.get("webhook") == "__REDACTED__":
                                 item.pop("webhook", None)
 
+                current_cfg = load_config()
                 deep_merge(current_cfg, clean_in)
                 save_config(current_cfg)
                 restored_parts.append("核心配置")
@@ -1593,48 +1565,6 @@ class OrbitApi:
         try:
             webbrowser.open(url)
             return {"success": True}
-        except Exception as e:
-            return {"success": False, "message": str(e)}
-
-    def get_custom_api_providers(self) -> dict:
-        """获取脱敏后的第三方模型 API 服务商列表与默认命令审批/思考策略"""
-        try:
-            from core.custom_agent import CustomAgentManager
-            return {
-                "success": True,
-                "providers": CustomAgentManager.get_providers(include_secrets=False),
-                "models": CustomAgentManager.list_enabled_models(),
-                "command_approval_mode": CustomAgentManager.get_default_approval_mode(),
-                "thinking_effort": CustomAgentManager.get_default_thinking_effort(),
-            }
-        except Exception as e:
-            return {"success": False, "message": str(e), "providers": [], "models": []}
-
-    def save_custom_api_providers(self, providers: list, command_approval_mode: str = "ask", thinking_effort: str = "auto") -> dict:
-        """保存第三方模型 API 配置（与 Google 反重力账号物理隔离）"""
-        try:
-            from core.custom_agent import CustomAgentManager
-            return CustomAgentManager.save_providers(
-                providers,
-                command_approval_mode=command_approval_mode,
-                thinking_effort=thinking_effort,
-            )
-        except Exception as e:
-            return {"success": False, "message": str(e)}
-
-    def fetch_custom_api_models(self, provider_payload: dict) -> dict:
-        """向第三方 API 服务商自动拉取可用模型列表（仅请求所填 Base URL）"""
-        try:
-            from core.custom_agent import CustomAgentManager
-            return CustomAgentManager.fetch_provider_models(provider_payload)
-        except Exception as e:
-            return {"success": False, "message": str(e), "models": []}
-
-    def test_custom_api_provider(self, provider_payload: dict) -> dict:
-        """测试第三方 API 服务商连通性（仅请求所填 Base URL）"""
-        try:
-            from core.custom_agent import CustomAgentManager
-            return CustomAgentManager.test_provider(provider_payload)
         except Exception as e:
             return {"success": False, "message": str(e)}
 

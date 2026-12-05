@@ -24,9 +24,6 @@
     archivedLoaded: false,
     projects: [],
     models: [],
-    customModels: [],
-    customApprovalMode: 'ask',
-    customThinkingEffort: (function () { try { return localStorage.getItem('orbit_custom_thinking_v1') || 'auto'; } catch (_) { return 'auto'; } })(),
     promptTemplates: [],
     slashFiltered: [],
     slashActiveIdx: 0,
@@ -576,30 +573,13 @@
     }
   }
 
-  function isCustomModel(mid) {
-    return String(mid || '').startsWith('custom::');
-  }
-  function isCustomConv(cid) {
-    return String(cid || '').startsWith('custom_');
-  }
-
-  function getThinkingEffortShortLabel(eff) {
-    const map = { auto: '默认', off: '关', low: '低', medium: '中', high: '高' };
-    return map[eff] || '默认';
-  }
-
-  // 自定义模型下拉渲染（分区展示：反重力原生模型 + Orbit 第三方独立引擎模型 + 思考程度快捷档位）
+  // 自定义模型下拉渲染
   function renderModelDropdown() {
     const menu = $('model-dropdown-menu');
     const lbl = $('model-dropdown-label');
-    if (lbl) {
-      const baseLbl = state.selectedModelLabel || '选择模型';
-      lbl.textContent = isCustomModel(state.selectedModel) && state.customThinkingEffort && state.customThinkingEffort !== 'auto'
-        ? `${baseLbl} · 思考:${getThinkingEffortShortLabel(state.customThinkingEffort)}`
-        : baseLbl;
-    }
+    if (lbl) lbl.textContent = state.selectedModelLabel || '选择模型';
     if (!menu) return;
-    let html = state.models.map(m => {
+    menu.innerHTML = state.models.map(m => {
       const sel = m.id === state.selectedModel;
       return `
         <button type="button" class="dropdown-item ${sel ? 'selected' : ''}" data-model-id="${esc(m.id)}">
@@ -608,85 +588,15 @@
         </button>
       `;
     }).join('');
-    if (Array.isArray(state.customModels) && state.customModels.length > 0) {
-      const curEff = state.customThinkingEffort || 'auto';
-      const levels = [
-        ['auto', '默认'],
-        ['off', '关'],
-        ['low', '低'],
-        ['medium', '中'],
-        ['high', '高'],
-      ];
-      html += `<div class="dropdown-group-label" style="padding:6px 10px 4px;font-size:11px;color:var(--text-muted);border-top:1px solid var(--border);margin-top:4px;">第三方模型 (独立引擎 · 零Google凭证)</div>`;
-      html += `<div class="dropdown-thinking-bar" style="display:flex;align-items:center;gap:4px;padding:3px 10px 7px;font-size:11px;color:var(--text-muted);">
-        <span style="flex-shrink:0;">思考:</span>
-        ${levels.map(([k, lb]) => {
-          const act = curEff === k;
-          return `<button type="button" class="custom-think-pill" data-think="${k}" style="flex:1;padding:2px 5px;border-radius:6px;font-size:11px;cursor:pointer;border:1px solid ${act ? '#10b981' : 'var(--border)'};background:${act ? 'rgba(16,185,129,0.16)' : 'transparent'};color:${act ? '#10b981' : 'var(--text-secondary)'};font-weight:${act ? '600' : '400'};">${lb}</button>`;
-        }).join('')}
-      </div>`;
-      html += state.customModels.map(m => {
-        const sel = m.id === state.selectedModel;
-        return `
-          <button type="button" class="dropdown-item ${sel ? 'selected' : ''}" data-model-id="${esc(m.id)}">
-            <span>${esc(m.display_label || m.label)} <small style="opacity:.65;">[${esc(m.protocol_tag || 'API')}]</small></span>
-            ${sel ? '<span class="dropdown-check">✓</span>' : ''}
-          </button>
-        `;
-      }).join('');
-    }
-    menu.innerHTML = html;
-    menu.querySelectorAll('.custom-think-pill').forEach(pBtn => {
-      pBtn.addEventListener('click', async (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const eff = pBtn.getAttribute('data-think') || 'auto';
-        state.customThinkingEffort = eff;
-        try { localStorage.setItem('orbit_custom_thinking_v1', eff); } catch (_) {}
-        renderModelDropdown();
-        if (isCustomConv(state.activeConvId)) {
-          try {
-            await api('/api/remote/custom/settings', {
-              method: 'POST',
-              body: JSON.stringify({ conv_id: state.activeConvId, thinking_effort: eff }),
-            });
-          } catch (_) {}
-        }
-        toast(`第三方模型思考程度：${getThinkingEffortShortLabel(eff)}`);
-      });
-    });
     menu.querySelectorAll('.dropdown-item').forEach(btn => {
       btn.addEventListener('click', async () => {
         const mid = btn.getAttribute('data-model-id');
-        if (isCustomModel(mid)) {
-          const foundC = (state.customModels || []).find(x => x.id === mid);
-          state.selectedModel = mid;
-          state.selectedModelLabel = foundC ? (foundC.display_label || foundC.label) : mid;
-          try { localStorage.setItem(MODEL_KEY, state.selectedModel || ''); } catch (_) {}
-          renderModelDropdown();
-          closeAllDropdowns();
-          if (isCustomConv(state.activeConvId)) {
-            try {
-              await api('/api/remote/custom/settings', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: state.activeConvId, model_id: mid }),
-              });
-            } catch (_) {}
-          } else if (state.activeConvId && !state.isNewChatMode) {
-            enterNewChatMode();
-          }
-          toast(`已切换至第三方独立模型：${state.selectedModelLabel}`);
-          return;
-        }
         const found = state.models.find(x => x.id === mid);
         state.selectedModel = mid;
         state.selectedModelLabel = found ? found.label : mid;
         try { localStorage.setItem(MODEL_KEY, state.selectedModel || ''); } catch (_) {}
         renderModelDropdown();
         closeAllDropdowns();
-        if (isCustomConv(state.activeConvId)) {
-          enterNewChatMode();
-        }
         try {
           const res = await api('/api/remote/switch_model', {
             method: 'POST',
@@ -728,21 +638,15 @@
       const res = await api('/api/remote/models');
       if (!res || !res.success || !Array.isArray(res.models)) return;
       state.models = res.models;
-      state.customModels = Array.isArray(res.custom_models) ? res.custom_models : [];
-      state.customApprovalMode = res.command_approval_mode || 'ask';
-      if (!state.customThinkingEffort && res.thinking_effort) {
-        state.customThinkingEffort = res.thinking_effort;
-      }
-      const allModels = [...state.models, ...state.customModels];
-      const preferred = (state.selectedModel && allModels.some(m => m.id === state.selectedModel))
+      const preferred = (state.selectedModel && state.models.some(m => m.id === state.selectedModel))
         ? state.selectedModel
         : (res.default_model_id && state.models.some(m => m.id === res.default_model_id)
           ? res.default_model_id
           : (state.models[0] ? state.models[0].id : ''));
       if (preferred) {
         state.selectedModel = preferred;
-        const found = allModels.find(m => m.id === preferred);
-        state.selectedModelLabel = found ? (found.display_label || found.label) : preferred;
+        const found = state.models.find(m => m.id === preferred);
+        state.selectedModelLabel = found ? found.label : preferred;
       }
       renderModelDropdown();
     } catch (_) {}
@@ -857,25 +761,7 @@
       const reqStartedAt = Date.now();
       const res = await api('/api/remote/conversations');
       if (!res || !res.success) return;
-      const nativeConvs = res.conversations || [];
-      let customConvs = [];
-      try {
-        const cRes = await api('/api/remote/custom/sessions');
-        if (cRes && cRes.success && Array.isArray(cRes.sessions)) {
-          customConvs = cRes.sessions.map(s => ({
-            id: s.id,
-            title: s.title || '第三方模型任务',
-            project_name: `第三方模型 · ${s.workspace_name || '通用对话'}`,
-            is_running: Boolean(s.is_running),
-            mtime: Math.floor(Number(s.updated_at || 0)),
-            is_custom: true,
-            model_id: s.model_id || '',
-            model_label: s.model_label || '',
-            workspace_path: s.workspace_path || '',
-          }));
-        }
-      } catch (_) {}
-      state.conversations = [...customConvs, ...nativeConvs];
+      state.conversations = res.conversations || [];
 
       // 1. 合并服务端跨端已读时间戳，并在每次新打开远程页时自动基线标已读所有当前非运行中的存量对话
       if (res.read_mtimes && typeof res.read_mtimes === 'object') {
@@ -1545,18 +1431,6 @@
     syncComposerButtons(state.isRunning);
 
     markConvRead(conv.id, conv.mtime);
-    if (isCustomConv(conv.id)) {
-      if (conv.model_id) {
-        state.selectedModel = conv.model_id;
-        const foundC = (state.customModels || []).find(x => x.id === conv.model_id);
-        state.selectedModelLabel = foundC ? (foundC.display_label || foundC.label) : (conv.model_label || conv.model_id);
-        renderModelDropdown();
-      }
-    } else if (isCustomModel(state.selectedModel) && state.models.length) {
-      state.selectedModel = state.models[0].id;
-      state.selectedModelLabel = state.models[0].label;
-      renderModelDropdown();
-    }
     $('active-conv-title').textContent = conv.title;
     const projWrap = $('project-dropdown');
     if (projWrap) projWrap.style.display = 'none';
@@ -1585,88 +1459,6 @@
   }
 
   async function fetchMessages(convId, mode = 'incremental') {
-    if (isCustomConv(convId)) {
-      try {
-        const afterStep = mode === 'incremental' ? state.maxStep : -1;
-        const res = await api(`/api/remote/custom/messages?conv_id=${encodeURIComponent(convId)}&after_step=${afterStep}`);
-        if (!res || !res.success || state.isNewChatMode || convId !== state.activeConvId) return;
-        const pane = $('messages-pane');
-        const inner = $('messages-inner');
-        const atBottom = (pane.scrollHeight - pane.scrollTop - pane.clientHeight) < 90;
-        const incoming = (res.messages || []).map(m => ({
-          step: m.step_index,
-          role: m.role === 'tool' ? 'assistant' : m.role,
-          text: m.role === 'tool'
-            ? `**🔧 工具调用：\`${m.tool_name || 'tool'}\`**\n\`\`\`\n${String(m.text || '').slice(0, 1800)}\n\`\`\``
-            : (m.reasoning ? `> 💭 思考过程：\n> ${String(m.reasoning).replace(/\n/g, '\n> ')}\n\n${m.text || ''}` : (m.text || '')),
-        }));
-        if (mode === 'reset') {
-          inner.innerHTML = '';
-          state.loadedMessages = incoming;
-          if (!incoming.length && !res.is_running) {
-            inner.innerHTML = '<div class="empty-hint">暂无消息</div>';
-          } else {
-            incoming.forEach(m => inner.appendChild(createMessageNode(m)));
-          }
-        } else if (incoming.length) {
-          const emptyEl = inner.querySelector('.empty-hint');
-          if (emptyEl) emptyEl.remove();
-          incoming.forEach(m => {
-            if (!state.loadedMessages.some(x => x.step === m.step)) {
-              state.loadedMessages.push(m);
-              inner.appendChild(createMessageNode(m));
-            }
-          });
-        }
-        if (typeof res.max_step === 'number' && res.max_step > state.maxStep) {
-          state.maxStep = res.max_step;
-        }
-        state.isRunning = Boolean(res.is_running);
-        const oldDraft = document.getElementById('custom-remote-stream-draft');
-        if (oldDraft) oldDraft.remove();
-        if (res.streaming_draft && (res.streaming_draft.text || res.streaming_draft.reasoning)) {
-          const dr = res.streaming_draft;
-          const draftText = dr.reasoning
-            ? `> 💭 实时思考中...\n> ${String(dr.reasoning).replace(/\n/g, '\n> ')}\n\n${dr.text || ''}`
-            : (dr.text || '');
-          const dNode = createMessageNode({ step: 999999, role: 'assistant', text: draftText });
-          dNode.id = 'custom-remote-stream-draft';
-          inner.appendChild(dNode);
-        }
-        const oldAp = document.getElementById('custom-remote-approval-card');
-        if (oldAp) oldAp.remove();
-        if (res.pending_approval) {
-          const ap = res.pending_approval;
-          const card = document.createElement('div');
-          card.id = 'custom-remote-approval-card';
-          card.style.cssText = 'border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);border-radius:12px;padding:12px 14px;margin:8px 0;';
-          card.innerHTML = `
-            <div style="font-weight:600;color:#b45309;font-size:13px;margin-bottom:6px;">⚠ 第三方模型请求执行终端命令</div>
-            <pre style="margin:0 0 10px;padding:8px;border-radius:6px;background:var(--bg-card);font-size:12px;overflow-x:auto;">${esc(ap.command || '')}</pre>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn-primary-sm" data-dec="approve" style="padding:5px 11px;border-radius:7px;cursor:pointer;">批准执行</button>
-              <button type="button" class="btn-ghost-sm" data-dec="approve_all" style="padding:5px 11px;border-radius:7px;cursor:pointer;">本会话自动放行</button>
-              <button type="button" class="btn-ghost-sm" data-dec="reject" style="padding:5px 11px;border-radius:7px;color:#dc2626;cursor:pointer;">拒绝</button>
-            </div>
-          `;
-          card.querySelectorAll('button[data-dec]').forEach(b => {
-            b.addEventListener('click', async () => {
-              const dec = b.getAttribute('data-dec');
-              await api('/api/remote/custom/approve', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: convId, approval_id: ap.id, decision: dec }),
-              });
-              toast(dec === 'reject' ? '已拒绝执行命令' : '已批准执行命令');
-              setTimeout(() => fetchMessages(convId, 'incremental'), 400);
-            });
-          });
-          inner.appendChild(card);
-        }
-        updateRunningIndicator(state.isRunning, res.pending_approval ? '等待您审批终端命令...' : '第三方模型执行中...');
-        if (atBottom || mode === 'reset') pane.scrollTop = pane.scrollHeight;
-      } catch (_) {}
-      return;
-    }
     try {
       let url = `/api/remote/messages?conv_id=${encodeURIComponent(convId)}&limit=24`;
       if (mode === 'incremental') {
@@ -1852,51 +1644,6 @@
     const atts = [...state.pendingAttachments];
 
     try {
-      // 独立第三方模型链路：完全走 /api/remote/custom/send，绝不触碰反重力原生接口
-      if (isCustomModel(state.selectedModel) || isCustomConv(state.activeConvId)) {
-        const useConvId = isCustomConv(state.activeConvId) && !state.isNewChatMode ? state.activeConvId : '';
-        const projObj = (state.projects || []).find(p => p.id === state.selectedProjectId || p.name === state.selectedProjectName);
-        const wsPath = (projObj && projObj.path) ? projObj.path : '';
-        const res = await api('/api/remote/custom/send', {
-          method: 'POST',
-          body: JSON.stringify({
-            text,
-            conv_id: useConvId,
-            model_id: isCustomModel(state.selectedModel) ? state.selectedModel : '',
-            workspace_path: wsPath,
-            command_approval_mode: state.customApprovalMode || 'ask',
-            thinking_effort: state.customThinkingEffort || 'auto',
-          }),
-        });
-        if (res && res.success && res.conv_id) {
-          saveDraft('');
-          input.value = '';
-          autoResizeComposer();
-          state.pendingAttachments = [];
-          renderAttachments();
-          toast(useConvId ? '已发送至第三方模型' : '已发起第三方模型新对话');
-          if (!useConvId) {
-            await refreshConversations(false);
-            const created = state.conversations.find(c => c.id === res.conv_id) || {
-              id: res.conv_id,
-              title: text.slice(0, 36),
-              project_name: `第三方模型 · ${state.selectedProjectName || '通用对话'}`,
-              is_running: true,
-              mtime: Math.floor(Date.now() / 1000),
-              is_custom: true,
-            };
-            selectConversation(created);
-          } else {
-            state.isRunning = true;
-            updateRunningIndicator(true, '第三方模型执行中...');
-            setTimeout(() => fetchMessages(res.conv_id, 'incremental'), 500);
-          }
-        } else {
-          toast((res && res.message) || '第三方模型发送失败', 'err');
-        }
-        return;
-      }
-
       if (state.isNewChatMode || !state.activeConvId) {
         const res = await api('/api/remote/new_chat', {
           method: 'POST',
@@ -1966,17 +1713,6 @@
 
   async function triggerStop() {
     try {
-      if (isCustomConv(state.activeConvId)) {
-        const res = await api('/api/remote/custom/stop', {
-          method: 'POST',
-          body: JSON.stringify({ conv_id: state.activeConvId }),
-        });
-        toast((res && res.message) || '已停止第三方模型任务');
-        setTimeout(() => {
-          if (state.activeConvId) fetchMessages(state.activeConvId, 'incremental');
-        }, 500);
-        return;
-      }
       const res = await api('/api/remote/action', {
         method: 'POST',
         body: JSON.stringify({ action: 'stop', conv_id: state.activeConvId }),
@@ -2194,15 +1930,10 @@
         if (act === 'rename') {
           const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
           if (!newTitle || !newTitle.trim()) return;
-          const res = isCustomConv(cid)
-            ? await api('/api/remote/custom/settings', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: cid, title: newTitle.trim() }),
-              })
-            : await api('/api/remote/update_conversation', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: cid, title: newTitle.trim() }),
-              });
+          const res = await api('/api/remote/update_conversation', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: cid, title: newTitle.trim() }),
+          });
           toast((res && res.message) || '已重命名', res && res.success ? 'ok' : 'err');
           if (res && res.success && cid === state.activeConvId) {
             $('active-conv-title').textContent = newTitle.trim();
@@ -2210,10 +1941,6 @@
           refreshConversations(false);
           if (state.archivedLoaded) loadArchivedConversations();
         } else if (act === 'archive') {
-          if (isCustomConv(cid)) {
-            toast('第三方独立会话不支持归档，可直接删除', 'info');
-            return;
-          }
           const isCurrentlyArchived = btn.dataset.isArchived === '1';
           const res = await api('/api/remote/update_conversation', {
             method: 'POST',
@@ -2228,15 +1955,10 @@
           if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
         } else if (act === 'delete') {
           if (!confirm(`确定要永久删除对话「${found ? found.title : cid}」吗？此操作不可恢复。`)) return;
-          const res = isCustomConv(cid)
-            ? await api('/api/remote/custom/delete', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: cid }),
-              })
-            : await api('/api/remote/delete_conversation', {
-                method: 'POST',
-                body: JSON.stringify({ conv_id: cid }),
-              });
+          const res = await api('/api/remote/delete_conversation', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: cid }),
+          });
           toast((res && res.message) || '已删除', res && res.success ? 'ok' : 'err');
           if (cid === state.activeConvId) {
             state.activeConvId = '';

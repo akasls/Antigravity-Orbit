@@ -120,6 +120,7 @@ DEFAULT_CONFIG = {
         "clean_ui": False,              # 净化界面多余横幅
         "clean_sidebar_and_menu": True, # 极简顶栏与侧栏 (隐藏菜单与多余图标，专注项目与对话列表，设置移至左上角)
         "hide_feedback_button": False,  # 隐藏设置弹窗与侧边栏底部的 Give Feedback / 提供反馈 按钮
+        "hide_model_menu_footer": False, # 隐藏模型下拉菜单底部的 View Usage 与套餐升级推广栏
         "opt_gpu": False,
         "opt_max_heap": False,
         "opt_nosleep": False,
@@ -148,9 +149,6 @@ DEFAULT_CONFIG = {
         "remote_allow_lan": False,           # 允许同局域网 / Tailscale 设备直接访问 (监听 0.0.0.0)
         "remote_tunnel_enabled": False,      # 记住公网隧道开启状态，服务重启后自动恢复公网链接
         "remote_custom_public_url": "",      # 可选：自定义固定公网访问地址（如自有域名反代 / Tailscale Funnel）
-        "custom_api_providers": [],          # 独立第三方 API 模型提供商列表（仅直连第三方 Base URL，与 Google 账号完全物理隔离）
-        "custom_agent_command_approval": "ask", # 第三方模型执行终端命令默认策略：ask(先审批) / auto(自动放行)
-        "custom_agent_thinking_effort": "auto", # 第三方模型默认思考程度：auto / off / low / medium / high
         "auto_switch_on_low_quota": True,    # 低额度自动热切换账号 (额度低于阈值时自动免重启切换至健康账号)
         "low_quota_threshold_pct": 10,       # 触发自动切号的 5h 剩余额度百分比阈值 (默认 10%)
         "auto_switch_cooldown_sec": 60,      # 自动切号保护冷却 (秒，默认 60 秒，防止死循环切换)

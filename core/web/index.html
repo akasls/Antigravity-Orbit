@@ -83,14 +83,6 @@
           <span>远程控制</span>
         </div>
 
-        <!-- 5c. 第三方 API -->
-        <div class="nav-item" data-tab="custom_api">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>
-          </svg>
-          <span>第三方 API</span>
-        </div>
-
         <!-- 6. 系统设置 -->
         <div class="nav-item" data-tab="settings">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -471,6 +463,19 @@
               <div class="row-ctrl">
                 <label class="switch">
                   <input type="checkbox" id="custom-hide-feedback">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">隐藏模型下拉菜单「View Usage」与套餐升级栏</div>
+                <div class="row-desc">精简模型选择弹窗底部的 View Usage 以及 Google AI Pro / Upgrade to AI Ultra 升级推广组件</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="custom-hide-model-menu-footer">
                   <span class="slider"></span>
                 </label>
               </div>
@@ -1200,72 +1205,6 @@
           </div>
         </div>
       </section>
-
-      <!-- ======================================================== -->
-      <!-- 5c. 第三方 API (Independent Third-Party Model Engine) -->
-      <!-- ======================================================== -->
-      <section class="tab-pane" id="tab-custom_api">
-        <div class="pane-header">
-          <div class="pane-header-left">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <h1 class="pane-title">第三方 API</h1>
-              <span class="badge-realtime">零 Google 凭证隔离</span>
-            </div>
-            <div class="pane-desc">接入 OpenAI 兼容或 Anthropic 原生模型，与反重力原生模型物理隔离并行开发</div>
-          </div>
-          <div class="pane-header-actions" style="display: flex; gap: 8px;">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-provider">+ 添加服务商</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-save-custom-providers">保存配置</button>
-          </div>
-        </div>
-
-        <div class="card" id="custom-api-providers-card">
-          <div class="card-header">
-            <div class="card-title">安全策略与服务商管理</div>
-          </div>
-          <div class="card-body">
-            <div style="padding: 10px 12px; border-radius: 8px; background: var(--bg-soft, rgba(127,127,127,0.08)); font-size: 12px; color: var(--text-secondary); line-height: 1.55; margin-bottom: 12px;">
-              <strong>物理隔离保障：</strong>第三方模型运行在 Orbit 独立引擎中，<strong>绝不接触或发送任何 Google / 反重力凭证</strong>，也不改动反重力核心协议与自带模型。配置并启用后，可在反重力模型下拉框及 <code>/remote</code> 网页端直接切换使用，文件读写严格锁定在当前项目目录内。
-            </div>
-
-            <div class="setting-row" style="padding-top: 4px;">
-              <div class="row-info">
-                <div class="row-title">终端命令执行审批策略</div>
-                <div class="row-desc">第三方模型调用 <code>run_command</code> 在项目目录执行终端命令时的默认权限（会话内可随时切换）</div>
-              </div>
-              <div class="row-ctrl">
-                <select class="select-clean" id="custom-agent-approval-mode" style="min-width: 190px;">
-                  <option value="ask">先弹出审批确认（推荐）</option>
-                  <option value="auto">自动放行执行</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">默认模型思考程度</div>
-                <div class="row-desc">向支持的推理模型透传 <code>reasoning_effort</code>（OpenAI）或 <code>thinking.budget_tokens</code>（Anthropic），不支持的模型会自动降级兼容</div>
-              </div>
-              <div class="row-ctrl">
-                <select class="select-clean" id="custom-agent-thinking-effort" style="min-width: 190px;">
-                  <option value="auto">默认（由模型决定）</option>
-                  <option value="off">关闭思考</option>
-                  <option value="low">低（快速推理）</option>
-                  <option value="medium">中（均衡推理）</option>
-                  <option value="high">高（深度推理）</option>
-                </select>
-              </div>
-            </div>
-
-            <div id="custom-api-providers-list" style="display: flex; flex-direction: column; gap: 10px; margin-top: 12px;">
-              <div style="font-size: 12.5px; color: var(--text-muted); padding: 12px; text-align: center; border: 1px dashed var(--border-color); border-radius: 8px;">
-                暂未配置第三方 API 服务商，点击右上角「+ 添加服务商」开始接入（支持 OpenAI 兼容 / Anthropic 原生协议）
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
 
       <!-- ======================================================== -->
       <!-- 6. 系统设置 (System Settings & About) -->
