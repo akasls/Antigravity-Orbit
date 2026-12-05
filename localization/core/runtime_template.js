@@ -1858,6 +1858,8 @@
         { id: 'rules_prompts', label: IS_TRADITIONAL ? '規則與提示詞' : '规则与提示词', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>' },
         { id: 'proxy', label: IS_TRADITIONAL ? '代理服務' : '代理服务', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/></svg>' },
         { id: 'healing_notify', label: IS_TRADITIONAL ? '任務重試/通知' : '任务重试/通知', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>' },
+        { id: 'remote_control', label: IS_TRADITIONAL ? '遠端控制' : '远程控制', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>' },
+        { id: 'custom_api', label: '第三方 API', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>' },
         { id: 'settings', label: IS_TRADITIONAL ? 'Orbit 設定' : 'Orbit 设置', icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>' },
     ];
 
@@ -2679,6 +2681,284 @@
     /**
      * 启动 MutationObserver 监听引擎
      */
+    // =========================================================================
+    // 独立第三方模型入口：原生模型下拉框纯 DOM 追加 + 中央画布无痕叠层
+    // 铁律：绝不修改/拦截反重力自带模型选择、绝不触碰 language_server 或 Google 凭证
+    // =========================================================================
+    const orbitCustomState = {
+        models: [],
+        lastFetchAt: 0,
+        fetching: false,
+        overlayOpen: false,
+        activeModelId: '',
+        thinkingEffort: (function () {
+            try { return localStorage.getItem('orbit_custom_thinking_effort') || 'auto'; } catch (_) { return 'auto'; }
+        })(),
+    };
+
+    function getOrbitBaseUrlForCustom() {
+        const port = Number(cfg.lock_port || 49222) || 49222;
+        return `http://127.0.0.1:${port}`;
+    }
+
+    function detectHostThemeForCustom() {
+        try {
+            const bg = getComputedStyle(document.body).backgroundColor || '';
+            const m = bg.match(/\d+/g);
+            if (m && m.length >= 3) {
+                const lum = (Number(m[0]) * 299 + Number(m[1]) * 587 + Number(m[2]) * 114) / 1000;
+                return lum < 128 ? 'dark' : 'light';
+            }
+        } catch (_) {}
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+
+    function detectCurrentWorkspaceHint() {
+        try {
+            // 读取顶栏面包屑中的工程名（只读文本，不触碰任何内部状态）
+            const header = document.querySelector('header, [class*="titlebar"], [class*="breadcrumb"]');
+            if (header) {
+                const txt = (header.innerText || '').trim();
+                const firstSeg = txt.split(/[\/\n]/)[0].trim();
+                if (firstSeg && firstSeg.length <= 64 && !/antigravity|设置|settings/i.test(firstSeg)) {
+                    return firstSeg;
+                }
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    async function refreshOrbitCustomModels(force = false) {
+        const now = Date.now();
+        if (orbitCustomState.fetching) return;
+        if (!force && now - orbitCustomState.lastFetchAt < 15000) return;
+        orbitCustomState.fetching = true;
+        try {
+            const resp = await fetch(`${getOrbitBaseUrlForCustom()}/api/custom/models`, { cache: 'no-store' });
+            if (resp && resp.ok) {
+                const data = await resp.json();
+                if (data && data.success && Array.isArray(data.models)) {
+                    orbitCustomState.models = data.models;
+                    if (!orbitCustomState.thinkingEffort && data.thinking_effort) {
+                        orbitCustomState.thinkingEffort = data.thinking_effort;
+                    }
+                    orbitCustomState.lastFetchAt = Date.now();
+                }
+            }
+        } catch (_) {
+        } finally {
+            orbitCustomState.fetching = false;
+        }
+    }
+
+    function computeCenterOverlayRect() {
+        let left = 248;
+        let top = 38;
+        try {
+            const side = document.querySelector('aside, nav, [class*="sidebar"]');
+            if (side) {
+                const r = side.getBoundingClientRect();
+                if (r.width >= 150 && r.width <= 420 && r.left <= 20) {
+                    left = Math.round(r.right);
+                }
+            }
+            const hdr = document.querySelector('header, [class*="titlebar"]');
+            if (hdr) {
+                const hr = hdr.getBoundingClientRect();
+                if (hr.height >= 28 && hr.height <= 64 && hr.top <= 10) {
+                    top = Math.round(hr.bottom);
+                }
+            }
+        } catch (_) {}
+        return { left, top };
+    }
+
+    function hideOrbitCustomChatOverlay() {
+        const el = document.getElementById('orbit-custom-chat-overlay');
+        if (el) el.style.display = 'none';
+        orbitCustomState.overlayOpen = false;
+    }
+
+    function openOrbitCustomChatOverlay(modelId) {
+        const theme = detectHostThemeForCustom();
+        const wsHint = detectCurrentWorkspaceHint();
+        const rect = computeCenterOverlayRect();
+        const thinking = orbitCustomState.thinkingEffort || 'auto';
+        orbitCustomState.activeModelId = modelId;
+        orbitCustomState.overlayOpen = true;
+
+        let overlay = document.getElementById('orbit-custom-chat-overlay');
+        const url = `${getOrbitBaseUrlForCustom()}/custom-chat/?embedded=1&model=${encodeURIComponent(modelId)}&workspace=${encodeURIComponent(wsHint)}&theme=${encodeURIComponent(theme)}&thinking=${encodeURIComponent(thinking)}`;
+        if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.id = 'orbit-custom-chat-overlay';
+            overlay.setAttribute('data-orbit-custom-overlay', '1');
+            overlay.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;right:0;bottom:0;z-index:9998;background:transparent;border-left:1px solid rgba(128,128,128,0.16);`;
+            const iframe = document.createElement('iframe');
+            iframe.id = 'orbit-custom-chat-iframe';
+            iframe.style.cssText = 'width:100%;height:100%;border:none;display:block;';
+            iframe.src = url;
+            overlay.appendChild(iframe);
+            document.body.appendChild(overlay);
+        } else {
+            overlay.style.left = `${rect.left}px`;
+            overlay.style.top = `${rect.top}px`;
+            overlay.style.display = 'block';
+            const iframe = document.getElementById('orbit-custom-chat-iframe');
+            if (iframe && iframe.contentWindow) {
+                try {
+                    iframe.contentWindow.postMessage({
+                        type: 'orbit-custom-switch',
+                        model: modelId,
+                        workspace: wsHint,
+                        theme,
+                        thinking,
+                    }, '*');
+                } catch (_) {
+                    iframe.src = url;
+                }
+            }
+        }
+    }
+
+    if (!window.__orbitCustomOverlayWired) {
+        window.__orbitCustomOverlayWired = true;
+        window.addEventListener('message', (ev) => {
+            if (ev && ev.data && ev.data.type === 'orbit-custom-close') {
+                hideOrbitCustomChatOverlay();
+            }
+        });
+        document.addEventListener('mousedown', (ev) => {
+            if (!orbitCustomState.overlayOpen) return;
+            const overlay = document.getElementById('orbit-custom-chat-overlay');
+            if (!overlay || overlay.style.display === 'none') return;
+            const rect = overlay.getBoundingClientRect();
+            // 点击左侧原生项目/会话栏时自动隐藏第三方画布，无缝回到反重力原生会话
+            if (ev.clientX < rect.left - 4 && ev.clientY > rect.top) {
+                hideOrbitCustomChatOverlay();
+            }
+        }, true);
+    }
+
+    function mountCustomModelDropdownInjector(doc) {
+        if (!doc || !doc.body) return;
+        refreshOrbitCustomModels(false);
+        const models = orbitCustomState.models;
+        if (!Array.isArray(models) || models.length === 0) return;
+
+        const candidates = new Set();
+        doc.querySelectorAll('[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-floating-ui-portal] > div').forEach(el => candidates.add(el));
+        // 兜底匹配未带 Radix/role 属性的浮动模型弹窗（仅检查直接挂载在 body 或 portal 下的中小尺寸弹层，绝不影响主界面）
+        Array.from(doc.body.children || []).forEach((child) => {
+            if (!child || child.nodeType !== 1) return;
+            if (child.id && /antigravity-orbit|orbit-custom/i.test(child.id)) return;
+            const r = child.getBoundingClientRect ? child.getBoundingClientRect() : null;
+            if (!r || r.width < 180 || r.width > 560 || r.height < 120 || r.height > 720) return;
+            const t = child.innerText || '';
+            if ((t.includes('View Usage') || t.includes('查看用量') || t.includes('Upgrade to AI Ultra')) && (t.includes('Gemini') || t.includes('Claude'))) {
+                candidates.add(child);
+            }
+        });
+
+        candidates.forEach((pop) => {
+            if (!pop || pop.getAttribute('data-orbit-custom-models-injected') === '1') return;
+            if (pop.closest && pop.closest('#antigravity-orbit-settings-panel, #orbit-custom-chat-overlay')) return;
+            const txt = (pop.innerText || '');
+            const looksLikeModelMenu = (
+                (txt.includes('View Usage') || txt.includes('查看用量') || txt.includes('Upgrade to AI Ultra')) &&
+                (txt.includes('Gemini') || txt.includes('Claude') || txt.includes('模型') || txt.includes('Model'))
+            );
+            if (!looksLikeModelMenu) return;
+
+            // 找到最内层菜单容器
+            let container = pop.querySelector('[role="menu"], [role="listbox"]') || pop;
+            if (container.querySelector('.orbit-custom-models-section')) {
+                pop.setAttribute('data-orbit-custom-models-injected', '1');
+                return;
+            }
+            pop.setAttribute('data-orbit-custom-models-injected', '1');
+
+            const isDark = detectHostThemeForCustom() === 'dark';
+            const sec = doc.createElement('div');
+            sec.className = 'orbit-custom-models-section';
+            sec.style.cssText = `margin-top:6px;padding:6px 4px 2px;border-top:1px solid ${isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.08)'};`;
+
+            const title = doc.createElement('div');
+            title.textContent = '第三方模型 (Orbit 独立引擎)';
+            title.style.cssText = `font-size:11px;font-weight:600;padding:2px 8px 4px;color:${isDark ? '#a1a1aa' : '#71717a'};user-select:none;`;
+            sec.appendChild(title);
+
+            // 思考程度快捷档位条（默认 / 关 / 低 / 中 / 高）
+            const thinkBar = doc.createElement('div');
+            thinkBar.style.cssText = `display:flex;align-items:center;gap:4px;padding:2px 8px 6px;font-size:11px;color:${isDark ? '#a1a1aa' : '#71717a'};`;
+            const thinkLbl = doc.createElement('span');
+            thinkLbl.textContent = '思考:';
+            thinkLbl.style.cssText = 'flex-shrink:0;user-select:none;';
+            thinkBar.appendChild(thinkLbl);
+            const thinkLevels = [['auto', '默认'], ['off', '关'], ['low', '低'], ['medium', '中'], ['high', '高']];
+            const thinkBtns = [];
+            const syncThinkStyles = () => {
+                thinkBtns.forEach(({ btn, key }) => {
+                    const act = (orbitCustomState.thinkingEffort || 'auto') === key;
+                    btn.style.border = `1px solid ${act ? '#10b981' : (isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)')}`;
+                    btn.style.background = act ? (isDark ? 'rgba(16,185,129,0.2)' : 'rgba(16,185,129,0.12)') : 'transparent';
+                    btn.style.color = act ? (isDark ? '#34d399' : '#047857') : (isDark ? '#d4d4d8' : '#52525b');
+                    btn.style.fontWeight = act ? '600' : '400';
+                });
+            };
+            thinkLevels.forEach(([key, lb]) => {
+                const b = doc.createElement('button');
+                b.type = 'button';
+                b.textContent = lb;
+                b.style.cssText = 'flex:1;padding:2px 4px;border-radius:6px;font-size:10.5px;cursor:pointer;line-height:1.3;';
+                b.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    orbitCustomState.thinkingEffort = key;
+                    try { localStorage.setItem('orbit_custom_thinking_effort', key); } catch (_) {}
+                    syncThinkStyles();
+                });
+                thinkBtns.push({ btn: b, key });
+                thinkBar.appendChild(b);
+            });
+            syncThinkStyles();
+            sec.appendChild(thinkBar);
+
+            models.forEach((m) => {
+                const row = doc.createElement('button');
+                row.type = 'button';
+                row.className = 'orbit-custom-model-item';
+                row.style.cssText = `width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:none;border-radius:6px;background:transparent;color:${isDark ? '#f4f4f5' : '#18181b'};font-size:12.5px;text-align:left;cursor:pointer;`;
+                row.addEventListener('mouseenter', () => {
+                    row.style.background = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)';
+                });
+                row.addEventListener('mouseleave', () => {
+                    row.style.background = 'transparent';
+                });
+                const nameSpan = doc.createElement('span');
+                nameSpan.textContent = m.label || m.display_label || m.id;
+                nameSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                const tagSpan = doc.createElement('span');
+                tagSpan.textContent = m.provider_name || m.protocol_tag || 'API';
+                tagSpan.style.cssText = `font-size:10.5px;padding:1px 6px;border-radius:999px;flex-shrink:0;background:${isDark ? 'rgba(16,185,129,0.16)' : 'rgba(16,185,129,0.12)'};color:${isDark ? '#34d399' : '#047857'};`;
+                row.appendChild(nameSpan);
+                row.appendChild(tagSpan);
+
+                row.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    try {
+                        doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+                    } catch (_) {}
+                    openOrbitCustomChatOverlay(m.id);
+                });
+                sec.appendChild(row);
+            });
+
+            container.appendChild(sec);
+        });
+    }
+
     function startLocalizationObserver() {
         const root = document.body || document.documentElement;
         if (!root) return;
@@ -2793,6 +3073,7 @@
             if (staleQuota) staleQuota.remove();
             mountOrbitInSettingsModal(document);
             mountOverviewOrbitWidget(document);
+            mountCustomModelDropdownInjector(document);
             autoDismissAntigravityPopups(document);
             for (const m of mutations) {
                 if (m.type === 'childList') {

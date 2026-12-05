@@ -7,7 +7,7 @@
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Antigravity Orbit</title>
-  <link rel="stylesheet" href="app.css?v=3.7.5">
+  <link rel="stylesheet" href="app.css?v=3.7.6">
 </head>
 <body>
 
@@ -22,7 +22,7 @@
             <circle cx="12" cy="12" r="3"/>
           </svg>
           <span class="brand-title">Antigravity Orbit</span>
-          <span class="badge-version">v3.7.5</span>
+          <span class="badge-version">v3.7.6</span>
         </div>
       </div>
 
@@ -73,6 +73,22 @@
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>
           </svg>
           <span>任务重试/通知</span>
+        </div>
+
+        <!-- 5b. 远程控制 -->
+        <div class="nav-item" data-tab="remote_control">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>
+          </svg>
+          <span>远程控制</span>
+        </div>
+
+        <!-- 5c. 第三方 API -->
+        <div class="nav-item" data-tab="custom_api">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>
+          </svg>
+          <span>第三方 API</span>
         </div>
 
         <!-- 6. 系统设置 -->
@@ -176,6 +192,21 @@
           <span class="account-search-count" id="account-search-count"></span>
         </div>
 
+        <!-- 账号池批量检测 / 刷新实时进度与结果汇总条 -->
+        <div id="pool-progress-banner" style="display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border-card); background: var(--bg-card);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px;">
+            <div id="pool-progress-text" style="font-size: 12.5px; font-weight: 500; color: var(--text-main);">准备检测...</div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span id="pool-progress-count" style="font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums;">0/0</span>
+              <button type="button" id="btn-close-pool-progress" style="display: none; border: none; background: transparent; color: var(--text-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 2px;" title="关闭提示">&times;</button>
+            </div>
+          </div>
+          <div style="height: 5px; width: 100%; border-radius: 999px; background: var(--bg-soft, rgba(127,127,127,0.16)); overflow: hidden;">
+            <div id="pool-progress-fill" style="height: 100%; width: 0%; border-radius: 999px; background: #10b981; transition: width 0.25s ease;"></div>
+          </div>
+          <div id="pool-progress-detail" style="display: none; margin-top: 6px; font-size: 12px; color: var(--text-secondary);"></div>
+        </div>
+
         <!-- 多账号列表卡片流 (支持 Claude 与 Gemini 5H/周限 双列矩阵展示) -->
         <div class="account-cards-grid" id="account-cards-container">
           <div class="account-card skeleton-card" style="opacity: 0.7;">
@@ -198,8 +229,8 @@
           </div>
           <div class="pane-header-actions">
             <div class="usage-segmented" id="usage-period-pills">
-              <button type="button" class="usage-seg-btn" data-days="1">今日</button>
-              <button type="button" class="usage-seg-btn active" data-days="7">近 7 天</button>
+              <button type="button" class="usage-seg-btn active" data-days="1">今日</button>
+              <button type="button" class="usage-seg-btn" data-days="7">近 7 天</button>
               <button type="button" class="usage-seg-btn" data-days="30">近 30 天</button>
             </div>
             <select class="select-clean" id="usage-model-filter" style="min-width: 148px; height: 32px; font-size: 12px; border-radius: 8px;">
@@ -1047,6 +1078,196 @@
 
 
       <!-- ======================================================== -->
+      <!-- 5b. 远程控制 (Remote Web UI & Tunnel) -->
+      <!-- ======================================================== -->
+      <section class="tab-pane" id="tab-remote_control">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <h1 class="pane-title">远程控制</h1>
+              <span class="badge-realtime">实时生效</span>
+            </div>
+            <div class="pane-desc">手机或外网浏览器实时查看对话、审批操作、切换模型与账号</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">远程网页控制 (Remote Web UI)</div>
+            <span class="badge-realtime">实时生效</span>
+          </div>
+          <div class="card-body">
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">开启远程网页控制 (/remote)</div>
+                <div class="row-desc">在手机或外网浏览器实时查看对话进度、远程发消息、审批操作与一键切号（外部访问强制密码鉴权，完全隔离本机管理接口）</div>
+              </div>
+              <div class="row-ctrl">
+                <label class="switch">
+                  <input type="checkbox" id="remote-access-enabled">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">远程访问密码</div>
+                <div class="row-desc">启动公网隧道或远程登录前必须设置密码（连续错 5 次自动锁定 60 秒并推送安全告警）</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 6px; align-items: center;">
+                <input type="text" class="input-clean" id="remote-access-password" placeholder="设置访问密码" style="width: 170px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-gen-remote-password">随机生成</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">允许局域网 / Tailscale 直接访问</div>
+                <div class="row-desc">开启并重启 Orbit 服务后监听 0.0.0.0:49222，方便同一局域网或 Tailscale 设备直连；仅用 Cloudflare 公网隧道时无需开启</div>
+              </div>
+              <div class="row-ctrl" style="display: flex; align-items: center; gap: 10px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-restart-orbit-daemon" title="重启 Orbit 后台服务使局域网监听切换立即生效">重启服务</button>
+                <label class="switch">
+                  <input type="checkbox" id="remote-allow-lan">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row" style="flex-direction: column; align-items: stretch;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+                <div class="row-info" style="flex: 1; min-width: 220px;">
+                  <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
+                    <span>自定义固定公网地址（可选）</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-custom-domain-guide" style="padding: 2px 8px; font-size: 11.5px; height: auto;">配置教程</button>
+                  </div>
+                  <div class="row-desc">填写后通知链接与二维码将永久固定不变；没有域名可直接留空，使用下方独立常驻公网隧道</div>
+                </div>
+                <div class="row-ctrl">
+                  <input type="text" class="input-clean" id="remote-custom-public-url" placeholder="https://orbit.example.com" style="width: 240px;">
+                </div>
+              </div>
+              <div id="custom-domain-guide-box" class="badge-notice-box" style="display: none; margin-top: 10px; flex-direction: column; gap: 7px; font-size: 12px; line-height: 1.6;">
+                <div><strong>方案 1：Tailscale Funnel（无需买域名，免费永久固定 HTTPS 地址）</strong><br>
+                  1. 安装并登录 Tailscale，在 Tailscale 控制台开启 <code>HTTPS</code> 与 <code>Funnel</code>。<br>
+                  2. 在终端运行 <code>tailscale funnel --bg 49222</code>。<br>
+                  3. 将生成的固定地址（如 <code>https://your-pc.tailxxxx.ts.net</code>）填入上方输入框即可。
+                </div>
+                <div><strong>方案 2：Cloudflare Zero Trust 固定隧道（已有域名推荐，免费 HTTPS）</strong><br>
+                  1. 将域名托管到 Cloudflare，进入 Zero Trust → Networks → Tunnels → Create a tunnel。<br>
+                  2. 添加 Public Hostname（如 <code>orbit.yourdomain.com</code>），Service 指向 <code>HTTP</code> <code>127.0.0.1:49222</code>。<br>
+                  3. 按页面提示在本机安装并运行该隧道服务，再将 <code>https://orbit.yourdomain.com</code> 填入上方输入框。
+                </div>
+                <div><strong>方案 3：自有服务器 Nginx / Caddy / frp 反向代理</strong><br>
+                  将你的公网域名反代至本机 <code>http://127.0.0.1:49222</code>（透传 <code>Host</code> 与 <code>X-Forwarded-For</code> 头），然后填入 <code>https://你的域名</code>。
+                </div>
+                <div style="opacity: 0.85;"><strong>提示：</strong>不填固定地址也能正常远程访问——直接点击下方「启动公网隧道」，隧道以独立进程常驻后台，Orbit 重启不会更换地址；若电脑重启导致临时地址变更，系统会自动发通知告知新链接。</div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">Cloudflare 公网 HTTPS 隧道</div>
+                <div class="row-desc" id="remote-tunnel-status-desc">未启动（首次点击启动会自动下载官方 cloudflared，独立常驻运行，Orbit 重启不换地址）</div>
+                <div id="remote-tunnel-url-row" style="display: none; margin-top: 8px; gap: 6px; align-items: center;">
+                  <input type="text" class="input-clean" id="remote-tunnel-url-input" readonly style="width: 320px; font-size: 12px;">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-remote-url">复制链接</button>
+                </div>
+                <div id="remote-tunnel-qr-wrap" style="display: none; margin-top: 10px; align-items: center; gap: 12px;">
+                  <div id="remote-tunnel-qr-svg" style="width: 112px; height: 112px; border: 1px solid var(--border-card); border-radius: 8px; overflow: hidden; background: #fff; flex-shrink: 0;"></div>
+                  <div style="font-size: 12px; color: var(--text-dim); line-height: 1.55;">
+                    <div style="font-weight: 600; color: var(--text-main); margin-bottom: 2px;">手机扫码直连</div>
+                    <div id="remote-tunnel-qr-hint">使用手机相机或微信扫描左侧二维码，输入远程访问密码即可控制反重力。</div>
+                  </div>
+                </div>
+              </div>
+              <div class="row-ctrl" style="display: flex; gap: 8px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-start-remote-tunnel">启动公网隧道</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-stop-remote-tunnel" style="display: none;">停止隧道</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">远程会话安全与下线管理</div>
+                <div class="row-desc" id="remote-security-summary">暂无近期远程登录审计记录（连续输错 5 次密码将触发 60 秒锁定与安全告警）</div>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-revoke-remote-sessions">一键下线全部远程设备</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ======================================================== -->
+      <!-- 5c. 第三方 API (Independent Third-Party Model Engine) -->
+      <!-- ======================================================== -->
+      <section class="tab-pane" id="tab-custom_api">
+        <div class="pane-header">
+          <div class="pane-header-left">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <h1 class="pane-title">第三方 API</h1>
+              <span class="badge-realtime">零 Google 凭证隔离</span>
+            </div>
+            <div class="pane-desc">接入 OpenAI 兼容或 Anthropic 原生模型，与反重力原生模型物理隔离并行开发</div>
+          </div>
+          <div class="pane-header-actions" style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-provider">+ 添加服务商</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-save-custom-providers">保存配置</button>
+          </div>
+        </div>
+
+        <div class="card" id="custom-api-providers-card">
+          <div class="card-header">
+            <div class="card-title">安全策略与服务商管理</div>
+          </div>
+          <div class="card-body">
+            <div style="padding: 10px 12px; border-radius: 8px; background: var(--bg-soft, rgba(127,127,127,0.08)); font-size: 12px; color: var(--text-secondary); line-height: 1.55; margin-bottom: 12px;">
+              <strong>物理隔离保障：</strong>第三方模型运行在 Orbit 独立引擎中，<strong>绝不接触或发送任何 Google / 反重力凭证</strong>，也不改动反重力核心协议与自带模型。配置并启用后，可在反重力模型下拉框及 <code>/remote</code> 网页端直接切换使用，文件读写严格锁定在当前项目目录内。
+            </div>
+
+            <div class="setting-row" style="padding-top: 4px;">
+              <div class="row-info">
+                <div class="row-title">终端命令执行审批策略</div>
+                <div class="row-desc">第三方模型调用 <code>run_command</code> 在项目目录执行终端命令时的默认权限（会话内可随时切换）</div>
+              </div>
+              <div class="row-ctrl">
+                <select class="select-clean" id="custom-agent-approval-mode" style="min-width: 190px;">
+                  <option value="ask">先弹出审批确认（推荐）</option>
+                  <option value="auto">自动放行执行</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <div class="row-title">默认模型思考程度</div>
+                <div class="row-desc">向支持的推理模型透传 <code>reasoning_effort</code>（OpenAI）或 <code>thinking.budget_tokens</code>（Anthropic），不支持的模型会自动降级兼容</div>
+              </div>
+              <div class="row-ctrl">
+                <select class="select-clean" id="custom-agent-thinking-effort" style="min-width: 190px;">
+                  <option value="auto">默认（由模型决定）</option>
+                  <option value="off">关闭思考</option>
+                  <option value="low">低（快速推理）</option>
+                  <option value="medium">中（均衡推理）</option>
+                  <option value="high">高（深度推理）</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="custom-api-providers-list" style="display: flex; flex-direction: column; gap: 10px; margin-top: 12px;">
+              <div style="font-size: 12.5px; color: var(--text-muted); padding: 12px; text-align: center; border: 1px dashed var(--border-color); border-radius: 8px;">
+                暂未配置第三方 API 服务商，点击右上角「+ 添加服务商」开始接入（支持 OpenAI 兼容 / Anthropic 原生协议）
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+
+      <!-- ======================================================== -->
       <!-- 6. 系统设置 (System Settings & About) -->
       <!-- ======================================================== -->
       <section class="tab-pane" id="tab-settings">
@@ -1140,116 +1361,6 @@
           </div>
         </div>
 
-        <!-- 远程网页控制 (Remote Web UI & Cloudflare Tunnel) -->
-        <div class="card">
-          <div class="card-header">
-            <div class="card-title">远程网页控制 (Remote Web UI)</div>
-            <span class="badge-realtime">实时生效</span>
-          </div>
-          <div class="card-body">
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">开启远程网页控制 (/remote)</div>
-                <div class="row-desc">在手机或外网浏览器实时查看对话进度、远程发消息、审批操作与一键切号（外部访问强制密码鉴权，完全隔离本机管理接口）</div>
-              </div>
-              <div class="row-ctrl">
-                <label class="switch">
-                  <input type="checkbox" id="remote-access-enabled">
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">远程访问密码</div>
-                <div class="row-desc">启动公网隧道或远程登录前必须设置密码（连续错 5 次自动锁定 60 秒）</div>
-              </div>
-              <div class="row-ctrl" style="display: flex; gap: 6px; align-items: center;">
-                <input type="text" class="input-clean" id="remote-access-password" placeholder="设置访问密码" style="width: 170px;">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-gen-remote-password">随机生成</button>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">允许局域网 / Tailscale 直接访问</div>
-                <div class="row-desc">开启并重启 Orbit 服务后监听 0.0.0.0:49222，方便同一局域网或 Tailscale 设备直连；仅用 Cloudflare 公网隧道时无需开启</div>
-              </div>
-              <div class="row-ctrl" style="display: flex; align-items: center; gap: 10px;">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-restart-orbit-daemon" title="重启 Orbit 后台服务使局域网监听切换立即生效">重启服务</button>
-                <label class="switch">
-                  <input type="checkbox" id="remote-allow-lan">
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="setting-row" style="flex-direction: column; align-items: stretch;">
-              <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-                <div class="row-info" style="flex: 1; min-width: 220px;">
-                  <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
-                    <span>自定义固定公网地址（可选）</span>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-custom-domain-guide" style="padding: 2px 8px; font-size: 11.5px; height: auto;">配置教程</button>
-                  </div>
-                  <div class="row-desc">填写后通知链接与二维码将永久固定不变；没有域名可直接留空，使用下方独立常驻公网隧道</div>
-                </div>
-                <div class="row-ctrl">
-                  <input type="text" class="input-clean" id="remote-custom-public-url" placeholder="https://orbit.example.com" style="width: 240px;">
-                </div>
-              </div>
-              <div id="custom-domain-guide-box" class="badge-notice-box" style="display: none; margin-top: 10px; flex-direction: column; gap: 7px; font-size: 12px; line-height: 1.6;">
-                <div><strong>方案 1：Tailscale Funnel（无需买域名，免费永久固定 HTTPS 地址）</strong><br>
-                  1. 安装并登录 Tailscale，在 Tailscale 控制台开启 <code>HTTPS</code> 与 <code>Funnel</code>。<br>
-                  2. 在终端运行 <code>tailscale funnel --bg 49222</code>。<br>
-                  3. 将生成的固定地址（如 <code>https://your-pc.tailxxxx.ts.net</code>）填入上方输入框即可。
-                </div>
-                <div><strong>方案 2：Cloudflare Zero Trust 固定隧道（已有域名推荐，免费 HTTPS）</strong><br>
-                  1. 将域名托管到 Cloudflare，进入 Zero Trust → Networks → Tunnels → Create a tunnel。<br>
-                  2. 添加 Public Hostname（如 <code>orbit.yourdomain.com</code>），Service 指向 <code>HTTP</code> <code>127.0.0.1:49222</code>。<br>
-                  3. 按页面提示在本机安装并运行该隧道服务，再将 <code>https://orbit.yourdomain.com</code> 填入上方输入框。
-                </div>
-                <div><strong>方案 3：自有服务器 Nginx / Caddy / frp 反向代理</strong><br>
-                  将你的公网域名反代至本机 <code>http://127.0.0.1:49222</code>（透传 <code>Host</code> 与 <code>X-Forwarded-For</code> 头），然后填入 <code>https://你的域名</code>。
-                </div>
-                <div style="opacity: 0.85;"><strong>提示：</strong>不填固定地址也能正常远程访问——直接点击下方「启动公网隧道」，隧道以独立进程常驻后台，Orbit 重启不会更换地址；若电脑重启导致临时地址变更，系统会自动发通知告知新链接。</div>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">Cloudflare 公网 HTTPS 隧道</div>
-                <div class="row-desc" id="remote-tunnel-status-desc">未启动（首次点击启动会自动下载官方 cloudflared，独立常驻运行，Orbit 重启不换地址）</div>
-                <div id="remote-tunnel-url-row" style="display: none; margin-top: 8px; gap: 6px; align-items: center;">
-                  <input type="text" class="input-clean" id="remote-tunnel-url-input" readonly style="width: 320px; font-size: 12px;">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-remote-url">复制链接</button>
-                </div>
-                <div id="remote-tunnel-qr-wrap" style="display: none; margin-top: 10px; align-items: center; gap: 12px;">
-                  <div id="remote-tunnel-qr-svg" style="width: 112px; height: 112px; border: 1px solid var(--border-card); border-radius: 8px; overflow: hidden; background: #fff; flex-shrink: 0;"></div>
-                  <div style="font-size: 12px; color: var(--text-dim); line-height: 1.55;">
-                    <div style="font-weight: 600; color: var(--text-main); margin-bottom: 2px;">手机扫码直连</div>
-                    <div id="remote-tunnel-qr-hint">使用手机相机或微信扫描左侧二维码，输入远程访问密码即可控制反重力。</div>
-                  </div>
-                </div>
-              </div>
-              <div class="row-ctrl" style="display: flex; gap: 8px;">
-                <button type="button" class="btn btn-primary btn-sm" id="btn-start-remote-tunnel">启动公网隧道</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-stop-remote-tunnel" style="display: none;">停止隧道</button>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">远程会话安全与下线管理</div>
-                <div class="row-desc" id="remote-security-summary">暂无近期远程登录审计记录（连续输错 5 次密码将触发 60 秒锁定与桌面提醒）</div>
-              </div>
-              <div class="row-ctrl">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-revoke-remote-sessions">一键下线全部远程设备</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
         <!-- 配置备份与迁移 -->
         <div class="card">
           <div class="card-header">
@@ -1281,7 +1392,7 @@
               <div class="row-info">
                 <div class="row-title" style="display: flex; align-items: center; gap: 8px;">
                   <span>Antigravity Orbit</span>
-                  <span class="badge-version">v3.7.5</span>
+                  <span class="badge-version">v3.7.6</span>
                 </div>
                 <div class="row-desc" style="margin-top: 6px;">
                   全自动化 Antigravity 账号池管理、深度性能补丁、多语言界面本地化与任务自愈平台。
@@ -1367,6 +1478,15 @@
           </div>
           <input type="text" id="input-oauth-code" class="input-clean" placeholder="粘贴浏览器地址栏完整 URL 或 code 参数">
           <input type="text" id="input-oauth-name" class="input-clean" placeholder="自定义备注名称 (可选)">
+        </div>
+
+        <!-- 手动授权提交实时进度与明确成败反馈 -->
+        <div id="oauth-submit-progress-box" style="display: none; margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border-card); background: var(--bg-soft, rgba(127,127,127,0.08));">
+          <div id="oauth-submit-progress-text" style="font-size: 12.5px; font-weight: 500; color: var(--text-main);">正在验证授权码...</div>
+          <div id="oauth-submit-progress-bar-wrap" style="margin-top: 7px; height: 4px; width: 100%; border-radius: 999px; background: rgba(127,127,127,0.2); overflow: hidden;">
+            <div id="oauth-submit-progress-fill" style="height: 100%; width: 25%; border-radius: 999px; background: #3b82f6; transition: width 0.3s ease;"></div>
+          </div>
+          <div id="oauth-submit-progress-detail" style="display: none; margin-top: 6px; font-size: 12px; line-height: 1.5; word-break: break-word;"></div>
         </div>
       </div>
 
@@ -1579,6 +1699,6 @@
   <!-- 浮动无感 Toast 容器 -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="app.js?v=3.7.5"></script>
+  <script src="app.js?v=3.7.6"></script>
 </body>
 </html>

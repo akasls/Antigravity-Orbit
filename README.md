@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.5-10B981?style=for-the-badge" alt="Version v3.7.5" />
+  <img src="https://img.shields.io/badge/Version-v3.7.6-10B981?style=for-the-badge" alt="Version v3.7.6" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -174,6 +174,11 @@ pip install -r requirements.txt
   - 支持**自定义固定公网地址**（内置 Tailscale Funnel / Cloudflare Zero Trust / Nginx 配置教程）、**本地离线 SVG 二维码**扫码直连、同局域网自动探测高速切换，以及**独立常驻 Cloudflare 公网隧道**（Orbit 重启不换地址 + 30 秒掉线自动重连 + 地址变更自动通知）。
 - **配置一键备份与迁移**：在 Orbit 设置中支持导出脱敏/完整配置备份（含所有开关、提示词模板与全局 `AGENTS.md`）并一键导入恢复。
 
+### 7. 独立第三方 API 模型开发引擎（物理隔离 · 零 Google 凭证）
+- **OpenAI 兼容 & Anthropic 原生双协议**：独立「**第三方 API**」设置页支持配置多个服务商（DeepSeek / Claude / GPT / OpenRouter / NewAPI / 本地 Ollama 等），支持一键「**获取模型**」搜索勾选、密钥显隐、删除二次确认与连通性测试；出站请求自动补全标准 SDK User-Agent（规避 Cloudflare 520）、本机回环地址自动绕过系统代理，遇到系统代理抖动自动直连降级重试。
+- **物理级零凭证泄露隔离**：第三方模型运行在 Orbit 独立引擎中，AST 级零引用 Google 账号池与系统凭据库，绝不触碰 `language_server` 或反重力原生数据库；内置 6 项项目目录沙箱工具（`list_dir` / `read_file` / `write_file` / `edit_file` / `search_code` / `run_command`），子进程自动剥离 Google/Gemini/Antigravity/Orbit 敏感环境变量，`run_command` 默认**先弹出审批确认**（支持单次批准 / 本会话自动放行 / 拒绝）。
+- **流式实时输出、思考程度档位与双端融合**：支持 **SSE 实时流式输出**（思考过程 + 正文逐字呈现）、旧工具大段输出自动压缩防超限、会话累计 Token 统计与代码块/回复一键复制；在**反重力原生模型下拉框**、**独立工作台 `/custom-chat/`** 与 **`/remote` 远程网页端**均可直接切换第三方模型及思考程度（`默认 / 关闭 / 低 / 中 / 高`），切回原生模型即刻恢复反重力原界面。
+
 ---
 
 ## CLI 常用管理命令
@@ -198,6 +203,17 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.6 (2026-12-05) — 独立第三方模型开发引擎、Antigravity 2.38.0 原生热切号与全链路体验精修
+- 🧩 **独立第三方模型 API 开发引擎（OpenAI 兼容 + Anthropic 原生双协议）**：
+  - 新增独立「**第三方 API**」与「**远程控制**」一级设置页签（同步接入反重力原生设置弹窗左侧栏），支持多服务商管理、一键「**获取模型**」在线搜索勾选、API Key 显隐切换、删除二次确认与连通性测试；出站自动补全标准 SDK User-Agent 规避 Cloudflare `HTTP 520`，回环地址（Ollama 等）自动绕过系统代理，系统代理抖动时自动直连回退重试。
+  - **物理级零 Google 凭证隔离**：独立于反重力原生模型与 Google 账号池运行，文件工具严格沙箱在当前项目目录并阻断敏感配置目录，`run_command` 剥离敏感环境变量、支持 Windows UTF-8/GBK 自动解码并默认**需人工审批确认**（可切换本会话自动放行）。
+  - 支持 **SSE 流式实时输出**（思考过程 + 正文实时呈现）、**思考程度档位选择**（`默认 / 关闭 / 低 / 中 / 高`，不支持参数自动 HTTP 400 降级兼容）、历史旧工具大段输出自动压缩防超限、会话累计 Token 统计与代码块/整段回复一键复制；在反重力原生模型下拉框、`/custom-chat/` 独立工作台与 `/remote` 网页控制台全面打通。
+- ⚡ **Antigravity 2.38.0 原生免内存写入热切号适配**：
+  - 针对 Antigravity `2.38.0+` 内置 `(*AuthClient).syncWithStoredToken` 架构，升级热重载引擎优先走原生 `GetAuthStatus` / `HasAuthToken` RPC 凭据同步路径，彻底免除 `OpenProcess` / `WriteProcessMemory`，同时保留 2.36.x/2.x 兼容。
+- 📊 **账号池交互反馈与用量统计默认体验升级**：
+  - Google OAuth 手动提交授权码弹窗新增实时进度条与明确绿/红成败横幅（提交时暂停后台轮询防重复消费授权码）；「重检异常」与「刷新全部」新增账号池顶部逐账号进度条、卡片实时刷新与分类结果汇总（恢复可用 / 待验证 / 已封禁受限 / 失效）。
+  - 桌面端与 `/remote` 用量统计默认展示「**今日**」消耗视图；升级前端资产版本与 PWA 缓存至 `orbit-remote-v3` 防止旧缓存残留。
 
 ### v3.7.5 (2026-12-04) — Telegram 全功能远程运维闭环、安全告警联动与账号异常主动预警
 - 🤖 **Telegram 双向远程运维指令全面升级 & `/` 命令菜单自动同步**：

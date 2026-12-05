@@ -1283,7 +1283,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.5")
+        self.assertEqual(APP_VERSION, "3.7.6")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -1578,7 +1578,10 @@ console.log('OK_236');
             if ls_exe.exists():
                 spec = LocalizationManager._resolve_ls_hotreload_patches(ls_exe)
                 self.assertIsNotNone(spec, "Failed to resolve hot-reload patches on local language_server.exe")
-                self.assertGreaterEqual(len(spec.get("patches", [])), 4)
+                self.assertTrue(
+                    spec.get("mode") == "native_sync" or len(spec.get("patches", [])) >= 4,
+                    f"Unexpected hot-reload spec: {spec}",
+                )
             ver = LocalizationManager.get_installed_antigravity_version(str(found_dir))
             self.assertIsInstance(ver, str)
 
@@ -4107,7 +4110,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v2", sw_txt)
+        self.assertIn("orbit-remote-v3", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -4813,6 +4816,506 @@ console.log('NODE_PROXY_PATCH_OK');
                     self.assertEqual(ctx_e.exception.code, 401)
         finally:
             lock.release()
+
+    def test_custom_third_party_agent_dual_protocol_and_security_isolation(self):
+        """验证独立第三方模型引擎：零 Google 凭据隔离、路径沙箱、OpenAI/Anthropic 双协议工具循环、命令审批门禁与路由边界"""
+        import socket
+        import tempfile
+        import time
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch, MagicMock
+        from core import custom_agent as ca
+        from core.custom_agent import (
+            CustomAgentManager,
+            normalize_openai_endpoint,
+            normalize_anthropic_endpoint,
+            sanitize_subprocess_env,
+            resolve_jailed_path,
+            make_custom_model_id,
+        )
+        from core.utils import SingleInstanceLock
+
+        # 1. 硬性 AST 源码安全审计：custom_agent.py 绝不导入或引用 Google 账号池 / language_server / 反重力会话库
+        import ast
+        ca_src = (Path(__file__).parent.parent / "core" / "custom_agent.py").read_text(encoding="utf-8")
+        tree = ast.parse(ca_src)
+        imported_and_refs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_and_refs.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported_and_refs.add(node.module)
+                for alias in node.names:
+                    imported_and_refs.add(alias.name)
+            elif isinstance(node, ast.Name):
+                imported_and_refs.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                imported_and_refs.add(node.attr)
+        for forbidden_sym in ("account_pool", "AccountPoolManager", "win32cred", "keyring", "StoredToken", "BRAIN_DIR", "DB_PATH"):
+            self.assertNotIn(forbidden_sym, imported_and_refs, f"custom_agent.py must never reference {forbidden_sym}!")
+
+        # 2. 环境变量脱敏与项目目录路径沙箱验证
+        clean_env = sanitize_subprocess_env({
+            "PATH": "/usr/bin",
+            "GOOGLE_OAUTH_TOKEN": "ya29.secret",
+            "GEMINI_API_KEY": "AIzaSecret",
+            "ANTIGRAVITY_SESSION": "ag-tok",
+            "ORBIT_SECRET": "orb-tok",
+            "NORMAL_VAR": "keep-me",
+        })
+        self.assertEqual(clean_env.get("NORMAL_VAR"), "keep-me")
+        for leaked_k in ("GOOGLE_OAUTH_TOKEN", "GEMINI_API_KEY", "ANTIGRAVITY_SESSION", "ORBIT_SECRET"):
+            self.assertNotIn(leaked_k, clean_env)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "demo_proj"
+            ws.mkdir()
+            (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "accounts.json").write_text("{}", encoding="utf-8")
+            (ws / ".gemini").mkdir()
+            (ws / ".gemini" / "secret.txt").write_text("no", encoding="utf-8")
+
+            ok_p, err_ok = resolve_jailed_path(ws, "app.py")
+            self.assertIsNotNone(ok_p)
+            self.assertEqual(err_ok, "")
+
+            # 目录穿越拦截
+            esc_p, err_esc = resolve_jailed_path(ws, "../outside.txt")
+            self.assertIsNone(esc_p)
+            self.assertIn("安全拦截", err_esc)
+
+            # 敏感文件与目录拦截
+            acc_p, err_acc = resolve_jailed_path(ws, "accounts.json")
+            self.assertIsNone(acc_p)
+            self.assertIn("安全拦截", err_acc)
+
+            gem_p, err_gem = resolve_jailed_path(ws, ".gemini/secret.txt")
+            self.assertIsNone(gem_p)
+            self.assertIn("安全拦截", err_gem)
+
+            # 3. 双协议 URL 规范化
+            self.assertEqual(normalize_openai_endpoint("https://api.deepseek.com"), "https://api.deepseek.com/v1/chat/completions")
+            self.assertEqual(normalize_openai_endpoint("https://api.deepseek.com/v1"), "https://api.deepseek.com/v1/chat/completions")
+            self.assertEqual(normalize_anthropic_endpoint("https://api.anthropic.com"), "https://api.anthropic.com/v1/messages")
+            self.assertEqual(normalize_anthropic_endpoint("https://relay.example.com/claude"), "https://relay.example.com/claude/messages")
+
+            # 4. 配置保存、密钥保留 (__KEEP__)、脱敏导出与不泄露密钥
+            cfg_file = Path(td) / "orbit_data" / "config.json"
+            cfg_store = {"customization": {}}
+
+            def _fake_load():
+                import copy
+                return copy.deepcopy(cfg_store)
+
+            def _fake_save(c):
+                import copy
+                cfg_store.clear()
+                cfg_store.update(copy.deepcopy(c))
+                # 严格模拟真实 core.config.save_config 返回 None 的行为，防止 if not save_config(cfg) 假报错回归
+                return None
+
+            with patch("core.custom_agent.get_canonical_config_file", return_value=cfg_file), \
+                 patch("core.custom_agent.load_config", side_effect=_fake_load), \
+                 patch("core.custom_agent.save_config", side_effect=_fake_save):
+                sv = CustomAgentManager.save_providers(
+                    [
+                        {
+                            "id": "p_oa",
+                            "name": "DeepSeek",
+                            "protocol": "openai",
+                            "base_url": "https://api.deepseek.com/v1",
+                            "api_key": "sk-deepseek-real-123456",
+                            "models": ["deepseek-chat"],
+                            "enabled": True,
+                        },
+                        {
+                            "id": "p_ant",
+                            "name": "ClaudeAPI",
+                            "protocol": "anthropic",
+                            "base_url": "https://api.anthropic.com",
+                            "api_key": "sk-ant-real-987654",
+                            "models": ["claude-3-7-sonnet"],
+                            "enabled": True,
+                        },
+                    ],
+                    command_approval_mode="ask",
+                )
+                self.assertTrue(sv["success"])
+                # 脱敏返回绝不包含明文 api_key
+                self.assertNotIn("sk-deepseek-real-123456", json.dumps(sv["providers"]))
+                self.assertTrue(sv["providers"][0]["has_api_key"])
+
+                # 再次保存传 __KEEP__ 保留原密钥
+                sv2 = CustomAgentManager.save_providers(
+                    [
+                        {
+                            "id": "p_oa",
+                            "name": "DeepSeek",
+                            "protocol": "openai",
+                            "base_url": "https://api.deepseek.com/v1",
+                            "api_key": "__KEEP__",
+                            "models": ["deepseek-chat"],
+                            "enabled": True,
+                        },
+                        {
+                            "id": "p_ant",
+                            "name": "ClaudeAPI",
+                            "protocol": "anthropic",
+                            "base_url": "https://api.anthropic.com",
+                            "api_key": "__KEEP__",
+                            "models": ["claude-3-7-sonnet"],
+                            "enabled": True,
+                        },
+                    ],
+                    command_approval_mode="ask",
+                )
+                self.assertTrue(sv2["success"])
+                raw_provs = CustomAgentManager.get_providers(include_secrets=True)
+                self.assertEqual(raw_provs[0]["api_key"], "sk-deepseek-real-123456")
+                self.assertEqual(raw_provs[1]["api_key"], "sk-ant-real-987654")
+
+                # 5. OpenAI 协议端到端工具循环（写文件 + 终端命令审批暂停 -> 批准 -> 完成）
+                mgr = CustomAgentManager()
+                oa_calls = []
+
+                def _mock_oa_post(url, headers=None, json=None, proxies=None, timeout=None, **kwargs):
+                    oa_calls.append({"url": url, "headers": dict(headers or {}), "body": json})
+                    m_resp = MagicMock()
+                    m_resp.status_code = 200
+                    if len(oa_calls) == 1:
+                        m_resp.json.return_value = {
+                            "choices": [{
+                                "message": {
+                                    "content": "",
+                                    "reasoning_content": "先创建文件再运行验证命令",
+                                    "tool_calls": [
+                                        {
+                                            "id": "tc_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_file",
+                                                "arguments": '{"path": "created.txt", "content": "hello custom"}',
+                                            },
+                                        },
+                                        {
+                                            "id": "tc_2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "run_command",
+                                                "arguments": '{"command": "echo custom_cmd_ok"}',
+                                            },
+                                        },
+                                    ],
+                                }
+                            }],
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                        }
+                    else:
+                        m_resp.json.return_value = {
+                            "choices": [{"message": {"content": "文件已创建且命令执行成功"}}],
+                            "usage": {"prompt_tokens": 80, "completion_tokens": 15},
+                        }
+                    return m_resp
+
+                oa_mid = make_custom_model_id("p_oa", "deepseek-chat")
+                with patch("core.custom_agent.requests.post", side_effect=_mock_oa_post):
+                    snd = mgr.send_message("创建 created.txt 并跑命令", model_id=oa_mid, workspace_path=str(ws))
+                    self.assertTrue(snd["success"])
+                    cid = snd["conv_id"]
+
+                    # 等待进入待审批状态
+                    ap_obj = None
+                    for _ in range(60):
+                        st = mgr.get_session_messages(cid)
+                        if st.get("pending_approval"):
+                            ap_obj = st["pending_approval"]
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(ap_obj, "run_command must pause for user approval in ask mode")
+                    self.assertEqual(ap_obj["command"], "echo custom_cmd_ok")
+                    self.assertEqual((ws / "created.txt").read_text(encoding="utf-8"), "hello custom")
+
+                    # 批准命令执行并等待结束
+                    ap_res = mgr.approve_command(cid, ap_obj["id"], decision="approve")
+                    self.assertTrue(ap_res["success"])
+                    for _ in range(60):
+                        st = mgr.get_session_messages(cid)
+                        if not st.get("is_running"):
+                            break
+                        time.sleep(0.05)
+                    final_st = mgr.get_session_messages(cid)
+                    self.assertFalse(final_st["is_running"])
+                    texts = " ".join(str(m.get("text") or "") for m in final_st["messages"])
+                    self.assertIn("custom_cmd_ok", texts)
+                    self.assertIn("文件已创建且命令执行成功", texts)
+                    # 验证出站请求只携带第三方 Key
+                    self.assertEqual(oa_calls[0]["headers"].get("Authorization"), "Bearer sk-deepseek-real-123456")
+
+                # 6. Anthropic 原生协议端到端（thinking + tool_use 拒绝审批验证）
+                ant_calls = []
+
+                def _mock_ant_post(url, headers=None, json=None, proxies=None, timeout=None, **kwargs):
+                    ant_calls.append({"url": url, "headers": dict(headers or {}), "body": json})
+                    m_resp = MagicMock()
+                    m_resp.status_code = 200
+                    if len(ant_calls) == 1:
+                        m_resp.json.return_value = {
+                            "content": [
+                                {"type": "thinking", "thinking": "尝试执行危险命令"},
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_1",
+                                    "name": "run_command",
+                                    "input": {"command": "echo should_not_run"},
+                                },
+                            ],
+                            "usage": {"input_tokens": 40, "output_tokens": 10},
+                        }
+                    else:
+                        m_resp.json.return_value = {
+                            "content": [{"type": "text", "text": "收到拒绝，已改为文字建议"}],
+                            "usage": {"input_tokens": 60, "output_tokens": 12},
+                        }
+                    return m_resp
+
+                ant_mid = make_custom_model_id("p_ant", "claude-3-7-sonnet")
+                with patch("core.custom_agent.requests.post", side_effect=_mock_ant_post):
+                    snd2 = mgr.send_message("测试拒绝命令", model_id=ant_mid, workspace_path=str(ws))
+                    self.assertTrue(snd2["success"])
+                    cid2 = snd2["conv_id"]
+                    ap2 = None
+                    for _ in range(60):
+                        st2 = mgr.get_session_messages(cid2)
+                        if st2.get("pending_approval"):
+                            ap2 = st2["pending_approval"]
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(ap2)
+                    mgr.approve_command(cid2, ap2["id"], decision="reject")
+                    for _ in range(60):
+                        st2 = mgr.get_session_messages(cid2)
+                        if not st2.get("is_running"):
+                            break
+                        time.sleep(0.05)
+                    final2 = mgr.get_session_messages(cid2)
+                    texts2 = " ".join(str(m.get("text") or "") for m in final2["messages"])
+                    self.assertIn("用户拒绝执行该终端命令", texts2)
+                    self.assertNotIn("should_not_run", texts2)
+                    self.assertEqual(ant_calls[0]["headers"].get("x-api-key"), "sk-ant-real-987654")
+                    self.assertEqual(ant_calls[0]["headers"].get("anthropic-version"), "2023-06-01")
+
+                # 7. HTTP 路由边界隔离测试（外部访问禁止触碰 /custom-chat/ 与 /api/custom/*，且 /api/remote/custom/* 需鉴权）
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+                s.close()
+                lock = SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+                self.assertTrue(lock.acquire())
+                try:
+                    with patch("core.config.load_config", return_value={"customization": {"remote_access_enabled": True, "remote_access_password": "pw999"}}):
+                        # 本机访问 /custom-chat/ 与 /api/custom/models 返回 200
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/custom-chat/", timeout=3) as r1:
+                            self.assertEqual(r1.status, 200)
+                            self.assertIn("第三方独立引擎", r1.read().decode("utf-8"))
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/custom/models", timeout=3) as r2:
+                            d2 = json.loads(r2.read().decode("utf-8"))
+                            self.assertTrue(d2["success"])
+                            self.assertEqual(len(d2["models"]), 2)
+
+                        # 模拟公网隧道 Host 请求 /api/custom/models -> 必须 403
+                        req_ext = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/custom/models",
+                            headers={"Host": "demo.trycloudflare.com"},
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                            urllib.request.urlopen(req_ext, timeout=3)
+                        self.assertEqual(ctx_403.exception.code, 403)
+
+                        # 未登录请求 /api/remote/custom/models -> 必须 401
+                        with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/remote/custom/models", timeout=3)
+                        self.assertEqual(ctx_401.exception.code, 401)
+                finally:
+                    lock.release()
+
+                # 8. 自动获取模型列表 (OpenAI / Anthropic / 本地回环绕过系统代理) + 思考程度参数透传与 400 自动降级 + Windows GBK 解码
+                self.assertEqual(ca.normalize_models_endpoint("https://api.deepseek.com/v1"), "https://api.deepseek.com/v1/models")
+                self.assertEqual(ca.normalize_models_endpoint("https://api.openai.com/v1/chat/completions"), "https://api.openai.com/v1/models")
+                self.assertEqual(ca.normalize_models_endpoint("https://api.anthropic.com/v1/messages", "anthropic"), "https://api.anthropic.com/v1/models")
+                self.assertTrue(ca.is_loopback_url("http://127.0.0.1:11434/v1/models"))
+                self.assertFalse(ca.is_loopback_url("https://api.deepseek.com/v1/models"))
+                self.assertEqual(ca._decode_process_bytes("中文GBK输出".encode("gbk")), "中文GBK输出")
+
+                fetch_calls = []
+                def _mock_get(url, headers=None, proxies=None, timeout=None):
+                    fetch_calls.append({"url": url, "headers": dict(headers or {})})
+                    r = MagicMock()
+                    r.status_code = 200
+                    r.json.return_value = {"data": [{"id": "deepseek-reasoner"}, {"id": "deepseek-chat"}]}
+                    return r
+
+                with patch("core.custom_agent.requests.get", side_effect=_mock_get):
+                    fm_oa = CustomAgentManager.fetch_provider_models({
+                        "id": "p_oa",
+                        "protocol": "openai",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key": "__KEEP__",
+                    })
+                    self.assertTrue(fm_oa["success"])
+                    self.assertEqual(fm_oa["models"], ["deepseek-chat", "deepseek-reasoner"])
+                    self.assertEqual(fetch_calls[-1]["headers"].get("Authorization"), "Bearer sk-deepseek-real-123456")
+                    self.assertNotIn("python-requests", str(fetch_calls[-1]["headers"].get("User-Agent", "")).lower())
+                    self.assertTrue(bool(fetch_calls[-1]["headers"].get("User-Agent")))
+
+                    fm_ant = CustomAgentManager.fetch_provider_models({
+                        "id": "p_ant",
+                        "protocol": "anthropic",
+                        "base_url": "https://api.anthropic.com",
+                        "api_key": "__KEEP__",
+                    })
+                    self.assertTrue(fm_ant["success"])
+                    self.assertEqual(fetch_calls[-1]["headers"].get("x-api-key"), "sk-ant-real-987654")
+                    self.assertEqual(fetch_calls[-1]["headers"].get("anthropic-version"), "2023-06-01")
+                    self.assertIn("Anthropic/", str(fetch_calls[-1]["headers"].get("User-Agent", "")))
+
+                # OpenAI thinking_effort=high -> 发送 reasoning_effort='high'；若返回 400 不支持该参数则自动降级重试成功
+                oa_retry_bodies = []
+                def _mock_oa_fallback(url, headers=None, json=None, proxies=None, timeout=None):
+                    import copy
+                    oa_retry_bodies.append(copy.deepcopy(json))
+                    r = MagicMock()
+                    if len(oa_retry_bodies) == 1:
+                        r.status_code = 400
+                        r.text = "Unknown parameter: 'reasoning_effort' and use max_completion_tokens"
+                    else:
+                        r.status_code = 200
+                        r.json.return_value = {"choices": [{"message": {"content": "fallback ok"}}], "usage": {}}
+                    return r
+
+                with patch("core.custom_agent.requests.post", side_effect=_mock_oa_fallback):
+                    out_fb = CustomAgentManager._call_llm_raw(
+                        provider={"protocol": "openai", "base_url": "https://api.example.com/v1", "api_key": "k1", "proxy": ""},
+                        model_name="o3-mini",
+                        system_prompt="sys",
+                        llm_history=[{"role": "user", "content": "hi"}],
+                        tools=[],
+                        thinking_effort="high",
+                    )
+                    self.assertEqual(out_fb["text"], "fallback ok")
+                    self.assertEqual(oa_retry_bodies[0].get("reasoning_effort"), "high")
+                    self.assertNotIn("reasoning_effort", oa_retry_bodies[1])
+                    self.assertIn("max_completion_tokens", oa_retry_bodies[1])
+
+                # Anthropic thinking_effort=medium -> 发送 thinking.budget_tokens=6144 & max_tokens>=10240，400 时自动降级
+                ant_retry_bodies = []
+                def _mock_ant_fallback(url, headers=None, json=None, proxies=None, timeout=None):
+                    import copy
+                    ant_retry_bodies.append(copy.deepcopy(json))
+                    r = MagicMock()
+                    if len(ant_retry_bodies) == 1:
+                        r.status_code = 400
+                        r.text = "thinking is not supported on this model"
+                    else:
+                        r.status_code = 200
+                        r.json.return_value = {"content": [{"type": "text", "text": "ant fallback ok"}], "usage": {}}
+                    return r
+
+                with patch("core.custom_agent.requests.post", side_effect=_mock_ant_fallback):
+                    out_afb = CustomAgentManager._call_llm_raw(
+                        provider={"protocol": "anthropic", "base_url": "https://api.anthropic.com", "api_key": "k2", "proxy": ""},
+                        model_name="claude-3-haiku",
+                        system_prompt="sys",
+                        llm_history=[{"role": "user", "content": "hi"}],
+                        tools=[],
+                        thinking_effort="medium",
+                    )
+                    self.assertEqual(out_afb["text"], "ant fallback ok")
+                    self.assertEqual(ant_retry_bodies[0]["thinking"]["budget_tokens"], 6144)
+                    self.assertGreaterEqual(ant_retry_bodies[0]["max_tokens"], 10240)
+                    self.assertNotIn("thinking", ant_retry_bodies[1])
+
+                # 验证 DeepSeek-R1 工具调用轮次会保留 reasoning_content
+                built_oa = CustomAgentManager._build_openai_messages(
+                    "sys",
+                    [{
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "先查文件",
+                        "tool_calls": [{"id": "c1", "name": "list_dir", "arguments": {}}],
+                    }],
+                )
+                self.assertEqual(built_oa[1].get("reasoning_content"), "先查文件")
+
+                # 9. 验证独立导航页（远程控制 / 第三方 API）、用量统计默认选「今日」、OAuth/异常重检进度 UI 与 ProxyError 直连回退
+                idx_html = (Path(__file__).parent.parent / "core" / "web" / "index.html").read_text(encoding="utf-8")
+                self.assertIn('id="tab-remote_control"', idx_html)
+                self.assertIn('id="tab-custom_api"', idx_html)
+                self.assertIn('id="pool-progress-banner"', idx_html)
+                self.assertIn('id="oauth-submit-progress-box"', idx_html)
+                self.assertIn('class="usage-seg-btn active" data-days="1"', idx_html)
+                rem_html = (Path(__file__).parent.parent / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+                self.assertIn('class="usage-pill active" data-days="1"', rem_html)
+                rt_js = (Path(__file__).parent.parent / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+                self.assertIn("id: 'remote_control'", rt_js)
+                self.assertIn("id: 'custom_api'", rt_js)
+
+                # ProxyError 时未指定专属代理自动回退直连成功
+                direct_resp = MagicMock()
+                direct_resp.status_code = 200
+                fake_sess = MagicMock()
+                fake_sess.request.return_value = direct_resp
+                with patch("core.custom_agent.requests.post", side_effect=ca.requests.exceptions.ProxyError("proxy dropped")), \
+                     patch("core.custom_agent.requests.Session", return_value=fake_sess):
+                    r_fb = ca._request_with_safe_proxy("POST", "https://api.example.com/v1/chat/completions", proxy_url="", headers={}, json={})
+                    self.assertEqual(r_fb.status_code, 200)
+                    self.assertFalse(fake_sess.trust_env)
+
+                # 10. 验证 OpenAI / Anthropic SSE 流式解析与旧工具输出自动压缩
+                oa_sse_resp = MagicMock()
+                oa_sse_resp.iter_lines.return_value = [
+                    'data: {"choices":[{"delta":{"reasoning_content":"想一想"}}]}',
+                    'data: {"choices":[{"delta":{"content":"你好"}}]}',
+                    'data: {"choices":[{"delta":{"content":"世界","tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}',
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.py\\"}"}}]}}],"usage":{"prompt_tokens":33,"completion_tokens":11}}',
+                    'data: [DONE]',
+                ]
+                seen_deltas = []
+                oa_parsed = CustomAgentManager._parse_openai_sse(oa_sse_resp, on_delta=lambda t, r: seen_deltas.append((t, r)))
+                self.assertEqual(oa_parsed["text"], "你好世界")
+                self.assertEqual(oa_parsed["reasoning"], "想一想")
+                self.assertEqual(oa_parsed["tool_calls"][0]["name"], "read_file")
+                self.assertEqual(oa_parsed["tool_calls"][0]["arguments"], {"path": "a.py"})
+                self.assertEqual(oa_parsed["usage"]["prompt_tokens"], 33)
+                self.assertTrue(len(seen_deltas) >= 1)
+
+                ant_sse_resp = MagicMock()
+                ant_sse_resp.iter_lines.return_value = [
+                    'data: {"type":"message_start","message":{"usage":{"input_tokens":55}}}',
+                    'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+                    'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析代码"}}',
+                    'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+                    'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"完成"}}',
+                    'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"list_dir"}}',
+                    'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\".\\"}"}}',
+                    'data: {"type":"message_delta","usage":{"output_tokens":22}}',
+                ]
+                ant_parsed = CustomAgentManager._parse_anthropic_sse(ant_sse_resp)
+                self.assertEqual(ant_parsed["reasoning"], "分析代码")
+                self.assertEqual(ant_parsed["text"], "完成")
+                self.assertEqual(ant_parsed["tool_calls"][0]["name"], "list_dir")
+                self.assertEqual(ant_parsed["usage"], {"prompt_tokens": 55, "completion_tokens": 22})
+
+                # 历史旧工具大段输出压缩（保留最近 2 轮完整，更早的大段被折叠且不改原列表）
+                hist = [{"role": "tool", "tool_call_id": f"t{i}", "content": "X" * 1200} for i in range(4)]
+                comp = CustomAgentManager._compact_llm_history(hist, keep_recent_tools=2, max_old_tool_chars=500)
+                self.assertIn("历史工具输出已自动压缩", comp[0]["content"])
+                self.assertIn("历史工具输出已自动压缩", comp[1]["content"])
+                self.assertEqual(len(comp[2]["content"]), 1200)
+                self.assertEqual(len(comp[3]["content"]), 1200)
+                self.assertEqual(len(hist[0]["content"]), 1200)
 
 if __name__ == "__main__":
     unittest.main()

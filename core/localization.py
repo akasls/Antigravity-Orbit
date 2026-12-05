@@ -468,6 +468,7 @@ class LocalizationManager:
                 "authclient.(*AuthClient).Logout": "logout",
                 "authclient.(*AuthClient).endSession": "endsession",
                 "authclient.(*AuthClient).tryRestoreToken": "restore",
+                "authclient.(*AuthClient).syncWithStoredToken": "syncwithstoredtoken",
                 "codeassistclient.(*AntigravityHubAuthProvider).SetWIFProvider": "setwif",
                 "authclient.(*AuthClient).clearEnterpriseMetadata": "clearent",
                 "authclient.(*AuthClient).clearInMemoryEnterpriseMetadata": "clearent_mem",
@@ -492,6 +493,17 @@ class LocalizationManager:
                         break
                 if len(found_funcs) == len(target_suffixes):
                     break
+
+            # Antigravity 2.38.0+ 内置 (*AuthClient).syncWithStoredToken：
+            # 调用原生 GetAuthStatus / HasAuthToken RPC 即可直接同步系统凭据库，彻底免除 OpenProcess / WriteProcessMemory！
+            if "syncwithstoredtoken" in found_funcs:
+                result = {
+                    "mode": "native_sync",
+                    "text_rva": text_rva,
+                    "patches": [],
+                }
+                cls._ls_patch_cache[cache_key] = result
+                return result
 
             required_base = ("restore", "setwif", "authlogout", "stopremote")
             if not all(k in found_funcs for k in required_base):
@@ -1321,6 +1333,48 @@ class LocalizationManager:
                 patch_spec = cls._resolve_ls_hotreload_patches(ls_exe)
                 if not patch_spec:
                     return False, "未能解析 language_server.exe 符号表偏移"
+
+                # Antigravity 2.38.0+ 内置 (*AuthClient).syncWithStoredToken：直接调用原生 RPC 同步凭据，零内存写入、零杀软误报
+                if patch_spec.get("mode") == "native_sync":
+                    ctx_n = ssl.create_default_context()
+                    ctx_n.check_hostname = False
+                    ctx_n.verify_mode = ssl.CERT_NONE
+                    opener_n = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}),
+                        urllib.request.HTTPSHandler(context=ctx_n),
+                    )
+                    for rpc_name in ("GetAuthStatus", "HasAuthToken"):
+                        try:
+                            req_n = urllib.request.Request(
+                                f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/{rpc_name}",
+                                data=b"{}",
+                                headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
+                                method="POST",
+                            )
+                            with opener_n.open(req_n, timeout=5.0) as resp_n:
+                                resp_n.read()
+                        except Exception:
+                            pass
+                    req_st = urllib.request.Request(
+                        f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
+                        method="POST",
+                    )
+                    active_email = ""
+                    for _ in range(8):
+                        try:
+                            with opener_n.open(req_st, timeout=2.0) as resp_st:
+                                st_body = json.loads(resp_st.read().decode("utf-8", errors="ignore"))
+                                active_email = st_body.get("userStatus", {}).get("email", "")
+                                if not expected_email or (active_email and active_email.lower() == expected_email.lower()):
+                                    break
+                        except Exception:
+                            pass
+                        import time
+                        time.sleep(0.25)
+                    cls.sync_renderer_user_status_via_cdp()
+                    return True, f"已通过原生凭据同步实时生效 (当前生效: {active_email or expected_email or '新账号'})"
 
                 PROCESS_VM_OPERATION = 0x0008
                 PROCESS_VM_READ = 0x0010

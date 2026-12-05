@@ -96,6 +96,7 @@ class SingleInstanceLock:
                 api_obj = self.api_bridge
                 web_root = _resolve_web_root()
                 remote_root = (web_root / "remote").resolve()
+                custom_chat_root = (web_root / "custom_chat").resolve()
                 server_port = self.port
 
                 class _OrbitHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -141,6 +142,81 @@ class SingleInstanceLock:
                                 self.rfile.read(length)
                         except Exception:
                             pass
+
+                    def _handle_custom_agent_get(self, sub_path: str, qs: dict) -> bool:
+                        from core.custom_agent import get_custom_agent_manager
+                        mgr = get_custom_agent_manager()
+                        if sub_path == "/models":
+                            from core.remote_control import RemoteController
+                            proj_res = RemoteController.list_projects()
+                            self._send_json(200, {
+                                "success": True,
+                                "models": mgr.list_enabled_models(),
+                                "command_approval_mode": mgr.get_default_approval_mode(),
+                                "thinking_effort": mgr.get_default_thinking_effort(),
+                                "projects": proj_res.get("projects", []) if isinstance(proj_res, dict) else [],
+                            })
+                            return True
+                        if sub_path == "/sessions":
+                            self._send_json(200, {"success": True, "sessions": mgr.list_sessions(limit=50)})
+                            return True
+                        if sub_path == "/messages":
+                            cid = (qs.get("conv_id") or [""])[0]
+                            after_s = (qs.get("after_step") or ["-1"])[0]
+                            try:
+                                after_n = int(after_s)
+                            except Exception:
+                                after_n = -1
+                            self._send_json(200, mgr.get_session_messages(cid, after_step=after_n))
+                            return True
+                        return False
+
+                    def _handle_custom_agent_post(self, sub_path: str, req_json: dict) -> bool:
+                        from core.custom_agent import get_custom_agent_manager
+                        mgr = get_custom_agent_manager()
+                        if sub_path == "/new":
+                            self._send_json(200, mgr.create_session(
+                                model_id=req_json.get("model_id", ""),
+                                workspace_path=req_json.get("workspace_path", ""),
+                                title=req_json.get("title", ""),
+                                command_approval_mode=req_json.get("command_approval_mode"),
+                                thinking_effort=req_json.get("thinking_effort"),
+                            ))
+                            return True
+                        if sub_path == "/send":
+                            self._send_json(200, mgr.send_message(
+                                text=req_json.get("text", ""),
+                                conv_id=req_json.get("conv_id", ""),
+                                model_id=req_json.get("model_id", ""),
+                                workspace_path=req_json.get("workspace_path", ""),
+                                command_approval_mode=req_json.get("command_approval_mode"),
+                                thinking_effort=req_json.get("thinking_effort"),
+                            ))
+                            return True
+                        if sub_path == "/approve":
+                            self._send_json(200, mgr.approve_command(
+                                conv_id=req_json.get("conv_id", ""),
+                                approval_id=req_json.get("approval_id", ""),
+                                decision=req_json.get("decision", "approve"),
+                            ))
+                            return True
+                        if sub_path == "/stop":
+                            self._send_json(200, mgr.stop_session(req_json.get("conv_id", "")))
+                            return True
+                        if sub_path == "/delete":
+                            self._send_json(200, mgr.delete_session(req_json.get("conv_id", "")))
+                            return True
+                        if sub_path == "/settings":
+                            self._send_json(200, mgr.update_session_settings(
+                                conv_id=req_json.get("conv_id", ""),
+                                model_id=req_json.get("model_id"),
+                                workspace_path=req_json.get("workspace_path"),
+                                command_approval_mode=req_json.get("command_approval_mode"),
+                                thinking_effort=req_json.get("thinking_effort"),
+                                title=req_json.get("title"),
+                            ))
+                            return True
+                        return False
 
                     def _send_cors_headers(self):
                         if not self._is_external_request():
@@ -257,7 +333,19 @@ class SingleInstanceLock:
                                 self._send_json(200, {"success": True, **RemoteController.get_remote_ui_state()})
                                 return
                             if req_path == "/api/remote/models":
-                                self._send_json(200, RemoteController.list_models())
+                                from core.custom_agent import CustomAgentManager
+                                m_res = RemoteController.list_models()
+                                if isinstance(m_res, dict):
+                                    m_res["custom_models"] = CustomAgentManager.list_enabled_models()
+                                    m_res["command_approval_mode"] = CustomAgentManager.get_default_approval_mode()
+                                    m_res["thinking_effort"] = CustomAgentManager.get_default_thinking_effort()
+                                self._send_json(200, m_res)
+                                return
+                            if req_path.startswith("/api/remote/custom/"):
+                                sub = req_path[len("/api/remote/custom"):]
+                                if self._handle_custom_agent_get(sub, qs):
+                                    return
+                                self._send_json(404, {"success": False, "error": "未知第三方模型接口"})
                                 return
                             if req_path == "/api/remote/projects":
                                 self._send_json(200, RemoteController.list_projects())
@@ -337,6 +425,23 @@ class SingleInstanceLock:
                         # 安全隔离：外部/隧道请求严禁访问本机免密管理面板与内部接口
                         if is_ext:
                             self._send_json(403, {"success": False, "error": "外部访问仅允许通过 /remote 认证进入"})
+                            return
+
+                        # 独立第三方模型嵌入式工作台（仅限本机 127.0.0.1 访问）
+                        if req_path == "/custom-chat":
+                            self.send_response(302)
+                            self.send_header("Location", "/custom-chat/")
+                            self.end_headers()
+                            return
+                        if req_path.startswith("/custom-chat/"):
+                            rel = req_path[len("/custom-chat/"):].lstrip("/") or "index.html"
+                            self._serve_static_file(custom_chat_root, rel)
+                            return
+                        if req_path.startswith("/api/custom/"):
+                            sub = req_path[len("/api/custom"):]
+                            if self._handle_custom_agent_get(sub, qs):
+                                return
+                            self._send_json(404, {"success": False, "error": "未知第三方模型接口"})
                             return
 
                         if req_path == "/ping":
@@ -560,6 +665,12 @@ class SingleInstanceLock:
                                     res = RemoteController.flush_queued_messages(conv_id=req_json.get("conv_id", ""))
                                     self._send_json(200, res)
                                     return
+                                if req_path.startswith("/api/remote/custom/"):
+                                    sub = req_path[len("/api/remote/custom"):]
+                                    if self._handle_custom_agent_post(sub, req_json):
+                                        return
+                                    self._send_json(404, {"success": False, "message": "未知第三方模型接口"})
+                                    return
                                 self._send_json(404, {"success": False, "message": "未知远程接口"})
                             except Exception as err:
                                 self._send_json(500, {"success": False, "message": str(err)})
@@ -569,6 +680,19 @@ class SingleInstanceLock:
                         if is_ext:
                             self._drain_request_body()
                             self._send_json(403, {"success": False, "error": "外部访问仅允许调用受鉴权的 /api/remote/* 接口"})
+                            return
+
+                        if req_path.startswith("/api/custom/"):
+                            try:
+                                length = int(self.headers.get("Content-Length", 0))
+                                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                                req_json = json.loads(raw_body) if raw_body.strip() else {}
+                                sub = req_path[len("/api/custom"):]
+                                if self._handle_custom_agent_post(sub, req_json):
+                                    return
+                                self._send_json(404, {"success": False, "message": "未知第三方模型接口"})
+                            except Exception as err:
+                                self._send_json(500, {"success": False, "message": str(err)})
                             return
 
                         if req_path == "/notify" and callback:

@@ -11,7 +11,7 @@ let appState = {
   prompt: null,
   logs: "",
   activeTab: "accounts",
-  usageDays: 7,
+  usageDays: 1,
   usageModel: "all",
   usageStats: null,
   isSaving: false,
@@ -181,9 +181,9 @@ function switchToTab(tabName) {
     silentRefreshPool();
   }
 
-  // 3b. 切换至用量统计时懒加载按日趋势与模型分布
+  // 3b. 切换至用量统计时懒加载按日趋势与模型分布（默认显示今日）
   if (tabName === 'usage') {
-    loadUsageDashboard(appState.usageDays || 7, false);
+    loadUsageDashboard(appState.usageDays || 1, false);
   }
 
   // 4. 切换至性能汉化时分析存储与刷新客户端状态
@@ -196,6 +196,17 @@ function switchToTab(tabName) {
   if (tabName === 'rules_prompts') {
     renderPromptEditor();
     renderCustomPrompts();
+  }
+
+  // 6. 切换至远程控制页时刷新公网隧道与安全审计状态
+  if (tabName === 'remote_control') {
+    refreshRemoteTunnelStatusUI();
+    loadRemoteSecurityStatus();
+  }
+
+  // 7. 切换至第三方 API 独立页时加载服务商列表
+  if (tabName === 'custom_api') {
+    loadCustomApiProviders();
   }
 }
 
@@ -219,6 +230,7 @@ async function loadInitialData() {
       // 初次载入完成，平滑关闭全屏骨架同步状态
       appState.isSyncingPool = false;
       renderAll();
+      loadCustomApiProviders();
       isAppInitializing = false;
     }
   } catch (err) {
@@ -926,7 +938,7 @@ function renderConfigForm() {
   setInput('remote-custom-public-url', custom.remote_custom_public_url || '');
   refreshRemoteTunnelStatusUI();
   loadRemoteSecurityStatus();
-  loadUsageDashboard(appState.usageDays || 7, false);
+  loadUsageDashboard(appState.usageDays || 1, false);
 }
 
 /**
@@ -1803,6 +1815,16 @@ function setupEvents() {
   const btnImportBackup = document.getElementById('btn-import-backup');
   const inputImportBackup = document.getElementById('input-import-orbit-backup');
 
+  // 第三方模型 API 管理按钮
+  const btnAddCustomProv = document.getElementById('btn-add-custom-provider');
+  const btnSaveCustomProvs = document.getElementById('btn-save-custom-providers');
+  if (btnAddCustomProv) {
+    btnAddCustomProv.addEventListener('click', handleAddCustomProvider);
+  }
+  if (btnSaveCustomProvs) {
+    btnSaveCustomProvs.addEventListener('click', handleSaveCustomProviders);
+  }
+
   if (btnExportRedacted) {
     btnExportRedacted.addEventListener('click', () => handleExportOrbitBackup(false));
   }
@@ -1925,7 +1947,7 @@ function setupEvents() {
     btnRefreshUsageDash.addEventListener('click', async () => {
       btnRefreshUsageDash.disabled = true;
       try {
-        await loadUsageDashboard(appState.usageDays || 7, true);
+        await loadUsageDashboard(appState.usageDays || 1, true);
         showToast('用量统计已刷新', 'success');
       } finally {
         btnRefreshUsageDash.disabled = false;
@@ -2027,7 +2049,7 @@ function buildUsageTrendSvg(series, isHourly = false) {
 function renderUsageDashboard() {
   const data = appState.usageStats;
   if (!data) return;
-  const daysNum = Number(data.days || appState.usageDays || 7);
+  const daysNum = Number(data.days || appState.usageDays || 1);
   const isToday = daysNum === 1;
   const t = data.today || {};
   const p = isToday ? t : (data.period || {});
@@ -2493,6 +2515,7 @@ function handleOpenOAuthModal() {
     statusBox.className = 'oauth-status-box';
     statusBox.innerHTML = '正在生成 Google 授权链接并启动本地回调监听...';
   }
+  setOAuthSubmitProgress('hidden', '', 0);
   if (modal) modal.classList.add('active');
   // 打开弹窗时自动生成授权链接并启动本地回调监听，不自动打开浏览器
   handleStartOAuthBrowser();
@@ -2501,6 +2524,7 @@ function handleOpenOAuthModal() {
 function handleCloseOAuthModal() {
   const modal = document.getElementById('modal-oauth-login');
   if (modal) modal.classList.remove('active');
+  setOAuthSubmitProgress('hidden', '', 0);
   if (oauthPollTimer) {
     clearInterval(oauthPollTimer);
     oauthPollTimer = null;
@@ -2627,31 +2651,164 @@ async function pollOAuthStatus() {
   }
 }
 
+function setOAuthSubmitProgress(stateKind, title, pct, detail = '') {
+  const box = document.getElementById('oauth-submit-progress-box');
+  const txt = document.getElementById('oauth-submit-progress-text');
+  const fill = document.getElementById('oauth-submit-progress-fill');
+  const barWrap = document.getElementById('oauth-submit-progress-bar-wrap');
+  const det = document.getElementById('oauth-submit-progress-detail');
+  if (!box) return;
+  if (stateKind === 'hidden') {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = 'block';
+  if (txt) txt.textContent = title || '';
+  if (fill) {
+    fill.style.width = `${Math.max(0, Math.min(100, Number(pct || 0)))}%`;
+    fill.style.background = stateKind === 'success' ? '#10b981' : (stateKind === 'error' ? '#ef4444' : '#3b82f6');
+  }
+  if (barWrap) barWrap.style.display = 'block';
+  if (stateKind === 'success') {
+    box.style.borderColor = 'rgba(16, 185, 129, 0.45)';
+    box.style.background = 'rgba(16, 185, 129, 0.10)';
+    if (txt) txt.style.color = '#059669';
+  } else if (stateKind === 'error') {
+    box.style.borderColor = 'rgba(239, 68, 68, 0.45)';
+    box.style.background = 'rgba(239, 68, 68, 0.08)';
+    if (txt) txt.style.color = '#dc2626';
+  } else {
+    box.style.borderColor = 'rgba(59, 130, 246, 0.35)';
+    box.style.background = 'rgba(59, 130, 246, 0.07)';
+    if (txt) txt.style.color = 'var(--text-main)';
+  }
+  if (det) {
+    if (detail) {
+      det.style.display = 'block';
+      det.textContent = detail;
+      det.style.color = stateKind === 'error' ? '#dc2626' : 'var(--text-secondary)';
+    } else {
+      det.style.display = 'none';
+      det.textContent = '';
+    }
+  }
+}
+
+function setPoolProgressBanner(stateKind, text, done, total, detail = '') {
+  const banner = document.getElementById('pool-progress-banner');
+  const txtEl = document.getElementById('pool-progress-text');
+  const cntEl = document.getElementById('pool-progress-count');
+  const fillEl = document.getElementById('pool-progress-fill');
+  const detEl = document.getElementById('pool-progress-detail');
+  const closeBtn = document.getElementById('btn-close-pool-progress');
+  if (!banner) return;
+  if (stateKind === 'hidden') {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'block';
+  const pct = total > 0 ? Math.round((done / total) * 100) : (stateKind === 'running' ? 20 : 100);
+  if (txtEl) txtEl.textContent = text || '';
+  if (cntEl) cntEl.textContent = total > 0 ? `${done}/${total} (${pct}%)` : '';
+  if (fillEl) {
+    fillEl.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    fillEl.style.background = stateKind === 'error' ? '#ef4444' : (stateKind === 'warning' ? '#f59e0b' : (stateKind === 'running' ? '#3b82f6' : '#10b981'));
+  }
+  if (stateKind === 'success') {
+    banner.style.borderColor = 'rgba(16, 185, 129, 0.45)';
+  } else if (stateKind === 'error') {
+    banner.style.borderColor = 'rgba(239, 68, 68, 0.45)';
+  } else if (stateKind === 'warning') {
+    banner.style.borderColor = 'rgba(245, 158, 11, 0.45)';
+  } else {
+    banner.style.borderColor = 'rgba(59, 130, 246, 0.35)';
+  }
+  if (detEl) {
+    if (detail) {
+      detEl.style.display = 'block';
+      detEl.textContent = detail;
+    } else {
+      detEl.style.display = 'none';
+      detEl.textContent = '';
+    }
+  }
+  if (closeBtn) {
+    closeBtn.style.display = stateKind === 'running' ? 'none' : 'inline-block';
+    closeBtn.onclick = () => { banner.style.display = 'none'; };
+  }
+}
+
 async function handleSubmitOAuthCode() {
-  const code = (document.getElementById('input-oauth-code').value || '').trim();
-  const name = (document.getElementById('input-oauth-name').value || '').trim();
+  const codeInput = document.getElementById('input-oauth-code');
+  const nameInput = document.getElementById('input-oauth-name');
+  const btn = document.getElementById('btn-submit-oauth-code');
+  const code = (codeInput ? codeInput.value : '').trim();
+  const name = (nameInput ? nameInput.value : '').trim();
   if (!code) {
+    setOAuthSubmitProgress('error', '请先粘贴授权码或回调链接', 100, '请从浏览器登录成功后的地址栏复制完整 URL 或 code=... 参数再提交。');
     showToast("请粘贴浏览器重定向网址或 code 授权码", "warning");
     return;
   }
   if (!window.pywebview || !window.pywebview.api) return;
 
-  showToast("正在提交授权并换取凭据...", "warning");
+  // 暂停后台自动轮询，防止并发消费同一个一次性 OAuth 授权码
+  if (oauthPollTimer) {
+    clearInterval(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+
+  const origBtnTxt = btn ? btn.textContent : '确认提交授权';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '验证导入中...';
+  }
+  setOAuthSubmitProgress('running', '步骤 1/2：正在用授权码向 Google 换取凭据...', 35, '请稍候，正在校验账号邮箱并同步初始配额...');
+
+  let stageTimer = setTimeout(() => {
+    setOAuthSubmitProgress('running', '步骤 2/2：正在拉取账号套餐与配额信息...', 72, '如网络较慢请稍等几秒，请勿重复点击提交。');
+  }, 1200);
+
   try {
     const res = await window.pywebview.api.submit_oauth_code(code, name);
-    showToast(res.message, res.success ? "success" : "error");
-    if (res.success) {
-      handleCloseOAuthModal();
-      const data = await window.pywebview.api.get_account_pool();
-      if (data && data.success) {
-        appState.account_pool = data.data;
-      } else if (data && data.accounts) {
-        appState.account_pool = data;
+    clearTimeout(stageTimer);
+    if (res && res.success) {
+      const acc = res.account || null;
+      const accLabel = acc && acc.email
+        ? `${acc.email}${acc.tier ? ` [${acc.tier}]` : ''}`
+        : '';
+      const okTitle = accLabel ? `✓ 登录成功：${accLabel}` : '✓ 授权登录成功';
+      setOAuthSubmitProgress('success', okTitle, 100, (res.message || '账号已成功加入账号池并刷新配额') + '（即将自动关闭弹窗）');
+      showToast(accLabel ? `登录成功：${accLabel}` : (res.message || '登录成功'), "success");
+
+      if (res.data) {
+        appState.account_pool = res.data;
+      } else {
+        const data = await window.pywebview.api.get_account_pool();
+        if (data && data.success && data.data) appState.account_pool = data.data;
+        else if (data && data.accounts) appState.account_pool = data;
       }
       renderAccountPool();
+      if (codeInput) codeInput.value = '';
+      if (nameInput) nameInput.value = '';
+      setTimeout(() => {
+        setOAuthSubmitProgress('hidden', '', 0);
+        handleCloseOAuthModal();
+      }, 1300);
+    } else {
+      const errMsg = (res && res.message) || '授权码无效或已过期，请刷新链接后重新登录获取';
+      setOAuthSubmitProgress('error', '✕ 授权登录失败', 100, errMsg);
+      showToast(errMsg, "error");
     }
   } catch (e) {
-    showToast("提交异常: " + e, "error");
+    clearTimeout(stageTimer);
+    const errTxt = `提交请求异常：${e}`;
+    setOAuthSubmitProgress('error', '✕ 授权提交异常', 100, errTxt);
+    showToast(errTxt, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origBtnTxt;
+    }
   }
 }
 
@@ -2676,52 +2833,126 @@ async function handleRestartApp() {
 async function handleRefreshAbnormalQuotas() {
   if (!window.pywebview || !window.pywebview.api) return;
   const btn = document.getElementById('btn-refresh-abnormal-quotas');
-  if (btn) { btn.disabled = true; btn.classList.add('loading'); }
-  showToast("正在重新检测受限与异常账号...", "info");
+  const allAccounts = (appState.account_pool && Array.isArray(appState.account_pool.accounts))
+    ? appState.account_pool.accounts
+    : [];
+  const targets = allAccounts.filter(acc => {
+    const q = acc.quota || {};
+    const st = String(q.status || acc.status || '').toUpperCase();
+    return ['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) || Boolean(q.error);
+  });
+
+  if (!targets.length) {
+    setPoolProgressBanner('success', '当前没有受限或异常账号，无需重检', 1, 1);
+    showToast("当前没有异常账号，无需重检", "info");
+    return;
+  }
+
+  const origBtnTxt = btn ? btn.textContent : '重检异常';
+  if (btn) { btn.disabled = true; btn.classList.add('loading'); btn.textContent = `重检中 0/${targets.length}`; }
+
+  let recovered = 0;
+  let needVerify = 0;
+  let bannedOrRestricted = 0;
+  let failedOrExpired = 0;
+
   try {
-    const res = await window.pywebview.api.refresh_abnormal_quotas();
-    showToast((res && res.message) || "异常账号重检完成", (res && res.success) ? "success" : "error");
-    if (res && res.data) {
-      appState.account_pool = res.data;
-    } else {
-      const data = await window.pywebview.api.get_account_pool();
-      if (data && data.success && data.data) appState.account_pool = data.data;
-      else if (data && data.accounts) appState.account_pool = data;
+    for (let i = 0; i < targets.length; i++) {
+      const acc = targets[i];
+      const email = acc.email || acc.name || acc.id;
+      setPoolProgressBanner('running', `正在重检异常账号：${email}`, i, targets.length, `已完成 ${i} / ${targets.length} 个`);
+      if (btn) btn.textContent = `重检中 ${i + 1}/${targets.length}`;
+      try {
+        const res = await window.pywebview.api.refresh_account_quota(acc.id);
+        if (res && res.data) {
+          appState.account_pool = res.data;
+          renderAccountPool();
+        }
+        const q = (res && res.quota) || {};
+        const st = String(q.status || '').toUpperCase();
+        const fi = q.forbidden_info || {};
+        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && !q.error) {
+          recovered++;
+        } else if (st === 'FORBIDDEN' || st === 'RESTRICTED') {
+          if (fi.reason_type === 'VALIDATION_REQUIRED') needVerify++;
+          else bannedOrRestricted++;
+        } else {
+          failedOrExpired++;
+        }
+      } catch (_) {
+        failedOrExpired++;
+      }
+      if (i < targets.length - 1) {
+        await new Promise(r => setTimeout(r, 250));
+      }
     }
-    renderAccountPool();
+
+    const parts = [];
+    if (recovered > 0) parts.push(`恢复可用 ${recovered} 个`);
+    if (needVerify > 0) parts.push(`待验证 ${needVerify} 个`);
+    if (bannedOrRestricted > 0) parts.push(`已封禁/受限 ${bannedOrRestricted} 个`);
+    if (failedOrExpired > 0) parts.push(`失效/检测失败 ${failedOrExpired} 个`);
+    const summaryDetail = parts.join(' · ') || '全部检测结束';
+    const finalKind = recovered > 0 ? 'success' : (failedOrExpired === targets.length ? 'error' : 'warning');
+    const finalTitle = `✓ 异常账号重检完成（共 ${targets.length} 个）`;
+    setPoolProgressBanner(finalKind, finalTitle, targets.length, targets.length, summaryDetail);
+    showToast(`${finalTitle}：${summaryDetail}`, finalKind === 'error' ? 'error' : 'success');
   } catch (e) {
+    setPoolProgressBanner('error', '✕ 重检异常账号中断', 0, targets.length, String(e));
     showToast("重检异常账号失败: " + e, "error");
   } finally {
-    if (btn) { btn.disabled = false; btn.classList.remove('loading'); }
+    if (btn) { btn.disabled = false; btn.classList.remove('loading'); btn.textContent = origBtnTxt; }
+    renderAccountPool();
   }
 }
 
 async function handleRefreshAllQuotas() {
   if (!window.pywebview || !window.pywebview.api) return;
   const btn = document.getElementById('btn-refresh-all-quotas');
-  if (btn) btn.classList.add('loading');
-  showToast("正在批量刷新所有账号配额...", "warning");
-  appState.isSyncingPool = true;
-  renderAccountPool();
+  const allAccounts = (appState.account_pool && Array.isArray(appState.account_pool.accounts))
+    ? appState.account_pool.accounts
+    : [];
+  if (!allAccounts.length) {
+    showToast("当前账号池为空", "info");
+    return;
+  }
 
+  if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+  let okCount = 0;
+  let abnCount = 0;
   try {
-    const res = await window.pywebview.api.refresh_all_quotas();
-    showToast(res.message, res.success ? "success" : "error");
-    if (res && res.data) {
-      appState.account_pool = res.data;
-    } else {
-      const data = await window.pywebview.api.get_account_pool();
-      if (data && data.success) {
-        appState.account_pool = data.data;
-      } else if (data && data.accounts) {
-        appState.account_pool = data;
+    for (let i = 0; i < allAccounts.length; i++) {
+      const acc = allAccounts[i];
+      const email = acc.email || acc.name || acc.id;
+      setPoolProgressBanner('running', `正在刷新账号配额：${email}`, i, allAccounts.length, `进度 ${i} / ${allAccounts.length}`);
+      try {
+        const res = await window.pywebview.api.refresh_account_quota(acc.id);
+        if (res && res.data) {
+          appState.account_pool = res.data;
+          renderAccountPool();
+        }
+        const q = (res && res.quota) || {};
+        const st = String(q.status || '').toUpperCase();
+        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && !q.error) {
+          okCount++;
+        } else {
+          abnCount++;
+        }
+      } catch (_) {
+        abnCount++;
+      }
+      if (i < allAccounts.length - 1) {
+        await new Promise(r => setTimeout(r, 200));
       }
     }
+    const detail = `正常可用 ${okCount} 个 · 受限/异常 ${abnCount} 个`;
+    setPoolProgressBanner('success', `✓ 全部配额刷新完成（共 ${allAccounts.length} 个）`, allAccounts.length, allAccounts.length, detail);
+    showToast(`刷新完成：${detail}`, "success");
   } catch (e) {
+    setPoolProgressBanner('error', '✕ 批量刷新中断', 0, allAccounts.length, String(e));
     showToast("刷新失败: " + e, "error");
   } finally {
-    appState.isSyncingPool = false;
-    if (btn) btn.classList.remove('loading');
+    if (btn) { btn.disabled = false; btn.classList.remove('loading'); }
     renderAccountPool();
   }
 }
@@ -3669,4 +3900,287 @@ function renderMockData() {
   };
   renderAll();
   renderUsageDashboard();
+}
+
+// =========================================================================
+// 第三方模型 API（独立开发引擎）管理逻辑
+// =========================================================================
+let customProvidersState = [];
+
+async function loadCustomApiProviders() {
+  if (!window.pywebview || !window.pywebview.api || typeof window.pywebview.api.get_custom_api_providers !== 'function') {
+    return;
+  }
+  try {
+    const res = await window.pywebview.api.get_custom_api_providers();
+    if (res && res.success) {
+      customProvidersState = Array.isArray(res.providers) ? res.providers.map(p => ({ ...p, api_key: '' })) : [];
+      const sel = document.getElementById('custom-agent-approval-mode');
+      if (sel && res.command_approval_mode) {
+        sel.value = res.command_approval_mode === 'auto' ? 'auto' : 'ask';
+      }
+      const selThink = document.getElementById('custom-agent-thinking-effort');
+      if (selThink && res.thinking_effort) {
+        selThink.value = res.thinking_effort;
+      }
+      renderCustomApiProviders();
+    }
+  } catch (err) {
+    console.error('加载第三方 API 配置失败:', err);
+  }
+}
+
+function handleAddCustomProvider() {
+  customProvidersState = collectCustomProvidersFromDom();
+  customProvidersState.push({
+    id: 'prov_' + Math.random().toString(36).slice(2, 10),
+    name: '',
+    protocol: 'openai',
+    base_url: '',
+    api_key: '',
+    has_api_key: false,
+    api_key_masked: '',
+    models: [],
+    enabled: true,
+    proxy: ''
+  });
+  renderCustomApiProviders();
+}
+
+function collectCustomProvidersFromDom() {
+  const listEl = document.getElementById('custom-api-providers-list');
+  if (!listEl) return customProvidersState;
+  const cards = listEl.querySelectorAll('.custom-provider-item');
+  const out = [];
+  cards.forEach((card, idx) => {
+    const base = customProvidersState[idx] || {};
+    const name = (card.querySelector('.cp-name')?.value || '').trim();
+    const protocol = (card.querySelector('.cp-protocol')?.value || 'openai').trim();
+    const base_url = (card.querySelector('.cp-url')?.value || '').trim();
+    const api_key_in = (card.querySelector('.cp-key')?.value || '').trim();
+    const modelsRaw = (card.querySelector('.cp-models')?.value || '').trim();
+    const proxy = (card.querySelector('.cp-proxy')?.value || '').trim();
+    const enabled = Boolean(card.querySelector('.cp-enabled')?.checked);
+    const models = modelsRaw.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
+    out.push({
+      id: base.id || ('prov_' + Math.random().toString(36).slice(2, 10)),
+      name: name || '第三方 API',
+      protocol: protocol === 'anthropic' ? 'anthropic' : 'openai',
+      base_url,
+      api_key: api_key_in || (base.has_api_key ? '__KEEP__' : ''),
+      has_api_key: Boolean(api_key_in || base.has_api_key),
+      api_key_masked: base.api_key_masked || '',
+      models,
+      enabled,
+      proxy
+    });
+  });
+  return out;
+}
+
+function renderCustomApiProviders() {
+  const listEl = document.getElementById('custom-api-providers-list');
+  if (!listEl) return;
+  if (!customProvidersState.length) {
+    listEl.innerHTML = '<div style="font-size: 12.5px; color: var(--text-muted); padding: 12px; text-align: center; border: 1px dashed var(--border-color); border-radius: 8px;">暂未配置第三方 API 服务商，点击右上角「+ 添加服务商」开始接入（支持 OpenAI 兼容 / Anthropic 原生协议）</div>';
+    return;
+  }
+
+  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  listEl.innerHTML = customProvidersState.map((p, idx) => {
+    const modelsText = Array.isArray(p.models) ? p.models.join(', ') : String(p.models || '');
+    const keyPlaceholder = p.has_api_key
+      ? `已保存 (${p.api_key_masked || '***'})，留空保持不变`
+      : (p.protocol === 'anthropic' ? 'sk-ant-...' : 'sk-...');
+    return `
+      <div class="custom-provider-item" data-idx="${idx}" style="border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; background: var(--bg-card, transparent); display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px;">
+            <label class="switch" style="transform: scale(0.88);">
+              <input type="checkbox" class="cp-enabled" ${p.enabled !== false ? 'checked' : ''}>
+              <span class="slider"></span>
+            </label>
+            <input type="text" class="input-clean cp-name" value="${esc(p.name)}" placeholder="服务商名称 (如 DeepSeek / Claude)" style="max-width: 170px;">
+            <select class="select-clean cp-protocol" style="max-width: 175px;">
+              <option value="openai" ${p.protocol !== 'anthropic' ? 'selected' : ''}>OpenAI 兼容协议</option>
+              <option value="anthropic" ${p.protocol === 'anthropic' ? 'selected' : ''}>Anthropic 原生协议</option>
+            </select>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-secondary btn-sm cp-btn-fetch">获取模型</button>
+            <button type="button" class="btn btn-secondary btn-sm cp-btn-test">测试连接</button>
+            <button type="button" class="btn btn-secondary btn-sm cp-btn-del" style="color: #dc2626;">删除</button>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <input type="text" class="input-clean cp-url" value="${esc(p.base_url)}" placeholder="Base URL (例如: https://api.deepseek.com/v1)">
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <input type="password" class="input-clean cp-key" value="${esc(p.api_key && p.api_key !== '__KEEP__' ? p.api_key : '')}" placeholder="${esc(keyPlaceholder)}" autocomplete="new-password" style="flex: 1;">
+            <button type="button" class="btn btn-secondary btn-sm cp-btn-eye" style="padding: 4px 8px; flex-shrink: 0;" title="显示或隐藏 API Key">显示</button>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <input type="text" class="input-clean cp-models" value="${esc(modelsText)}" placeholder="模型列表，逗号分隔（也可点上方「获取模型」自动拉取勾选）">
+          <input type="text" class="input-clean cp-proxy" value="${esc(p.proxy)}" placeholder="专属代理 (可选，如 http://127.0.0.1:10808，本机地址自动直连)">
+        </div>
+        <div class="cp-fetched-picker" style="display: none; border-top: 1px dashed var(--border-color); padding-top: 8px; margin-top: 2px;"></div>
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('.custom-provider-item').forEach((card, idx) => {
+    const btnFetch = card.querySelector('.cp-btn-fetch');
+    const btnDel = card.querySelector('.cp-btn-del');
+    const btnTest = card.querySelector('.cp-btn-test');
+    const pickerEl = card.querySelector('.cp-fetched-picker');
+    const modelsInput = card.querySelector('.cp-models');
+
+    const parseCurrentModels = () =>
+      (modelsInput?.value || '').split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
+
+    const renderFetchedPicker = (fetchedModels, filterText = '') => {
+      if (!pickerEl) return;
+      const q = String(filterText || '').trim().toLowerCase();
+      const selectedSet = new Set(parseCurrentModels());
+      const filtered = q ? fetchedModels.filter(m => m.toLowerCase().includes(q)) : fetchedModels;
+      pickerEl.style.display = 'block';
+      pickerEl.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <input type="text" class="input-clean cp-picker-search" value="${esc(filterText)}" placeholder="搜索已获取的模型 (共 ${fetchedModels.length} 个，已选 ${selectedSet.size} 个)..." style="flex:1;min-width:180px;padding:4px 8px;font-size:12px;">
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-secondary btn-sm cp-pick-all">全选筛选</button>
+            <button type="button" class="btn btn-secondary btn-sm cp-pick-clear">清空</button>
+            <button type="button" class="btn btn-secondary btn-sm cp-pick-close">收起</button>
+          </div>
+        </div>
+        <div class="cp-picker-grid" style="display:flex;flex-wrap:wrap;gap:6px;max-height:170px;overflow-y:auto;padding:2px 0;">
+          ${filtered.slice(0, 150).map(m => {
+            const active = selectedSet.has(m);
+            return `<button type="button" class="cp-model-chip" data-mid="${esc(m)}" style="font-size:11.5px;padding:3px 9px;border-radius:999px;cursor:pointer;border:1px solid ${active ? '#10b981' : 'var(--border-color)'};background:${active ? 'rgba(16,185,129,0.14)' : 'transparent'};color:${active ? '#059669' : 'var(--text-secondary)'};">${active ? '✓ ' : '+ '}${esc(m)}</button>`;
+          }).join('')}
+          ${filtered.length > 150 ? `<div style="width:100%;font-size:11px;color:var(--text-muted);">仅展示前 150 个结果，请输入关键词缩小筛选范围</div>` : ''}
+        </div>
+      `;
+      const searchIn = pickerEl.querySelector('.cp-picker-search');
+      if (searchIn) {
+        searchIn.focus();
+        searchIn.setSelectionRange(searchIn.value.length, searchIn.value.length);
+        searchIn.addEventListener('input', () => renderFetchedPicker(fetchedModels, searchIn.value));
+      }
+      pickerEl.querySelectorAll('.cp-model-chip').forEach(chip => {
+        chip.addEventListener('click', () => {
+          const mid = chip.getAttribute('data-mid');
+          const cur = parseCurrentModels();
+          const pos = cur.indexOf(mid);
+          if (pos >= 0) cur.splice(pos, 1);
+          else cur.push(mid);
+          if (modelsInput) modelsInput.value = cur.join(', ');
+          renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
+        });
+      });
+      pickerEl.querySelector('.cp-pick-all')?.addEventListener('click', () => {
+        const cur = new Set(parseCurrentModels());
+        filtered.slice(0, 50).forEach(m => cur.add(m));
+        if (modelsInput) modelsInput.value = Array.from(cur).join(', ');
+        renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
+      });
+      pickerEl.querySelector('.cp-pick-clear')?.addEventListener('click', () => {
+        if (modelsInput) modelsInput.value = '';
+        renderFetchedPicker(fetchedModels, searchIn ? searchIn.value : '');
+      });
+      pickerEl.querySelector('.cp-pick-close')?.addEventListener('click', () => {
+        pickerEl.style.display = 'none';
+      });
+    };
+
+    if (btnFetch) {
+      btnFetch.addEventListener('click', async () => {
+        if (!window.pywebview?.api?.fetch_custom_api_models) return;
+        const snapshot = collectCustomProvidersFromDom();
+        customProvidersState = snapshot;
+        const item = snapshot[idx];
+        if (!item) return;
+        const origTxt = btnFetch.textContent;
+        btnFetch.disabled = true;
+        btnFetch.textContent = '拉取中...';
+        try {
+          const res = await window.pywebview.api.fetch_custom_api_models(item);
+          if (res && res.success && Array.isArray(res.models) && res.models.length) {
+            showToast(res.message || `已获取 ${res.models.length} 个模型`, 'success');
+            renderFetchedPicker(res.models, '');
+          } else {
+            showToast((res && res.message) || '未能获取到模型列表', 'error');
+          }
+        } catch (err) {
+          showToast('获取模型列表异常: ' + err, 'error');
+        } finally {
+          btnFetch.disabled = false;
+          btnFetch.textContent = origTxt;
+        }
+      });
+    }
+    const btnEye = card.querySelector('.cp-btn-eye');
+    const keyInput = card.querySelector('.cp-key');
+    if (btnEye && keyInput) {
+      btnEye.addEventListener('click', () => {
+        const show = keyInput.type === 'password';
+        keyInput.type = show ? 'text' : 'password';
+        btnEye.textContent = show ? '隐藏' : '显示';
+      });
+    }
+    if (btnDel) {
+      btnDel.addEventListener('click', () => {
+        const provName = (card.querySelector('.cp-name')?.value || '').trim() || '该第三方服务商';
+        if (!confirm(`确定删除服务商「${provName}」吗？（删除后需点击右上角「保存配置」生效）`)) return;
+        customProvidersState = collectCustomProvidersFromDom();
+        customProvidersState.splice(idx, 1);
+        renderCustomApiProviders();
+      });
+    }
+    if (btnTest) {
+      btnTest.addEventListener('click', async () => {
+        const snapshot = collectCustomProvidersFromDom();
+        customProvidersState = snapshot;
+        const item = snapshot[idx];
+        if (!item) return;
+        const origTxt = btnTest.textContent;
+        btnTest.disabled = true;
+        btnTest.textContent = '测试中...';
+        try {
+          const res = await window.pywebview.api.test_custom_api_provider(item);
+          if (res && res.success) {
+            showToast(res.message || '连接测试成功', 'success');
+          } else {
+            showToast((res && res.message) || '连接测试失败', 'error');
+          }
+        } catch (err) {
+          showToast('测试请求异常: ' + err, 'error');
+        } finally {
+          btnTest.disabled = false;
+          btnTest.textContent = origTxt;
+        }
+      });
+    }
+  });
+}
+
+async function handleSaveCustomProviders() {
+  if (!window.pywebview || !window.pywebview.api || typeof window.pywebview.api.save_custom_api_providers !== 'function') {
+    return;
+  }
+  const list = collectCustomProvidersFromDom();
+  const mode = (document.getElementById('custom-agent-approval-mode')?.value || 'ask') === 'auto' ? 'auto' : 'ask';
+  const effort = document.getElementById('custom-agent-thinking-effort')?.value || 'auto';
+  try {
+    const res = await window.pywebview.api.save_custom_api_providers(list, mode, effort);
+    if (res && res.success) {
+      customProvidersState = Array.isArray(res.providers) ? res.providers.map(p => ({ ...p, api_key: '' })) : [];
+      renderCustomApiProviders();
+      showToast(res.message || '已保存第三方模型 API 配置', 'success');
+    } else {
+      showToast((res && res.message) || '保存失败', 'error');
+    }
+  } catch (err) {
+    showToast('保存第三方 API 配置异常: ' + err, 'error');
+  }
 }

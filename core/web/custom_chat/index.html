@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Orbit · 第三方模型独立工作台</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f6f7f9;
+      --bg-card: #ffffff;
+      --text: #18181b;
+      --text-sec: #52525b;
+      --text-muted: #71717a;
+      --border: #e4e4e7;
+      --accent: #18181b;
+      --accent-fg: #ffffff;
+      --user-bg: #f4f4f5;
+      --code-bg: #f4f4f5;
+      --ok: #15803d;
+      --warn: #b45309;
+      --warn-bg: rgba(245, 158, 11, 0.10);
+      --err: #dc2626;
+      --err-bg: rgba(220, 38, 38, 0.08);
+      --shield-bg: rgba(16, 185, 129, 0.10);
+      --shield-fg: #047857;
+    }
+    html[data-theme="dark"] {
+      --bg: #18181b;
+      --bg-soft: #202024;
+      --bg-card: #222226;
+      --text: #f4f4f5;
+      --text-sec: #d4d4d8;
+      --text-muted: #a1a1aa;
+      --border: #2e2e33;
+      --accent: #f4f4f5;
+      --accent-fg: #18181b;
+      --user-bg: #27272a;
+      --code-bg: #111114;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
+      --err: #f87171;
+      --err-bg: rgba(248, 113, 113, 0.12);
+      --shield-bg: rgba(52, 211, 153, 0.12);
+      --shield-fg: #34d399;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; width: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px; line-height: 1.6;
+      overflow: hidden;
+    }
+    .app { display: flex; flex-direction: column; height: 100%; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 14px; border-bottom: 1px solid var(--border);
+      background: var(--bg); flex-shrink: 0; flex-wrap: wrap;
+    }
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill-shield {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11.5px; font-weight: 500;
+      padding: 3px 9px; border-radius: 999px;
+      background: var(--shield-bg); color: var(--shield-fg);
+    }
+    select.clean-sel, button.clean-btn {
+      font-family: inherit; font-size: 12.5px;
+      border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg-soft); color: var(--text);
+      padding: 5px 10px; cursor: pointer; outline: none;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    select.clean-sel:hover, button.clean-btn:hover { border-color: var(--text-muted); }
+    button.btn-primary {
+      background: var(--accent); color: var(--accent-fg); border-color: transparent; font-weight: 500;
+    }
+    button.btn-danger { color: var(--err); border-color: rgba(220,38,38,0.35); background: var(--err-bg); }
+    button.btn-return {
+      background: transparent; color: var(--text); border: 1px solid var(--border); font-weight: 500;
+    }
+    .messages {
+      flex: 1; overflow-y: auto; padding: 18px 20px 24px;
+      display: flex; flex-direction: column; gap: 14px;
+      max-width: 920px; width: 100%; margin: 0 auto;
+    }
+    .empty-state {
+      margin: auto; text-align: center; max-width: 480px; color: var(--text-muted);
+      padding: 28px 16px;
+    }
+    .empty-state h3 { margin: 0 0 8px; color: var(--text); font-size: 16px; font-weight: 600; }
+    .empty-state p { margin: 4px 0; font-size: 12.5px; }
+    .msg-row { display: flex; flex-direction: column; gap: 4px; }
+    .msg-row.user { align-items: flex-end; }
+    .msg-row.assistant, .msg-row.tool, .msg-row.error { align-items: flex-start; }
+    .bubble {
+      max-width: 92%; padding: 10px 14px; border-radius: 12px;
+      word-break: break-word;
+    }
+    .msg-row.user .bubble {
+      background: var(--user-bg); color: var(--text); white-space: pre-wrap;
+    }
+    .msg-row.assistant .bubble {
+      background: transparent; padding: 4px 2px; max-width: 100%; width: 100%;
+    }
+    .msg-row.error .bubble {
+      background: var(--err-bg); color: var(--err); border: 1px solid rgba(220,38,38,0.28); font-size: 12.5px;
+    }
+    details.tool-box, details.reason-box {
+      width: 100%; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--bg-soft); padding: 6px 10px; font-size: 12px;
+    }
+    details.tool-box summary, details.reason-box summary {
+      cursor: pointer; color: var(--text-sec); font-weight: 500; user-select: none;
+    }
+    details pre {
+      margin: 6px 0 0; padding: 8px; border-radius: 6px;
+      background: var(--code-bg); overflow-x: auto; max-height: 260px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px;
+      white-space: pre-wrap;
+    }
+    .md-body p { margin: 0 0 8px; }
+    .md-body p:last-child { margin-bottom: 0; }
+    .md-body pre {
+      margin: 8px 0; padding: 0; border-radius: 8px;
+      background: var(--code-bg); border: 1px solid var(--border);
+      overflow: hidden; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+    }
+    .code-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 10px; border-bottom: 1px solid var(--border);
+      font-size: 11px; color: var(--text-muted); background: var(--bg-soft);
+    }
+    .code-copy-btn, .msg-copy-btn {
+      font-family: inherit; font-size: 11px; padding: 2px 7px; border-radius: 5px;
+      border: 1px solid var(--border); background: transparent; color: var(--text-sec); cursor: pointer;
+    }
+    .code-copy-btn:hover, .msg-copy-btn:hover { background: var(--user-bg); color: var(--text); }
+    .md-body pre code { display: block; padding: 10px 12px; overflow-x: auto; background: transparent; }
+    .md-body code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 12px;
+    }
+    .usage-pill {
+      font-size: 11.5px; color: var(--text-muted); padding: 3px 8px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg-soft); font-variant-numeric: tabular-nums;
+    }
+    .md-body ul, .md-body ol { margin: 4px 0 8px 18px; padding: 0; }
+    .approval-card {
+      max-width: 920px; width: calc(100% - 32px); margin: 0 auto 10px;
+      border: 1px solid rgba(245, 158, 11, 0.45); background: var(--warn-bg);
+      border-radius: 12px; padding: 12px 14px; flex-shrink: 0;
+    }
+    .approval-title { font-weight: 600; color: var(--warn); font-size: 13px; margin-bottom: 6px; }
+    .approval-cmd {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 7px 10px; margin-bottom: 10px; word-break: break-all;
+    }
+    .approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .composer-wrap {
+      max-width: 920px; width: 100%; margin: 0 auto;
+      padding: 8px 16px 14px; flex-shrink: 0;
+    }
+    .composer {
+      border: 1px solid var(--border); border-radius: 14px;
+      background: var(--bg-card); padding: 10px 12px 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+    }
+    .composer textarea {
+      width: 100%; border: none; outline: none; resize: none;
+      background: transparent; color: var(--text); font-family: inherit; font-size: 13.5px;
+      min-height: 44px; max-height: 180px; line-height: 1.5;
+    }
+    .composer-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .composer-left, .composer-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .status-dot {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted);
+    }
+    .dot-pulse {
+      width: 7px; height: 7px; border-radius: 50%; background: #10b981;
+      animation: pulse 1.2s infinite;
+    }
+    @keyframes pulse { 0%,100% { opacity: 0.35; } 50% { opacity: 1; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="topbar">
+      <div class="topbar-left">
+        <span class="pill-shield" title="仅直连您配置的第三方 API，绝不访问或泄露任何 Google/反重力凭证">● 第三方独立引擎 · 零 Google 凭证</span>
+        <select id="sel-workspace" class="clean-sel" title="选择当前开发项目目录"></select>
+        <select id="sel-session" class="clean-sel" title="切换或新建第三方模型会话"></select>
+        <button type="button" id="btn-new-sess" class="clean-btn">+ 新对话</button>
+        <button type="button" id="btn-del-sess" class="clean-btn btn-danger" style="display:none;" title="删除当前第三方会话">删除</button>
+      </div>
+      <div class="topbar-right">
+        <span id="usage-badge" class="usage-pill" style="display:none;" title="当前会话累计 Token 消耗"></span>
+        <button type="button" id="btn-return-native" class="clean-btn btn-return">↩ 切回反重力原生模型</button>
+      </div>
+    </div>
+
+    <div id="messages" class="messages"></div>
+
+    <div id="approval-box" class="approval-card" style="display:none;">
+      <div class="approval-title">⚠ 第三方模型请求执行终端命令，请审批</div>
+      <div id="approval-cmd" class="approval-cmd"></div>
+      <div class="approval-actions">
+        <button type="button" id="btn-ap-once" class="clean-btn btn-primary">批准执行本次</button>
+        <button type="button" id="btn-ap-all" class="clean-btn">批准并本会话自动放行</button>
+        <button type="button" id="btn-ap-deny" class="clean-btn btn-danger">拒绝执行</button>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input-msg" placeholder="向第三方模型下达开发任务（Enter 发送，Shift+Enter 换行）..."></textarea>
+        <div class="composer-bar">
+          <div class="composer-left">
+            <select id="sel-model" class="clean-sel" title="选择第三方模型或切回反重力原生模型"></select>
+            <select id="sel-thinking" class="clean-sel" title="选择模型思考程度">
+              <option value="auto">思考：默认</option>
+              <option value="off">思考：关闭</option>
+              <option value="low">思考：低</option>
+              <option value="medium">思考：中</option>
+              <option value="high">思考：高</option>
+            </select>
+            <button type="button" id="btn-approval-toggle" class="clean-btn" title="切换终端命令执行权限">🛡 命令需审批</button>
+          </div>
+          <div class="composer-right">
+            <span id="run-indicator" class="status-dot" style="display:none;"><span class="dot-pulse"></span>执行中...</span>
+            <button type="button" id="btn-stop" class="clean-btn btn-danger" style="display:none;">停止</button>
+            <button type="button" id="btn-send" class="clean-btn btn-primary">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const qs = new URLSearchParams(window.location.search);
+      const state = {
+        models: [],
+        projects: [],
+        sessions: [],
+        activeConvId: '',
+        selectedModel: qs.get('model') || '',
+        selectedWorkspace: qs.get('workspace') || '',
+        approvalMode: 'ask',
+        thinkingEffort: qs.get('thinking') || '',
+        messages: [],
+        maxStep: -1,
+        isRunning: false,
+        pendingApproval: null,
+        streamingDraft: null,
+        sessionUsage: null,
+        pollTimer: null
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function applyTheme(t) {
+        const theme = (t === 'dark') ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', theme);
+      }
+      applyTheme(qs.get('theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+
+      function escHtml(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function fmtTok(n) {
+        const v = Number(n || 0);
+        if (v >= 1000000) return (v / 1000000).toFixed(2) + 'M';
+        if (v >= 1000) return (v / 1000).toFixed(1) + 'K';
+        return String(v);
+      }
+
+      function copyText(txt, btnEl) {
+        const done = () => {
+          if (!btnEl) return;
+          const old = btnEl.textContent;
+          btnEl.textContent = '✓ 已复制';
+          setTimeout(() => { btnEl.textContent = old; }, 1200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done).catch(() => {});
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = txt; document.body.appendChild(ta); ta.select();
+          try { document.execCommand('copy'); done(); } catch (_) {}
+          ta.remove();
+        }
+      }
+
+      function renderMarkdown(raw) {
+        let s = escHtml(raw || '');
+        const blocks = [];
+        s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+          const idx = blocks.length;
+          const lTag = lang ? escHtml(lang) : 'code';
+          blocks.push(`<pre><div class="code-head"><span>${lTag}</span><button type="button" class="code-copy-btn">复制代码</button></div><code>${code}</code></pre>`);
+          return '@@CODEBLOCK_' + idx + '@@';
+        });
+        s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+        s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+        const lines = s.split('\n');
+        let html = '';
+        let inList = false;
+        for (const ln of lines) {
+          if (/^\s*[-*]\s+/.test(ln)) {
+            if (!inList) { html += '<ul>'; inList = true; }
+            html += '<li>' + ln.replace(/^\s*[-*]\s+/, '') + '</li>';
+          } else {
+            if (inList) { html += '</ul>'; inList = false; }
+            if (ln.trim()) html += '<p>' + ln + '</p>';
+          }
+        }
+        if (inList) html += '</ul>';
+        blocks.forEach((b, idx) => { html = html.replace('@@CODEBLOCK_' + idx + '@@', b); });
+        return html || '<p></p>';
+      }
+
+      async function api(path, opts) {
+        const resp = await fetch(path, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}));
+        return resp.json();
+      }
+
+      function renderApprovalBtn() {
+        const btn = $('btn-approval-toggle');
+        if (!btn) return;
+        btn.textContent = state.approvalMode === 'auto' ? '⚡ 命令自动放行' : '🛡 命令需审批';
+      }
+
+      function renderSelectors() {
+        const selM = $('sel-model');
+        if (selM) {
+          let html = '';
+          state.models.forEach((m) => {
+            html += `<option value="${escHtml(m.id)}">${escHtml(m.display_label)} [${escHtml(m.protocol_tag)}]</option>`;
+          });
+          html += `<option value="__RETURN_NATIVE__">↩ 切回反重力原生模型</option>`;
+          selM.innerHTML = html;
+          if (!state.selectedModel || !state.models.some(m => m.id === state.selectedModel)) {
+            state.selectedModel = state.models[0] ? state.models[0].id : '';
+          }
+          if (state.selectedModel) selM.value = state.selectedModel;
+        }
+
+        const selW = $('sel-workspace');
+        if (selW) {
+          let wHtml = '<option value="">未绑定项目（纯对话）</option>';
+          state.projects.forEach((p) => {
+            const val = p.path || '';
+            const lbl = p.name ? `${p.name} (${val})` : val;
+            wHtml += `<option value="${escHtml(val)}">${escHtml(lbl)}</option>`;
+          });
+          if (state.selectedWorkspace && !state.projects.some(p => p.path === state.selectedWorkspace)) {
+            const matchByName = state.projects.find(p => p.name && p.name.toLowerCase() === state.selectedWorkspace.toLowerCase());
+            if (matchByName) {
+              state.selectedWorkspace = matchByName.path;
+            } else if (/^[a-zA-Z]:[\\/]|^\//.test(state.selectedWorkspace)) {
+              wHtml += `<option value="${escHtml(state.selectedWorkspace)}">${escHtml(state.selectedWorkspace)}</option>`;
+            }
+          } else if (!state.selectedWorkspace && state.projects[0]) {
+            state.selectedWorkspace = state.projects[0].path;
+          }
+          wHtml += '<option value="__CUSTOM_WS__">📁 手动输入本地项目路径...</option>';
+          selW.innerHTML = wHtml;
+          selW.value = state.selectedWorkspace || '';
+        }
+
+        const selS = $('sel-session');
+        if (selS) {
+          let sHtml = '<option value="">新对话（未开始）</option>';
+          state.sessions.forEach((s) => {
+            sHtml += `<option value="${escHtml(s.id)}">${escHtml(s.title)} · ${escHtml(s.workspace_name)}</option>`;
+          });
+          selS.innerHTML = sHtml;
+          selS.value = state.activeConvId || '';
+        }
+        const btnDel = $('btn-del-sess');
+        if (btnDel) btnDel.style.display = state.activeConvId ? 'inline-flex' : 'none';
+        const selT = $('sel-thinking');
+        if (selT) selT.value = state.thinkingEffort || 'auto';
+        renderApprovalBtn();
+      }
+
+      function renderMessages() {
+        const box = $('messages');
+        if (!box) return;
+        const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+        const hasDraft = state.streamingDraft && (state.streamingDraft.text || state.streamingDraft.reasoning);
+        if (!state.messages.length && !hasDraft) {
+          const curModel = state.models.find(m => m.id === state.selectedModel);
+          box.innerHTML = `
+            <div class="empty-state">
+              <h3>${curModel ? escHtml(curModel.display_label) : '第三方模型工作台'}</h3>
+              <p>独立于反重力原生模型运行，使用您自己的第三方 API 密钥直接协助当前项目开发。</p>
+              <p>内置工具：读取 / 局部编辑 / 创建文件 / 代码搜索 / 终端命令（默认需您审批）。</p>
+            </div>
+          `;
+        } else {
+          let html = state.messages.map((m, mIdx) => {
+            if (m.role === 'user') {
+              return `<div class="msg-row user"><div class="bubble">${escHtml(m.text)}</div></div>`;
+            }
+            if (m.role === 'error') {
+              return `<div class="msg-row error"><div class="bubble">${escHtml(m.text)}</div></div>`;
+            }
+            if (m.role === 'tool') {
+              const argsStr = m.tool_args ? JSON.stringify(m.tool_args) : '';
+              return `<div class="msg-row tool"><details class="tool-box"><summary>🔧 工具：${escHtml(m.tool_name || 'tool')} ${escHtml(argsStr.slice(0, 90))}</summary><pre>${escHtml(m.text || '')}</pre></details></div>`;
+            }
+            const reasonHtml = m.reasoning
+              ? `<details class="reason-box"><summary>💭 思考过程</summary><pre>${escHtml(m.reasoning)}</pre></details>`
+              : '';
+            const textHtml = m.text
+              ? `<div class="bubble md-body">${renderMarkdown(m.text)}</div><div style="margin-top:2px;"><button type="button" class="msg-copy-btn" data-msg-idx="${mIdx}">复制回复</button></div>`
+              : '';
+            return `<div class="msg-row assistant">${reasonHtml}${textHtml}</div>`;
+          }).join('');
+          if (hasDraft) {
+            const dr = state.streamingDraft;
+            const dReason = dr.reasoning
+              ? `<details class="reason-box" open><summary>💭 实时思考中...</summary><pre>${escHtml(dr.reasoning)}</pre></details>`
+              : '';
+            const dText = dr.text
+              ? `<div class="bubble md-body">${renderMarkdown(dr.text)}</div>`
+              : '';
+            html += `<div class="msg-row assistant" id="live-stream-row">${dReason}${dText}</div>`;
+          }
+          box.innerHTML = html;
+          box.querySelectorAll('.code-copy-btn').forEach((b) => {
+            b.addEventListener('click', () => {
+              const codeEl = b.closest('pre') && b.closest('pre').querySelector('code');
+              if (codeEl) copyText(codeEl.textContent || '', b);
+            });
+          });
+          box.querySelectorAll('.msg-copy-btn').forEach((b) => {
+            b.addEventListener('click', () => {
+              const idx = Number(b.getAttribute('data-msg-idx'));
+              const item = state.messages[idx];
+              if (item && item.text) copyText(item.text, b);
+            });
+          });
+        }
+        const uBadge = $('usage-badge');
+        if (uBadge) {
+          const u = state.sessionUsage;
+          if (u && ((u.prompt_tokens || 0) + (u.completion_tokens || 0) > 0)) {
+            uBadge.style.display = 'inline-flex';
+            uBadge.textContent = `Token: 入 ${fmtTok(u.prompt_tokens)} · 出 ${fmtTok(u.completion_tokens)}`;
+          } else {
+            uBadge.style.display = 'none';
+          }
+        }
+        if (nearBottom) box.scrollTop = box.scrollHeight;
+
+        const apBox = $('approval-box');
+        if (state.pendingApproval) {
+          apBox.style.display = 'block';
+          $('approval-cmd').textContent = `[${state.pendingApproval.cwd || '.'}] $ ${state.pendingApproval.command || ''}`;
+        } else {
+          apBox.style.display = 'none';
+        }
+        $('run-indicator').style.display = state.isRunning ? 'inline-flex' : 'none';
+        $('btn-stop').style.display = state.isRunning ? 'inline-flex' : 'none';
+        $('btn-send').disabled = state.isRunning;
+      }
+
+      async function loadMeta() {
+        const [mRes, sRes] = await Promise.all([
+          api('/api/custom/models'),
+          api('/api/custom/sessions')
+        ]);
+        if (mRes && mRes.success) {
+          state.models = mRes.models || [];
+          state.projects = mRes.projects || [];
+          state.approvalMode = mRes.command_approval_mode || 'ask';
+          if (!state.thinkingEffort) state.thinkingEffort = mRes.thinking_effort || 'auto';
+        }
+        if (sRes && sRes.success) {
+          state.sessions = sRes.sessions || [];
+        }
+        renderSelectors();
+        renderMessages();
+      }
+
+      async function pollActive() {
+        if (!state.activeConvId) return;
+        try {
+          const res = await api(`/api/custom/messages?conv_id=${encodeURIComponent(state.activeConvId)}&after_step=${state.maxStep}`);
+          if (res && res.success) {
+            const newMsgs = res.messages || [];
+            if (newMsgs.length) {
+              state.messages = state.messages.concat(newMsgs);
+              state.maxStep = res.max_step;
+            }
+            const prevRun = state.isRunning;
+            state.isRunning = Boolean(res.is_running);
+            state.pendingApproval = res.pending_approval || null;
+            state.streamingDraft = res.streaming_draft || null;
+            if (res.session) {
+              if (res.session.usage) state.sessionUsage = res.session.usage;
+              if (res.session.command_approval_mode) {
+                state.approvalMode = res.session.command_approval_mode;
+                renderApprovalBtn();
+              }
+            }
+            renderMessages();
+            if (prevRun && !state.isRunning) {
+              const sRes = await api('/api/custom/sessions');
+              if (sRes && sRes.success) { state.sessions = sRes.sessions || []; renderSelectors(); }
+            }
+          }
+        } catch (_) {}
+      }
+
+      async function selectSession(cid) {
+        state.activeConvId = cid || '';
+        state.messages = [];
+        state.maxStep = -1;
+        state.pendingApproval = null;
+        state.streamingDraft = null;
+        state.sessionUsage = null;
+        state.isRunning = false;
+        if (!cid) { renderMessages(); return; }
+        const res = await api(`/api/custom/messages?conv_id=${encodeURIComponent(cid)}&after_step=-1`);
+        if (res && res.success) {
+          state.messages = res.messages || [];
+          state.maxStep = res.max_step;
+          state.isRunning = Boolean(res.is_running);
+          state.pendingApproval = res.pending_approval || null;
+          state.streamingDraft = res.streaming_draft || null;
+          if (res.session) {
+            if (res.session.usage) state.sessionUsage = res.session.usage;
+            if (res.session.model_id) state.selectedModel = res.session.model_id;
+            if (res.session.workspace_path) state.selectedWorkspace = res.session.workspace_path;
+            if (res.session.command_approval_mode) state.approvalMode = res.session.command_approval_mode;
+            if (res.session.thinking_effort) state.thinkingEffort = res.session.thinking_effort;
+          }
+          renderSelectors();
+        }
+        renderMessages();
+      }
+
+      async function handleSend() {
+        const input = $('input-msg');
+        const txt = (input.value || '').trim();
+        if (!txt || state.isRunning) return;
+        if (!state.selectedModel) {
+          alert('请先在 Orbit 设置中配置并启用至少一个第三方模型 API');
+          return;
+        }
+        input.value = '';
+        const res = await api('/api/custom/send', {
+          method: 'POST',
+          body: JSON.stringify({
+            text: txt,
+            conv_id: state.activeConvId,
+            model_id: state.selectedModel,
+            workspace_path: state.selectedWorkspace,
+            command_approval_mode: state.approvalMode,
+            thinking_effort: state.thinkingEffort || 'auto'
+          })
+        });
+        if (res && res.success) {
+          const isNew = !state.activeConvId;
+          state.activeConvId = res.conv_id;
+          state.isRunning = true;
+          if (isNew) {
+            const sRes = await api('/api/custom/sessions');
+            if (sRes && sRes.success) state.sessions = sRes.sessions || [];
+            renderSelectors();
+          }
+          await pollActive();
+        } else {
+          alert((res && res.message) || '发送失败');
+        }
+      }
+
+      function returnToNative() {
+        try { window.parent.postMessage({ type: 'orbit-custom-close' }, '*'); } catch (_) {}
+      }
+
+      $('btn-return-native').addEventListener('click', returnToNative);
+      $('btn-new-sess').addEventListener('click', () => { selectSession(''); $('sel-session').value = ''; renderSelectors(); });
+      $('btn-del-sess').addEventListener('click', async () => {
+        if (!state.activeConvId) return;
+        if (!confirm('确定删除当前第三方模型会话记录吗？')) return;
+        await api('/api/custom/delete', { method: 'POST', body: JSON.stringify({ conv_id: state.activeConvId }) });
+        state.activeConvId = '';
+        await loadMeta();
+        selectSession('');
+      });
+      $('sel-session').addEventListener('change', (e) => selectSession(e.target.value));
+      $('sel-workspace').addEventListener('change', async (e) => {
+        if (e.target.value === '__CUSTOM_WS__') {
+          const customDir = prompt('请输入本地项目根目录绝对路径（如 D:\\dev\\my-app）：', state.selectedWorkspace || '');
+          if (customDir && customDir.trim()) {
+            state.selectedWorkspace = customDir.trim();
+            renderSelectors();
+          } else {
+            e.target.value = state.selectedWorkspace || '';
+            return;
+          }
+        } else {
+          state.selectedWorkspace = e.target.value;
+        }
+        if (state.activeConvId) {
+          await api('/api/custom/settings', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: state.activeConvId, workspace_path: state.selectedWorkspace })
+          });
+        }
+      });
+      $('sel-thinking').addEventListener('change', async (e) => {
+        state.thinkingEffort = e.target.value || 'auto';
+        if (state.activeConvId) {
+          await api('/api/custom/settings', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: state.activeConvId, thinking_effort: state.thinkingEffort })
+          });
+        }
+      });
+      $('sel-model').addEventListener('change', async (e) => {
+        if (e.target.value === '__RETURN_NATIVE__') {
+          returnToNative();
+          return;
+        }
+        state.selectedModel = e.target.value;
+        if (state.activeConvId) {
+          await api('/api/custom/settings', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: state.activeConvId, model_id: state.selectedModel })
+          });
+        }
+        renderMessages();
+      });
+      $('btn-approval-toggle').addEventListener('click', async () => {
+        state.approvalMode = state.approvalMode === 'auto' ? 'ask' : 'auto';
+        renderApprovalBtn();
+        if (state.activeConvId) {
+          await api('/api/custom/settings', {
+            method: 'POST',
+            body: JSON.stringify({ conv_id: state.activeConvId, command_approval_mode: state.approvalMode })
+          });
+        }
+      });
+      $('btn-send').addEventListener('click', handleSend);
+      $('input-msg').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          handleSend();
+        }
+      });
+      $('btn-stop').addEventListener('click', async () => {
+        if (!state.activeConvId) return;
+        await api('/api/custom/stop', { method: 'POST', body: JSON.stringify({ conv_id: state.activeConvId }) });
+        await pollActive();
+      });
+
+      async function sendApproval(decision) {
+        if (!state.activeConvId || !state.pendingApproval) return;
+        await api('/api/custom/approve', {
+          method: 'POST',
+          body: JSON.stringify({
+            conv_id: state.activeConvId,
+            approval_id: state.pendingApproval.id,
+            decision
+          })
+        });
+        await pollActive();
+      }
+      $('btn-ap-once').addEventListener('click', () => sendApproval('approve'));
+      $('btn-ap-all').addEventListener('click', () => sendApproval('approve_all'));
+      $('btn-ap-deny').addEventListener('click', () => sendApproval('reject'));
+
+      window.addEventListener('message', async (ev) => {
+        const d = ev && ev.data;
+        if (!d || typeof d !== 'object') return;
+        if (d.type === 'orbit-theme') applyTheme(d.theme);
+        if (d.type === 'orbit-custom-switch') {
+          if (d.theme) applyTheme(d.theme);
+          if (d.model) state.selectedModel = d.model;
+          if (d.workspace) state.selectedWorkspace = d.workspace;
+          if (d.thinking) state.thinkingEffort = d.thinking;
+          await loadMeta();
+        }
+      });
+
+      loadMeta();
+      state.pollTimer = setInterval(() => {
+        if (state.activeConvId && (state.isRunning || state.pendingApproval)) {
+          pollActive();
+        }
+      }, 450);
+    })();
+  </script>
+</body>
+</html>
