@@ -99,6 +99,30 @@ class SingleInstanceLock:
                 server_port = self.port
 
                 class _OrbitHttpHandler(http.server.BaseHTTPRequestHandler):
+                    timeout = 30  # 防止公网/移动端半开连接无限阻塞工作线程
+
+                    def _read_json_body(self, max_bytes: int = 5 * 1024 * 1024) -> dict | None:
+                        try:
+                            length = int(self.headers.get("Content-Length", 0) or 0)
+                        except (TypeError, ValueError):
+                            self._send_json(400, {"success": False, "error": "无效的 Content-Length", "message": "无效的 Content-Length"})
+                            return None
+                        if length < 0:
+                            self._send_json(400, {"success": False, "error": "无效的 Content-Length", "message": "无效的 Content-Length"})
+                            return None
+                        if length > max_bytes:
+                            self._send_json(413, {"success": False, "error": "请求体超过大小限制", "message": "请求体超过大小限制"})
+                            return None
+                        raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+                        if not raw_body.strip():
+                            return {}
+                        try:
+                            parsed_body = json.loads(raw_body)
+                            return parsed_body if isinstance(parsed_body, dict) else {}
+                        except Exception:
+                            self._send_json(400, {"success": False, "error": "JSON 请求体格式无效", "message": "JSON 请求体格式无效"})
+                            return None
+
                     def _is_external_request(self) -> bool:
                         client_ip = (self.client_address[0] if self.client_address else "") or ""
                         if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
@@ -415,9 +439,9 @@ class SingleInstanceLock:
                         # 远程控制登录 / 登出 / 受保护控制动作
                         if req_path == "/api/remote/login":
                             try:
-                                length = int(self.headers.get("Content-Length", 0))
-                                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-                                req_json = json.loads(raw_body) if raw_body.strip() else {}
+                                req_json = self._read_json_body(max_bytes=64 * 1024)
+                                if req_json is None:
+                                    return
                                 input_pw = str(req_json.get("password") or "")
                                 from core.config import load_config
                                 from core.remote_control import get_auth_manager
@@ -464,9 +488,9 @@ class SingleInstanceLock:
                                 self._send_json(401, {"success": False, "message": err_auth})
                                 return
                             try:
-                                length = int(self.headers.get("Content-Length", 0))
-                                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-                                req_json = json.loads(raw_body) if raw_body.strip() else {}
+                                req_json = self._read_json_body(max_bytes=25 * 1024 * 1024)
+                                if req_json is None:
+                                    return
                                 from core.remote_control import RemoteController
                                 if req_path == "/api/remote/send":
                                     res = RemoteController.send_message(
@@ -573,9 +597,9 @@ class SingleInstanceLock:
 
                         if req_path == "/notify" and callback:
                             try:
-                                length = int(self.headers.get("Content-Length", 0))
-                                body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-                                data = json.loads(body)
+                                data = self._read_json_body(max_bytes=5 * 1024 * 1024)
+                                if data is None:
+                                    return
                                 proj = str(data.get("project_name") or "").strip() or "默认工程"
                                 status = data.get("status", "正常完成")
                                 summary = data.get("summary", "")
@@ -584,17 +608,17 @@ class SingleInstanceLock:
                                     try:
                                         from core.config import DB_PATH
                                         if DB_PATH.exists():
+                                            from contextlib import closing as _closing
                                             import sqlite3 as _sqlite3
                                             import urllib.parse as _up
-                                            _con = _sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)
-                                            _cur = _con.cursor()
-                                            _cols = {r[1] for r in _cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-                                            _where = "WHERE COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in _cols else ""
-                                            _cid_col = "conversation_id" if "conversation_id" in _cols else ("id" if "id" in _cols else "''")
-                                            _row = _cur.execute(
-                                                f"SELECT {_cid_col}, title, workspace_uris FROM conversation_summaries {_where} ORDER BY last_modified_time DESC LIMIT 1;"
-                                            ).fetchone()
-                                            _con.close()
+                                            with _closing(_sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)) as _con:
+                                                _cur = _con.cursor()
+                                                _cols = {r[1] for r in _cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                                                _where = "WHERE COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in _cols else ""
+                                                _cid_col = "conversation_id" if "conversation_id" in _cols else ("id" if "id" in _cols else "''")
+                                                _row = _cur.execute(
+                                                    f"SELECT {_cid_col}, title, workspace_uris FROM conversation_summaries {_where} ORDER BY last_modified_time DESC LIMIT 1;"
+                                                ).fetchone()
                                             if _row:
                                                 _cid, _t, _uris = str(_row[0] or ""), _row[1] or "", _row[2] or ""
                                                 if not conv_id_arg and _cid:
@@ -626,8 +650,9 @@ class SingleInstanceLock:
 
                         # 嵌入式 Orbit API 网关: POST /api/<method_name>
                         if req_path.startswith("/api/"):
-                            length = int(self.headers.get("Content-Length", 0))
-                            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                            req_json = self._read_json_body(max_bytes=5 * 1024 * 1024)
+                            if req_json is None:
+                                return
                             if api_obj is None:
                                 self._send_json(503, {"success": False, "error": "OrbitApi 尚未初始化"})
                                 return
@@ -640,7 +665,6 @@ class SingleInstanceLock:
                                 self._send_json(404, {"success": False, "error": f"接口不可调用: {method_name}"})
                                 return
                             try:
-                                req_json = json.loads(raw_body) if raw_body.strip() else {}
                                 args = req_json.get("args", []) if isinstance(req_json, dict) else []
                                 kwargs = req_json.get("kwargs", {}) if isinstance(req_json, dict) else {}
                                 if not isinstance(args, list):

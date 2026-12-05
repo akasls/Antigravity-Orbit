@@ -5442,5 +5442,45 @@ process.stdout.write(JSON.stringify({
         self.assertLess(out["queriesDuringBurst"], 15)
         self.assertGreater(out["queriesAfterTrailing"], out["queriesDuringBurst"])
 
+        # 5. 验证 HTTP 处理器具备 30s 超时、超限请求体返回 413、坏 JSON 返回 400，且全部 sqlite3.connect 均使用 closing() 兜底
+        import socket
+        import urllib.error
+        import urllib.request
+        for py_rel in ("core/monitor.py", "core/remote_control.py", "core/utils.py"):
+            py_src = (root_dir / py_rel).read_text(encoding="utf-8")
+            for ln in py_src.splitlines():
+                if "sqlite3.connect(" in ln:
+                    self.assertIn("closing(", ln, f"Unwrapped sqlite3.connect in {py_rel}: {ln}")
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        lock = core_utils.SingleInstanceLock(port=port, notify_callback=lambda *_: None)
+        self.assertTrue(lock.acquire())
+        try:
+            self.assertEqual(getattr(lock.httpd.RequestHandlerClass, "timeout", None), 30)
+            req_big = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/login",
+                data=b"x" * 16,
+                headers={"Content-Type": "application/json", "Content-Length": str(100 * 1024)},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_413:
+                urllib.request.urlopen(req_big, timeout=3)
+            self.assertEqual(ctx_413.exception.code, 413)
+
+            req_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/remote/login",
+                data=b"{bad-json",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                urllib.request.urlopen(req_bad, timeout=3)
+            self.assertEqual(ctx_400.exception.code, 400)
+        finally:
+            lock.release()
+
 if __name__ == "__main__":
     unittest.main()

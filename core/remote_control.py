@@ -22,6 +22,7 @@ import threading
 import subprocess
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1003,13 +1004,12 @@ class RemoteController:
         if not DB_PATH.exists():
             return mapping
         try:
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
-            cur = con.cursor()
-            cur.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries;")
-            for cid, raw_uris in cur.fetchall():
-                if cid:
-                    mapping[str(cid)] = cls._decode_workspace_project(raw_uris)
-            con.close()
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
+                cur = con.cursor()
+                cur.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries;")
+                for cid, raw_uris in cur.fetchall():
+                    if cid:
+                        mapping[str(cid)] = cls._decode_workspace_project(raw_uris)
         except Exception:
             pass
         return mapping
@@ -1079,24 +1079,23 @@ class RemoteController:
             return []
         rows = []
         try:
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
-            cur = con.cursor()
-            try:
-                cur.execute(
-                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name, project_id "
-                    "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
-                    (max(1, min(200, int(limit) * 3)),),
-                )
-                has_hierarchy = True
-            except sqlite3.OperationalError:
-                cur.execute(
-                    "SELECT conversation_id, title, status, not_fully_idle, workspace_uris "
-                    "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
-                    (max(1, min(200, int(limit) * 2)),),
-                )
-                has_hierarchy = False
-            rows = cur.fetchall()
-            con.close()
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
+                cur = con.cursor()
+                try:
+                    cur.execute(
+                        "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name, project_id "
+                        "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
+                        (max(1, min(200, int(limit) * 3)),),
+                    )
+                    has_hierarchy = True
+                except sqlite3.OperationalError:
+                    cur.execute(
+                        "SELECT conversation_id, title, status, not_fully_idle, workspace_uris "
+                        "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
+                        (max(1, min(200, int(limit) * 2)),),
+                    )
+                    has_hierarchy = False
+                rows = cur.fetchall()
         except Exception:
             return []
 
@@ -1604,17 +1603,16 @@ class RemoteController:
         try:
             if not DB_PATH.exists():
                 return 0
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)
-            cur = con.cursor()
-            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-            cnt = 0
-            if "parent_conversation_id" in cols:
-                row = cur.execute(
-                    "SELECT COUNT(*) FROM conversation_summaries WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR COALESCE(not_fully_idle, 0) != 0);",
-                    (cid,),
-                ).fetchone()
-                cnt = int(row[0] or 0) if row else 0
-            con.close()
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.0)) as con:
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                cnt = 0
+                if "parent_conversation_id" in cols:
+                    row = cur.execute(
+                        "SELECT COUNT(*) FROM conversation_summaries WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR COALESCE(not_fully_idle, 0) != 0);",
+                        (cid,),
+                    ).fetchone()
+                    cnt = int(row[0] or 0) if row else 0
             return cnt
         except Exception:
             return 0
@@ -1859,11 +1857,10 @@ class RemoteController:
         proj_name = "默认工程"
         try:
             if DB_PATH.exists():
-                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
-                cur = con.cursor()
-                cur.execute("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
-                row = cur.fetchone()
-                con.close()
+                with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
+                    cur = con.cursor()
+                    cur.execute("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
+                    row = cur.fetchone()
                 if row:
                     if row[0] and str(row[0]).strip():
                         title = str(row[0]).strip()
@@ -1945,11 +1942,10 @@ class RemoteController:
     def _is_db_conversation_running(cid: str) -> bool:
         try:
             if DB_PATH.exists():
-                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
-                cur = con.cursor()
-                cur.execute("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
-                r = cur.fetchone()
-                con.close()
+                with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                    cur = con.cursor()
+                    cur.execute("SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?;", (cid,))
+                    r = cur.fetchone()
                 if r:
                     return bool(r[0] == "CASCADE_RUN_STATUS_RUNNING" or r[1])
         except Exception:

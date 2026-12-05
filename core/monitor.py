@@ -6,6 +6,7 @@ import sqlite3
 import re
 import threading
 import urllib.parse
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -43,100 +44,97 @@ class AntigravityMonitor:
         if not DB_PATH.exists():
             return None
         try:
-            # 使用只读模式连接 SQLite，避免与正在写入的反重力产生文件锁冲突
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
-            cur = con.cursor()
-            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-            has_hierarchy = {"parent_conversation_id", "nesting_depth", "agent_name"}.issubset(cols)
-            has_killed = "killed" in cols
+            # 使用只读模式连接 SQLite，并由 closing 保障异常路径即时释放只读句柄
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                has_hierarchy = {"parent_conversation_id", "nesting_depth", "agent_name"}.issubset(cols)
+                has_killed = "killed" in cols
 
-            select_fields = ["title", "status", "not_fully_idle", "workspace_uris"]
-            if has_hierarchy:
-                select_fields.extend(["parent_conversation_id", "nesting_depth", "agent_name"])
-            if has_killed:
-                select_fields.append("killed")
+                select_fields = ["title", "status", "not_fully_idle", "workspace_uris"]
+                if has_hierarchy:
+                    select_fields.extend(["parent_conversation_id", "nesting_depth", "agent_name"])
+                if has_killed:
+                    select_fields.append("killed")
 
-            cur.execute(
-                f"SELECT {', '.join(select_fields)} FROM conversation_summaries WHERE conversation_id = ?;",
-                (conv_id,)
-            )
-            row = cur.fetchone()
-            if not row:
-                con.close()
-                return None
+                cur.execute(
+                    f"SELECT {', '.join(select_fields)} FROM conversation_summaries WHERE conversation_id = ?;",
+                    (conv_id,)
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
 
-            idx = 4
-            title, status, not_fully_idle, workspace_uris = row[:4]
-            if has_hierarchy:
-                parent_conv_id, nesting_depth, agent_name = row[idx:idx + 3]
-                idx += 3
-            else:
-                parent_conv_id, nesting_depth, agent_name = "", 0, ""
+                idx = 4
+                title, status, not_fully_idle, workspace_uris = row[:4]
+                if has_hierarchy:
+                    parent_conv_id, nesting_depth, agent_name = row[idx:idx + 3]
+                    idx += 3
+                else:
+                    parent_conv_id, nesting_depth, agent_name = "", 0, ""
 
-            is_subagent = bool(
-                (parent_conv_id and str(parent_conv_id).strip())
-                or int(nesting_depth or 0) > 0
-                or (agent_name and str(agent_name).strip())
-            )
-            if not is_subagent:
-                try:
-                    cur.execute("SELECT 1 FROM conversation_parents WHERE conversation_id = ? LIMIT 1;", (conv_id,))
-                    if cur.fetchone():
-                        is_subagent = True
-                except sqlite3.OperationalError:
-                    pass
+                is_subagent = bool(
+                    (parent_conv_id and str(parent_conv_id).strip())
+                    or int(nesting_depth or 0) > 0
+                    or (agent_name and str(agent_name).strip())
+                )
+                if not is_subagent:
+                    try:
+                        cur.execute("SELECT 1 FROM conversation_parents WHERE conversation_id = ? LIMIT 1;", (conv_id,))
+                        if cur.fetchone():
+                            is_subagent = True
+                    except sqlite3.OperationalError:
+                        pass
 
-            # 递归检查该主会话及其全部后代子代理（兼顾 parent_conversation_id 与 conversation_parents 表）
-            has_running_children = False
-            if not is_subagent:
-                children_map: dict[str, set[str]] = {}
-                state_map: dict[str, tuple[str, int, int]] = {}
-                try:
-                    sum_cols = "conversation_id, status, not_fully_idle"
-                    if has_hierarchy:
-                        sum_cols += ", parent_conversation_id"
-                    if has_killed:
-                        sum_cols += ", killed"
-                    for s_row in cur.execute(f"SELECT {sum_cols} FROM conversation_summaries;").fetchall():
-                        c_id = s_row[0]
-                        c_status = s_row[1] or ""
-                        c_nfi = int(s_row[2] or 0)
-                        c_idx = 3
-                        c_parent = ""
+                # 递归检查该主会话及其全部后代子代理（兼顾 parent_conversation_id 与 conversation_parents 表）
+                has_running_children = False
+                if not is_subagent:
+                    children_map: dict[str, set[str]] = {}
+                    state_map: dict[str, tuple[str, int, int]] = {}
+                    try:
+                        sum_cols = "conversation_id, status, not_fully_idle"
                         if has_hierarchy:
-                            c_parent = str(s_row[c_idx] or "").strip()
-                            c_idx += 1
-                        c_killed = int(s_row[c_idx] or 0) if has_killed else 0
-                        state_map[c_id] = (c_status, c_nfi, c_killed)
-                        if c_parent:
-                            children_map.setdefault(c_parent, set()).add(c_id)
-                except sqlite3.OperationalError:
-                    pass
-                try:
-                    for p_cid, p_pid in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
-                        if p_pid:
-                            children_map.setdefault(str(p_pid).strip(), set()).add(p_cid)
-                except sqlite3.OperationalError:
-                    pass
+                            sum_cols += ", parent_conversation_id"
+                        if has_killed:
+                            sum_cols += ", killed"
+                        for s_row in cur.execute(f"SELECT {sum_cols} FROM conversation_summaries;").fetchall():
+                            c_id = s_row[0]
+                            c_status = s_row[1] or ""
+                            c_nfi = int(s_row[2] or 0)
+                            c_idx = 3
+                            c_parent = ""
+                            if has_hierarchy:
+                                c_parent = str(s_row[c_idx] or "").strip()
+                                c_idx += 1
+                            c_killed = int(s_row[c_idx] or 0) if has_killed else 0
+                            state_map[c_id] = (c_status, c_nfi, c_killed)
+                            if c_parent:
+                                children_map.setdefault(c_parent, set()).add(c_id)
+                    except sqlite3.OperationalError:
+                        pass
+                    try:
+                        for p_cid, p_pid in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
+                            if p_pid:
+                                children_map.setdefault(str(p_pid).strip(), set()).add(p_cid)
+                    except sqlite3.OperationalError:
+                        pass
 
-                visited_desc: set[str] = {conv_id}
-                queue = list(children_map.get(conv_id, ()))
-                while queue:
-                    child_id = queue.pop(0)
-                    if not child_id or child_id in visited_desc:
-                        continue
-                    visited_desc.add(child_id)
-                    c_state = state_map.get(child_id)
-                    if c_state is not None:
-                        c_status, c_nfi, c_killed = c_state
-                        if not c_killed and (c_status != "CASCADE_RUN_STATUS_IDLE" or bool(c_nfi)):
-                            has_running_children = True
-                            break
-                    for nxt in children_map.get(child_id, ()):
-                        if nxt not in visited_desc:
-                            queue.append(nxt)
-
-            con.close()
+                    visited_desc: set[str] = {conv_id}
+                    queue = list(children_map.get(conv_id, ()))
+                    while queue:
+                        child_id = queue.pop(0)
+                        if not child_id or child_id in visited_desc:
+                            continue
+                        visited_desc.add(child_id)
+                        c_state = state_map.get(child_id)
+                        if c_state is not None:
+                            c_status, c_nfi, c_killed = c_state
+                            if not c_killed and (c_status != "CASCADE_RUN_STATUS_IDLE" or bool(c_nfi)):
+                                has_running_children = True
+                                break
+                        for nxt in children_map.get(child_id, ()):
+                            if nxt not in visited_desc:
+                                queue.append(nxt)
             proj_name = ""
             if workspace_uris:
                 try:
@@ -618,31 +616,30 @@ class AntigravityMonitor:
             resolved_title = resolved_title.split(" / ")[-1].strip()
         if not target_cid and DB_PATH.exists():
             try:
-                con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
-                cur = con.cursor()
-                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-                parent_filter = "COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else "1=1"
-                row = None
-                if resolved_title:
-                    row = cur.execute(
-                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) = LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
-                        (resolved_title,)
-                    ).fetchone()
+                with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                    cur = con.cursor()
+                    cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                    parent_filter = "COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else "1=1"
+                    row = None
+                    if resolved_title:
+                        row = cur.execute(
+                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) = LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
+                            (resolved_title,)
+                        ).fetchone()
+                        if not row:
+                            row = cur.execute(
+                                f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
+                                (f"{resolved_title[:48]}%",)
+                            ).fetchone()
+                        if not row:
+                            row = cur.execute(
+                                f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
+                                (f"%{resolved_title[:48]}%",)
+                            ).fetchone()
                     if not row:
                         row = cur.execute(
-                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
-                            (f"{resolved_title[:48]}%",)
+                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} ORDER BY last_modified_time DESC LIMIT 1;"
                         ).fetchone()
-                    if not row:
-                        row = cur.execute(
-                            f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} AND LOWER(title) LIKE LOWER(?) ORDER BY last_modified_time DESC LIMIT 1;",
-                            (f"%{resolved_title[:48]}%",)
-                        ).fetchone()
-                if not row:
-                    row = cur.execute(
-                        f"SELECT conversation_id, title FROM conversation_summaries WHERE {parent_filter} ORDER BY last_modified_time DESC LIMIT 1;"
-                    ).fetchone()
-                con.close()
                 if row:
                     target_cid = row[0] or ""
                     resolved_title = row[1] or resolved_title
