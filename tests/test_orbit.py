@@ -4114,7 +4114,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v4", sw_txt)
+        self.assertIn("orbit-remote-v5", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5326,9 +5326,9 @@ process.stdout.write(JSON.stringify({
         self.assertIn("if (!/[A-Za-z]/.test(raw)) return null;", rt_js)
         self.assertIn("if (norm.length < 15) return null;", rt_js)
 
-        # 2. PWA Service Worker 缓存版本为 orbit-remote-v4
+        # 2. PWA Service Worker 缓存版本为 orbit-remote-v5
         sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v4", sw_txt)
+        self.assertIn("orbit-remote-v5", sw_txt)
 
         # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
         with tempfile.TemporaryDirectory() as td:
@@ -5591,6 +5591,55 @@ process.stdout.write(JSON.stringify({
         self.assertIn("【Antigravity 账号凭据预警】", format_notification("Antigravity Orbit", "账号凭据已失效", "detail"))
         self.assertIn("【Antigravity 账号受限预警】", format_notification("Antigravity Orbit", "账号受限预警 (待验证)", "detail"))
         self.assertIn("【Antigravity Orbit 安全告警】", format_notification("Antigravity Orbit", "远程安全告警", "detail"))
+
+    def test_remote_mobile_safari_chrome_color_fix(self):
+        """验证移动端 iOS Safari 顶/底栏防发灰修复：color-scheme、绝对定位抽屉遮罩、伪元素弹窗蒙层与主题同步"""
+        import re
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
+        js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        html_txt = (root / "core" / "web" / "remote" / "index.html").read_text(encoding="utf-8")
+        sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
+
+        # 1. CSS 声明 color-scheme 与根背景、overscroll-behavior
+        self.assertIn("color-scheme: light;", css_txt)
+        self.assertIn("color-scheme: dark;", css_txt)
+        self.assertIn("overscroll-behavior: none;", css_txt)
+        self.assertRegex(css_txt, r"\.app-shell\s*\{[^}]*position:\s*relative;")
+
+        # 2. .drawer-backdrop 与移动端 .sidebar 必须采用 position: absolute（避免触发 iOS Safari PageColorSampler 染灰）
+        drawer_m = re.search(r"\.drawer-backdrop\s*\{([^}]*)\}", css_txt)
+        self.assertIsNotNone(drawer_m)
+        self.assertIn("position: absolute;", drawer_m.group(1))
+        self.assertNotIn("position: fixed;", drawer_m.group(1))
+
+        mobile_idx = css_txt.find("@media (max-width: 768px)")
+        self.assertGreater(mobile_idx, 0)
+        mobile_css = css_txt[mobile_idx:]
+        sidebar_m = re.search(r"\.sidebar\s*\{([^}]*)\}", mobile_css)
+        self.assertIsNotNone(sidebar_m)
+        self.assertIn("position: absolute;", sidebar_m.group(1))
+        self.assertNotIn("position: fixed;", sidebar_m.group(1))
+        self.assertIn("env(safe-area-inset-top)", mobile_css)
+
+        # 3. 弹窗与灯箱容器自身 background: transparent，由 ::before 承载半透明蒙层
+        modal_m = re.search(r"\.modal-backdrop\s*\{([^}]*)\}", css_txt)
+        self.assertIsNotNone(modal_m)
+        self.assertIn("background: transparent;", modal_m.group(1))
+        self.assertIn(".modal-backdrop::before", css_txt)
+        self.assertIn(".image-lightbox::before", css_txt)
+
+        # 4. JS 同步 html/body 背景色与 theme-color，且首屏防闪烁脚本与静态资源版本号一致
+        self.assertIn("function syncChromeThemeColor", js_txt)
+        self.assertIn("document.documentElement.style.backgroundColor", js_txt)
+        self.assertIn("document.body.style.backgroundColor", js_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.1", html_txt)
+        self.assertIn("/remote/app.js?v=3.7.6.1", html_txt)
+        self.assertIn("orbit-remote-v5", sw_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.1", sw_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

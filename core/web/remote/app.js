@@ -450,6 +450,7 @@
   function closeDrawer() {
     $('sidebar').classList.remove('open');
     $('drawer-backdrop').classList.remove('open');
+    if (typeof syncChromeThemeColor === 'function') syncChromeThemeColor();
   }
 
   function closeAllDropdowns() {
@@ -2019,13 +2020,24 @@
     });
   }
 
+  // 同步 Safari / PWA 顶部状态栏与底部工具栏背景色，避免浅色/深色模式下出现突兀灰条
+  function syncChromeThemeColor(theme) {
+    const t = theme || (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+    const bg = t === 'dark' ? '#0f1117' : '#ffffff';
+    document.documentElement.style.backgroundColor = bg;
+    if (document.body) document.body.style.backgroundColor = bg;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', bg);
+    const statusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusMeta) statusMeta.setAttribute('content', t === 'dark' ? 'black-translucent' : 'default');
+  }
+
   // 主题切换（默认亮色，持久化至 localStorage）
   function applyTheme(theme) {
     const t = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', t);
     try { localStorage.setItem(THEME_KEY, t); } catch (_) {}
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', t === 'dark' ? '#0f1117' : '#ffffff');
+    syncChromeThemeColor(t);
     const moon = $('icon-theme-moon');
     const sun = $('icon-theme-sun');
     if (moon) moon.style.display = t === 'dark' ? 'none' : 'block';

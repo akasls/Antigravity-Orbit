@@ -10,7 +10,19 @@
   <link rel="icon" type="image/svg+xml" href="/remote/icon.svg">
   <link rel="apple-touch-icon" href="/remote/icon.svg">
   <link rel="manifest" href="/remote/manifest.json">
-  <link rel="stylesheet" href="/remote/app.css">
+  <link rel="stylesheet" href="/remote/app.css?v=3.7.6.1">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('orbit_remote_theme') === 'dark' ? 'dark' : 'light';
+        var bg = t === 'dark' ? '#0f1117' : '#ffffff';
+        document.documentElement.setAttribute('data-theme', t);
+        document.documentElement.style.backgroundColor = bg;
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute('content', bg);
+      } catch (_) {}
+    })();
+  </script>
 </head>
 <body>
   <!-- 反重力客户端未启动提示界面 -->
@@ -255,6 +267,6 @@
   </div>
 
   <div id="toast-box" class="toast-box"></div>
-  <script src="/remote/app.js"></script>
+  <script src="/remote/app.js?v=3.7.6.1"></script>
 </body>
 </html>

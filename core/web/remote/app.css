@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #ffffff;
   --sidebar-bg: #f8f9fa;
   --surface: #ffffff;
@@ -19,6 +20,7 @@
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0f1117;
   --sidebar-bg: #161922;
   --surface: #181c26;
@@ -42,6 +44,8 @@ html[data-theme="dark"] {
 html, body {
   height: 100%;
   background: var(--bg);
+  background-color: var(--bg);
+  overscroll-behavior: none;
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 14px;
@@ -196,6 +200,7 @@ html[data-theme="dark"] .picker-badge.warn {
 
 /* 主布局 */
 .app-shell {
+  position: relative;
   display: flex;
   height: 100dvh;
   overflow: hidden;
@@ -1097,13 +1102,25 @@ html[data-theme="dark"] .picker-badge.warn {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: rgba(10, 12, 18, 0.86);
-  backdrop-filter: blur(4px);
+  background: transparent;
   align-items: center;
   justify-content: center;
   flex-direction: column;
   gap: 10px;
   padding: 24px;
+}
+.image-lightbox::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(10, 12, 18, 0.86);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+.image-lightbox > * {
+  position: relative;
+  z-index: 1;
 }
 .image-lightbox.active { display: flex; }
 .lightbox-img {
@@ -1115,7 +1132,8 @@ html[data-theme="dark"] .picker-badge.warn {
 }
 .lightbox-close {
   position: fixed;
-  top: 16px;
+  z-index: 2;
+  top: calc(16px + env(safe-area-inset-top));
   right: 20px;
   width: 36px;
   height: 36px;
@@ -1244,16 +1262,27 @@ html[data-theme="dark"] .tp-subagent-chip {
 .slash-item-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .slash-item-desc { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* 确认弹窗 */
+/* 确认弹窗（遮罩通过伪元素渲染，避免 iOS Safari 采样 fixed 蒙层导致上下状态栏发灰） */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.35);
+  background: transparent;
   display: none;
   align-items: center;
   justify-content: center;
   padding: 16px;
   z-index: 80;
+}
+.modal-backdrop::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.35);
+  pointer-events: none;
+}
+.modal-backdrop > * {
+  position: relative;
+  z-index: 1;
 }
 .modal-backdrop.active { display: flex; }
 .confirm-card {
@@ -1873,9 +1902,10 @@ html[data-theme="dark"] .tp-subagent-chip {
 .toast-item.err { border-color: #fecaca; background: #fef2f2; color: var(--red); }
 .toast-item.ok { border-color: #bbf7d0; background: #f0fdf4; color: #15803d; }
 
+/* 侧边栏抽屉蒙层置于 .app-shell 内部绝对定位，防止 iOS 26 Safari PageColorSampler 将顶部/底部栏误染灰 */
 .drawer-backdrop {
   display: none;
-  position: fixed;
+  position: absolute;
   inset: 0;
   background: rgba(15, 23, 42, 0.28);
   z-index: 15;
@@ -1935,7 +1965,7 @@ html[data-theme="dark"] .composer-card:focus-within { border-color: #525b73; }
 @media (max-width: 768px) {
   .mobile-only { display: inline-flex; }
   .sidebar {
-    position: fixed;
+    position: absolute;
     top: 0;
     left: 0;
     bottom: 0;
@@ -1944,9 +1974,22 @@ html[data-theme="dark"] .composer-card:focus-within { border-color: #525b73; }
     transition: transform 0.2s ease;
     box-shadow: 4px 0 24px rgba(15, 23, 42, 0.1);
   }
+  .sidebar-top {
+    padding-top: env(safe-area-inset-top);
+    min-height: calc(48px + env(safe-area-inset-top));
+    height: auto;
+  }
+  .sidebar-bottom {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
   .sidebar.open { transform: translateX(0); }
   .drawer-backdrop.open { display: block; }
-  .topbar { padding: 0 10px; gap: 6px; }
+  .topbar {
+    padding: env(safe-area-inset-top) 10px 0;
+    min-height: calc(48px + env(safe-area-inset-top));
+    height: auto;
+    gap: 6px;
+  }
   .topbar-quota-pill { padding: 3px 7px 3px 5px; }
   .tqp-inner { gap: 6px; }
   .tqp-metrics { gap: 6px; }
