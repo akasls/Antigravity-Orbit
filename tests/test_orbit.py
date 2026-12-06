@@ -5482,5 +5482,115 @@ process.stdout.write(JSON.stringify({
         finally:
             lock.release()
 
+    def test_transient_network_error_never_marks_expired_and_alert_formatting(self):
+        """验证网络/代理抖动绝不误判 EXPIRED、未临期 Token 复用与 401 自动换新、系统告警不被隐藏对话正文屏蔽且标题准确"""
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager, _compute_token_expiry
+        from core.monitor import AntigravityMonitor
+        from core.utils import format_notification
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "accounts.json"
+            mgr = AccountPoolManager()
+            mgr.db_path = db_path
+            mgr._pool_cache = {
+                "active_account_id": "acc-1",
+                "accounts": [
+                    {
+                        "id": "acc-1",
+                        "email": "valid@gmail.com",
+                        "name": "Valid User",
+                        "token": {
+                            "access_token": "ya29.stale",
+                            "refresh_token": "1//refresh_valid",
+                            "expiry": "2020-01-01T00:00:00+00:00",
+                        },
+                        "quota": {
+                            "status": "HEALTHY",
+                            "five_hour_percent": 88,
+                            "weekly_percent": 92,
+                        },
+                    },
+                    {
+                        "id": "acc-2",
+                        "email": "fresh@gmail.com",
+                        "name": "Fresh User",
+                        "token": {
+                            "access_token": "ya29.fresh_cached",
+                            "refresh_token": "1//refresh_fresh",
+                            "expiry": _compute_token_expiry(3000),
+                        },
+                        "quota": {
+                            "status": "HEALTHY",
+                            "five_hour_percent": 95,
+                            "weekly_percent": 95,
+                        },
+                    },
+                ],
+            }
+            mgr.save_pool()
+
+            # 1. 临时网络/代理波动（timed out / HTTP 502）绝不把健康账号覆盖为 EXPIRED，且原配额 88% 保留
+            with patch.object(mgr, "refresh_google_token", return_value=(False, None, "Token 刷新失败: timed out")):
+                ok, q, msg = mgr.refresh_single_account_quota("acc-1")
+                self.assertFalse(ok)
+                self.assertEqual(q.get("status"), "HEALTHY")
+                self.assertEqual(q.get("five_hour_percent"), 88)
+                self.assertIn("保留上次状态", msg)
+            mgr.load_pool()
+            acc1 = next(a for a in mgr._pool_cache["accounts"] if a["id"] == "acc-1")
+            self.assertEqual(acc1["quota"]["status"], "HEALTHY")
+            self.assertEqual(acc1["quota"]["five_hour_percent"], 88)
+
+            # 2. 真正的 OAuth 吊销（invalid_grant）仍准确标记为 EXPIRED
+            with patch.object(mgr, "refresh_google_token", return_value=(False, None, "Token 刷新失败: Token 已失效、过期或被 Google 吊销 (invalid_grant)")):
+                ok_inv, q_inv, _ = mgr.refresh_single_account_quota("acc-1")
+                self.assertFalse(ok_inv)
+                self.assertEqual(q_inv.get("status"), "EXPIRED")
+
+            # 3. 未临期缓存 access_token 直接复用免打 OAuth；若服务端提前返回 401 则自动强制刷新一次并成功恢复
+            call_tokens = []
+            def _fake_quota(at, **kwargs):
+                call_tokens.append(at)
+                if at == "ya29.fresh_cached":
+                    return {"status": "EXPIRED", "error": "401"}
+                return {"status": "HEALTHY", "five_hour_percent": 91, "weekly_percent": 90}
+
+            with patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "ya29.new_after_401", "expires_in": 3599}, "OK")) as mock_ref, \
+                 patch.object(mgr, "fetch_account_quota_data", side_effect=_fake_quota):
+                ok_f, q_f, _ = mgr.refresh_single_account_quota("acc-2")
+                self.assertTrue(ok_f)
+                self.assertEqual(q_f.get("status"), "HEALTHY")
+                self.assertEqual(call_tokens, ["ya29.fresh_cached", "ya29.new_after_401"])
+                self.assertEqual(mock_ref.call_count, 1)
+
+            # 4. refresh_google_token 遇到首次临时超时 (code=0) 自动重试 1 次成功
+            seq = [(0, None, "EOF occurred in violation of protocol"), (200, {"access_token": "ya29.retry_ok", "expires_in": 3599}, "{}")]
+            with patch.object(AccountPoolManager, "_make_request", side_effect=seq), \
+                 patch("core.account_pool.time.sleep"):
+                ok_r, data_r, _ = AccountPoolManager.refresh_google_token("1//rt_retry")
+                self.assertTrue(ok_r)
+                self.assertEqual(data_r["access_token"], "ya29.retry_ok")
+
+        # 5. 开启隐藏对话内容时，账号凭据/受限/安全告警绝不被替换为「已开启隐藏对话内容」，且标题非「任务已完成」
+        mon = AntigravityMonitor()
+        sent_args = []
+        fake_notifier = MagicMock()
+        fake_notifier.send.side_effect = lambda p, s, b: sent_args.append((p, s, b))
+        with patch("core.monitor.load_config", return_value={"customization": {"notify_hide_content": True}}), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+            mon.dispatch_notification("Antigravity Orbit", "账号凭据已失效", "账号 demo@gmail.com 登录凭据已过期失效")
+            mon.dispatch_notification("Antigravity Orbit", "远程安全告警", "来源 1.2.3.4 连续输错密码")
+            mon.dispatch_notification("DemoProj", "正常完成", "这是普通对话正文")
+        self.assertIn("demo@gmail.com", sent_args[0][2])
+        self.assertNotIn("已开启隐藏对话内容", sent_args[0][2])
+        self.assertIn("1.2.3.4", sent_args[1][2])
+        self.assertEqual(sent_args[2][2], "（已开启隐藏对话内容）")
+
+        self.assertIn("【Antigravity 账号凭据预警】", format_notification("Antigravity Orbit", "账号凭据已失效", "detail"))
+        self.assertIn("【Antigravity 账号受限预警】", format_notification("Antigravity Orbit", "账号受限预警 (待验证)", "detail"))
+        self.assertIn("【Antigravity Orbit 安全告警】", format_notification("Antigravity Orbit", "远程安全告警", "detail"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -800,6 +800,12 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
 
     if "远程" in status and "地址" in status:
         title = "【Antigravity Orbit 远程地址已更新】"
+    elif "安全告警" in status:
+        title = "【Antigravity Orbit 安全告警】"
+    elif "账号受限" in status or "403" in status:
+        title = "【Antigravity 账号受限预警】"
+    elif "凭据" in status or "失效" in status:
+        title = "【Antigravity 账号凭据预警】"
     elif "额度" in status and "恢复" in status:
         title = "【反重力账号额度已恢复】"
     elif "额度" in status or "耗尽" in status:

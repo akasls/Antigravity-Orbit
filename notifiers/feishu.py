@@ -44,7 +44,16 @@ class FeishuNotifier(BaseNotifier):
         if len(body_txt) > 800:
             body_txt = body_txt[:800] + "\n\n... (回复内容较长，已自动截断)"
 
-        if "额度" in status or "耗尽" in status:
+        if "安全告警" in status:
+            title = "Antigravity Orbit 安全告警"
+            template = "red"
+        elif "账号受限" in status or "403" in status:
+            title = "Antigravity 账号受限预警"
+            template = "orange"
+        elif "凭据" in status or "失效" in status:
+            title = "Antigravity 账号凭据预警"
+            template = "orange"
+        elif "额度" in status or "耗尽" in status:
             title = "反重力任务中断：额度已耗尽"
             template = "red"
         elif "失败" in status or "超限" in status or "异常" in status:

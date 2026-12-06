@@ -793,9 +793,12 @@ class AntigravityMonitor:
         self.config = load_config()
         custom_cfg = self.config.get("customization", {})
 
-        # 按通知隐私与截断设置处理正文内容（系统运维类通知如远程地址变更/额度恢复不含对话正文，绝不隐藏）
+        # 按通知隐私与截断设置处理正文内容（系统运维与账号安全类通知不含对话正文，绝不隐藏）
         hide_content = bool(custom_cfg.get("notify_hide_content", False))
-        is_system_notice = any(k in str(status or "") for k in ("远程访问地址", "额度恢复可用", "自动切换"))
+        is_system_notice = any(
+            k in str(status or "")
+            for k in ("远程访问地址", "额度恢复可用", "自动切换", "凭据已失效", "账号受限", "安全告警")
+        )
         try:
             max_chars = int(custom_cfg.get("notify_max_summary_chars", 300))
         except Exception:
@@ -944,11 +947,13 @@ class AntigravityMonitor:
 
                 email = acc.get("email") or acc.get("name") or acc_id
                 if cur_st == "EXPIRED":
+                    err_detail = str(q.get("error") or "").strip()
+                    detail_line = f"\n诊断详情：{err_detail}" if err_detail else ""
                     Logger.log(f"[AccountAlert] 账号凭据新失效: {email}")
                     self.dispatch_notification(
                         "Antigravity Orbit",
                         "账号凭据已失效",
-                        f"账号 {email} 登录凭据已过期失效，请在 Orbit 账号池中重新授权导入。",
+                        f"账号 {email} 登录凭据已过期失效，请在 Orbit 账号池中重新授权导入。{detail_line}",
                     )
                 else:
                     fi = q.get("forbidden_info") if isinstance(q.get("forbidden_info"), dict) else None

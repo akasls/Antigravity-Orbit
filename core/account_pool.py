@@ -790,6 +790,44 @@ class AccountPoolManager:
         compact = " ".join((text or "").split())[:160]
         return f"HTTP {code}: {compact}" if code else (compact or "网络连接失败")
 
+    @staticmethod
+    def _is_permanent_oauth_error(err_msg: str) -> bool:
+        """
+        严格区分永久性 OAuth 凭据失效与临时网络/代理/限流抖动：
+        仅当 Google 明确返回 invalid_grant / unauthorized_client / 吊销 / 401 拒绝时才判定为真正失效，
+        网络超时、代理闪断、TLS 抖动、HTTP 429/5xx 等临时故障绝不误判为 EXPIRED！
+        """
+        low = str(err_msg or "").lower()
+        if not low:
+            return False
+        return any(k in low for k in (
+            "invalid_grant",
+            "unauthorized_client",
+            "deleted_client",
+            "token has been expired or revoked",
+            "token 已失效",
+            "被 google 吊销",
+            "未授权使用此 token",
+            "http 401",
+        ))
+
+    @staticmethod
+    def _is_access_token_fresh(tok: Dict[str, Any], min_ttl_sec: int = 300) -> bool:
+        """判断当前缓存的 access_token 距离过期是否仍有足够余量（默认 >= 5 分钟），避免频繁重复打 OAuth 接口"""
+        if not isinstance(tok, dict) or not tok.get("access_token"):
+            return False
+        raw_exp = str(tok.get("expiry") or "").strip()
+        if not raw_exp:
+            return False
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            remain = (exp_dt - datetime.now(timezone.utc)).total_seconds()
+            return remain >= min_ttl_sec
+        except Exception:
+            return False
+
     @classmethod
     def refresh_google_token(
         cls,
@@ -797,7 +835,7 @@ class AccountPoolManager:
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None
     ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-        """使用 refresh_token 刷新 Google OAuth access_token，支持多 Client ID 容错轮询"""
+        """使用 refresh_token 刷新 Google OAuth access_token，支持多 Client ID 容错轮询与临时网络抖动自动重试"""
         if not refresh_token:
             return False, None, "缺少 refresh_token"
 
@@ -819,20 +857,28 @@ class AccountPoolManager:
             if csec:
                 post_fields["client_secret"] = csec
 
-            code, data, text = cls._make_request("POST", GOOGLE_TOKEN_URL, form_data=post_fields, timeout=12)
-            if code == 200 and isinstance(data, dict) and data.get("access_token"):
-                data["_used_client_id"] = cid
-                data["_used_client_secret"] = csec
-                return True, data, "Token 刷新成功"
-            else:
-                readable = cls._format_oauth_error(code, data, text)
-                if idx == 0:
-                    primary_err = readable
-                last_err = readable
-                if "invalid_grant" in text or "invalid_client" in text:
+            # 遇到临时网络/代理闪断或 429/5xx 时短延时重试一次，避免单次抖动导致误报
+            code, data, text = 0, None, ""
+            for attempt in range(2):
+                code, data, text = cls._make_request("POST", GOOGLE_TOKEN_URL, form_data=post_fields, timeout=12)
+                if code == 200 and isinstance(data, dict) and data.get("access_token"):
+                    data["_used_client_id"] = cid
+                    data["_used_client_secret"] = csec
+                    return True, data, "Token 刷新成功"
+                is_transient = (code == 0 or code == 429 or code >= 500)
+                if is_transient and attempt == 0:
+                    time.sleep(0.8)
                     continue
-                else:
-                    break
+                break
+
+            readable = cls._format_oauth_error(code, data, text)
+            if idx == 0:
+                primary_err = readable
+            last_err = readable
+            if "invalid_grant" in text or "invalid_client" in text:
+                continue
+            else:
+                break
 
         # 优先回报主 Antigravity OAuth 客户端的真实报错，避免被末尾兜底客户端的 invalid_client 覆盖误导
         final_err = primary_err or last_err or "未知错误"
@@ -2335,9 +2381,11 @@ class AccountPoolManager:
         cid = tok.get("client_id")
         csec = tok.get("client_secret")
         access_token = tok.get("access_token")
+        prev_q = dict(target_acc.get("quota") or {})
+        prev_status = str(prev_q.get("status") or "").upper()
 
-        ref_msg = ""
-        if refresh_token:
+        def _apply_refresh_token() -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            nonlocal access_token
             ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token, client_id=cid, client_secret=csec)
             if ref_ok and ref_data:
                 access_token = ref_data.get("access_token")
@@ -2348,10 +2396,11 @@ class AccountPoolManager:
                 if ref_data.get("_used_client_id"):
                     tok["client_id"] = ref_data["_used_client_id"]
                     tok["client_secret"] = ref_data.get("_used_client_secret", "")
-            else:
+                return True, None, ""
+            if self._is_permanent_oauth_error(ref_msg):
                 expired_quota = {
-                    "subscription_tier": target_acc.get("quota", {}).get("subscription_tier", "FREE"),
-                    "tier_display": target_acc.get("quota", {}).get("tier_display", "Free"),
+                    "subscription_tier": prev_q.get("subscription_tier", "FREE"),
+                    "tier_display": prev_q.get("tier_display", "Free"),
                     "five_hour_percent": 0,
                     "weekly_percent": 0,
                     "claude_5h_percent": 0,
@@ -2365,13 +2414,24 @@ class AccountPoolManager:
                 }
                 self._update_account_fields_locked(account_id, quota=expired_quota)
                 return False, expired_quota, f"账号凭据已失效: {ref_msg}"
+            # 临时网络/代理/5xx/429 抖动：绝不覆写为 EXPIRED，保留原有配额与健康状态
+            return False, prev_q, f"网络或代理临时波动，已保留上次状态 ({ref_msg})"
+
+        # 若缓存的 access_token 距过期仍有 >= 5 分钟余量且原状态非 EXPIRED，直接复用以大幅降低 OAuth 接口请求频次与误报
+        reused_cached_token = bool(
+            access_token
+            and prev_status != "EXPIRED"
+            and self._is_access_token_fresh(tok, min_ttl_sec=300)
+        )
+        if refresh_token and not reused_cached_token:
+            ok_ref, fail_q, fail_msg = _apply_refresh_token()
+            if not ok_ref:
+                return False, fail_q, fail_msg
 
         if not access_token:
             return False, None, "缺少有效 Token"
 
         # 决定是否执行轻量推理探活：手动刷新 / 之前状态异常 / 超过 15 分钟未探活时必定执行
-        prev_q = target_acc.get("quota") or {}
-        prev_status = str(prev_q.get("status") or "").upper()
         prev_verified_at = int(prev_q.get("inference_verified_at") or 0)
         need_inference = bool(
             force_inference_check
@@ -2384,6 +2444,17 @@ class AccountPoolManager:
             quota = self.fetch_account_quota_data(access_token)
         else:
             quota = self.fetch_account_quota_data(access_token, check_inference=False)
+
+        # 若复用了缓存 access_token 且接口返回 401 (EXPIRED)，立即用 refresh_token 强制换新后再重试一次，防止伪过期
+        if reused_cached_token and refresh_token and isinstance(quota, dict) and quota.get("status") == "EXPIRED":
+            ok_ref, fail_q, fail_msg = _apply_refresh_token()
+            if not ok_ref:
+                return False, fail_q, fail_msg
+            if need_inference:
+                quota = self.fetch_account_quota_data(access_token)
+            else:
+                quota = self.fetch_account_quota_data(access_token, check_inference=False)
+
         if not need_inference and prev_verified_at and "inference_verified_at" not in quota:
             quota["inference_verified_at"] = prev_verified_at
         self._update_account_fields_locked(account_id, token_updates=tok, quota=quota)
