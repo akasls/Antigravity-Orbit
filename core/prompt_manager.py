@@ -104,7 +104,8 @@ Responsibilities:
                     shutil.copy2(p, cls.BACKUP_FILE)
                 except Exception:
                     pass
-            p.write_text(content.strip() + ("\n" if content.strip() else ""), encoding="utf-8")
+            clean = (content or "").strip()
+            p.write_text(clean + ("\n" if clean else ""), encoding="utf-8")
             return True, f"全局系统提示词已成功保存至 {p.name}"
         except Exception as e:
             return False, f"保存系统提示词失败: {e}"
@@ -236,11 +237,11 @@ Responsibilities:
             return projects
 
         try:
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)
-            cur = con.cursor()
-            cur.execute("SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL ORDER BY rowid DESC LIMIT 200;")
-            rows = cur.fetchall()
-            con.close()
+            from contextlib import closing
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
+                cur = con.cursor()
+                cur.execute("SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL ORDER BY rowid DESC LIMIT 200;")
+                rows = cur.fetchall()
         except Exception:
             return projects
 

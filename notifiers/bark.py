@@ -30,11 +30,14 @@ class BarkNotifier(BaseNotifier):
         parsed = urllib.parse.urlparse(raw)
         path_parts = [p for p in parsed.path.split("/") if p]
         if self.device_key:
-            # 标准 /push 端点在 JSON 中携带 device_key
+            # 标准 /push 端点在 JSON 中携带 device_key（若用户同时在 server_url 末尾填了 key，自动剥离避免拼出 /<KEY>/push）
             if not path_parts:
                 return f"{parsed.scheme}://{parsed.netloc}/push"
             if path_parts[-1] == "push":
                 return raw
+            if path_parts[-1] == self.device_key:
+                prefix = "/" + "/".join(path_parts[:-1]) if len(path_parts) > 1 else ""
+                return f"{parsed.scheme}://{parsed.netloc}{prefix}/push"
             return f"{raw}/push"
         # 未单独填 device_key 时，允许用户在 server_url 直接填 https://api.day.app/<KEY>
         if not path_parts:

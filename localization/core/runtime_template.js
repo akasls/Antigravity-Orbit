@@ -245,6 +245,7 @@
      * 核心翻译算法：精确匹配 -> 规则匹配 -> 长句滑动替换
      */
     function translateString(raw, node = null) {
+        if (typeof IS_ENGLISH !== 'undefined' && IS_ENGLISH) return null;
         if (!raw || raw.length < 1) return null;
         // 极速短路：不含任何英文字母的文本（如已汉化中文、纯数字/符号）直接跳过，零查表开销
         if (!/[A-Za-z]/.test(raw)) return null;
@@ -760,7 +761,7 @@
                     visibility: visible !important;
                 }
             `;
-            doc.head.appendChild(style);
+            target.appendChild(style);
         } catch (e) {}
     }
 
@@ -776,14 +777,18 @@
 
         if (doc.getElementById('antigravity-top-settings-wrapper')) return;
 
-        // 优先定位左上角浮动栏中的标题 span (Launchpad / Jetski 架构)
-        const titleSpan = doc.querySelector('div.absolute.left-0.top-0 span.font-semibold') ||
-                          Array.from(doc.querySelectorAll('div.absolute.left-0.top-0 *')).find(el => (el.textContent || '').trim() === 'Antigravity');
-        // 兼容定位原生桌面菜单栏 (Native Menu Bar 架构)
+        // 优先挂载到不被隐藏的原生顶栏 [data-testid="title-menu-bar"]，避免插入到被精简 CSS 设为 display:none 的 div.absolute.left-0.top-0 中导致双设置按钮同时消失
         const titleBar = doc.querySelector('[data-testid="title-menu-bar"]');
+        const absTopBar = doc.querySelector('div.absolute.left-0.top-0');
+        const absHidden = !!(absTopBar && typeof window !== 'undefined' && window.getComputedStyle && window.getComputedStyle(absTopBar).display === 'none');
+        const titleSpan = (!absHidden && absTopBar)
+            ? (absTopBar.querySelector('span.font-semibold') ||
+               Array.from(absTopBar.querySelectorAll('*')).find(el => (el.textContent || '').trim() === 'Antigravity'))
+            : null;
 
-        if (!titleSpan && !titleBar) return;
+        if (!titleBar && !titleSpan) return;
 
+        const isEn = typeof IS_ENGLISH !== 'undefined' && IS_ENGLISH;
         const isTw = typeof IS_TRADITIONAL !== 'undefined' && IS_TRADITIONAL;
         const wrapper = doc.createElement('div');
         wrapper.id = 'antigravity-top-settings-wrapper';
@@ -794,16 +799,16 @@
                     <circle cx="12" cy="12" r="3"></circle>
                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
-                <span>${isTw ? '設定' : '设置'}</span>
+                <span>${isEn ? 'Settings' : (isTw ? '設定' : '设置')}</span>
             </button>
         `;
 
-        if (titleSpan) {
-            titleSpan.after(wrapper);
-        } else if (titleBar) {
+        if (titleBar) {
             const firstItem = titleBar.querySelector('div.relative');
             if (firstItem) firstItem.after(wrapper);
             else titleBar.appendChild(wrapper);
+        } else if (titleSpan) {
+            titleSpan.after(wrapper);
         }
 
         const btn = wrapper.querySelector('#antigravity-top-settings-btn');
@@ -1015,7 +1020,7 @@
                     color: #94a3b8;
                 }
             `;
-            doc.head.appendChild(style);
+            (doc.head || doc).appendChild(style);
         } catch (e) {}
     }
 
@@ -2033,7 +2038,7 @@
                     background: rgba(59, 130, 246, 0.25);
                 }
             `;
-            doc.head.appendChild(style);
+            (doc.head || doc).appendChild(style);
         } catch (e) {}
     }
 
@@ -2433,7 +2438,7 @@
                     font-variant-numeric: tabular-nums;
                 }
             `;
-            doc.head.appendChild(style);
+            (doc.head || doc).appendChild(style);
         } catch (e) {}
     }
 
@@ -2720,7 +2725,7 @@
                     display: none !important;
                 }
             `;
-            doc.head.appendChild(style);
+            (doc.head || doc).appendChild(style);
         } catch (e) {}
     }
 

@@ -41,13 +41,15 @@ class StorageManager:
                 if c.exists() and c.is_dir() and c not in dirs:
                     dirs.append(c)
         elif system == "darwin":
-            c = Path.home() / "Library" / "Application Support" / "antigravity"
-            if c.exists():
-                dirs.append(c)
+            for name in ("Antigravity", "antigravity"):
+                c = Path.home() / "Library" / "Application Support" / name
+                if c.exists() and c.is_dir() and c not in dirs:
+                    dirs.append(c)
         else:
-            c = Path.home() / ".config" / "antigravity"
-            if c.exists():
-                dirs.append(c)
+            for name in ("Antigravity", "antigravity"):
+                c = Path.home() / ".config" / name
+                if c.exists() and c.is_dir() and c not in dirs:
+                    dirs.append(c)
         return dirs
 
     @classmethod

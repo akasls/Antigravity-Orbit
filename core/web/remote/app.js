@@ -127,7 +127,7 @@
   }
 
   function renderMarkdown(raw) {
-    const text = String(raw || '').trim();
+    const text = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
     if (!text) return '';
     const codeBlocks = [];
     let safe = esc(text);
@@ -141,12 +141,25 @@
       return `@@CODEBLOCK_${idx}@@`;
     });
 
-    const formatInline = (s) => s
-      .replace(/!\[([^\]]*)\]\((\/api\/remote\/brain_asset\?[^)\s]+)\)/g, (_, alt, url) => `<figure class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${alt || '图片'}" loading="lazy"></figure>`)
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-      .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    const formatInline = (s) => {
+      const tokens = [];
+      const stash = (html) => {
+        const i = tokens.length;
+        tokens.push(html);
+        return `@@INLINE_${i}@@`;
+      };
+      let out = s
+        .replace(/!\[([^\]]*)\]\((\/api\/remote\/brain_asset\?[^)\s]+)\)/g, (_, alt, url) =>
+          stash(`<figure class="md-img-wrap"><img class="md-inline-img" src="${url}" alt="${alt || '图片'}" loading="lazy"></figure>`)
+        )
+        .replace(/`([^`\n]+)`/g, (_, c) => stash(`<code>${c}</code>`))
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, u) =>
+          stash(`<a href="${u}" target="_blank" rel="noopener noreferrer">${lbl}</a>`)
+        )
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+      return out.replace(/@@INLINE_(\d+)@@/g, (_, i) => tokens[Number(i)] || '');
+    };
 
     const lines = safe.split('\n');
     const out = [];
@@ -561,12 +574,16 @@
     try {
       const stUrl = forceRefresh ? '/api/remote/auth_status?refresh=1' : '/api/remote/auth_status';
       const st = await fetch(stUrl, { credentials: 'same-origin' }).then(r => r.json());
-      if (st && st.antigravity_running === false) {
-        showAgOffline(undefined, Boolean(st.authenticated));
-        return;
-      }
       if (!st.enabled) { showLogin('请先在本机 Orbit 设置中开启「远程网页控制」'); return; }
       if (!st.configured) { showLogin('请先在本机 Orbit 设置中设置远程访问密码'); return; }
+      if (st && st.antigravity_running === false) {
+        if (st.authenticated) {
+          showAgOffline(undefined, true);
+        } else {
+          showLogin('反重力客户端当前未启动，请先登录后远程一键启动');
+        }
+        return;
+      }
       if (st.authenticated) showApp();
       else showLogin();
     } catch (_) {
@@ -614,7 +631,8 @@
     const lbl = $('project-dropdown-label');
     if (lbl) lbl.textContent = state.selectedProjectName || '默认项目';
     if (!menu) return;
-    const list = [{ id: '', name: '默认项目' }, ...state.projects];
+    const validProjs = (state.projects || []).filter(p => p && p.id && p.id !== 'outside-of-project');
+    const list = [{ id: '', name: '默认项目' }, ...validProjs];
     menu.innerHTML = list.map(p => {
       const sel = p.id === state.selectedProjectId;
       return `
@@ -1454,12 +1472,21 @@
       btn.type = 'button';
       btn.className = 'load-more-btn';
       btn.textContent = '加载更早的消息';
-      btn.addEventListener('click', () => fetchMessages(state.activeConvId, 'older'));
+      btn.addEventListener('click', () => {
+        if (state.loadingOlder) return;
+        btn.disabled = true;
+        btn.textContent = '加载中...';
+        fetchMessages(state.activeConvId, 'older');
+      });
       inner.insertBefore(btn, inner.firstChild);
     }
   }
 
   async function fetchMessages(convId, mode = 'incremental') {
+    if (mode === 'older') {
+      if (state.loadingOlder) return;
+      state.loadingOlder = true;
+    }
     try {
       let url = `/api/remote/messages?conv_id=${encodeURIComponent(convId)}&limit=24`;
       if (mode === 'incremental') {
@@ -1492,13 +1519,17 @@
       } else if (mode === 'older') {
         const prevHeight = pane.scrollHeight;
         state.hasMore = Boolean(res.has_more);
-        if (msgs.length) {
-          state.earliestStep = res.earliest_step ?? msgs[0].step;
-          state.loadedMessages = [...msgs, ...state.loadedMessages];
+        const existingSteps = new Set(state.loadedMessages.map(x => x.step));
+        const freshOlder = msgs.filter(m => !existingSteps.has(m.step));
+        if (freshOlder.length) {
+          state.earliestStep = res.earliest_step ?? freshOlder[0].step;
+          state.loadedMessages = [...freshOlder, ...state.loadedMessages];
           const oldBtn = document.getElementById('btn-load-more-msgs');
           if (oldBtn) oldBtn.remove();
           const firstChild = inner.firstChild;
-          msgs.forEach(m => inner.insertBefore(createMessageNode(m), firstChild));
+          freshOlder.forEach(m => inner.insertBefore(createMessageNode(m), firstChild));
+        } else if (msgs.length) {
+          state.earliestStep = res.earliest_step ?? msgs[0].step;
         }
         renderLoadMoreButton();
         pane.scrollTop = pane.scrollHeight - prevHeight;
@@ -1559,7 +1590,10 @@
         const curConv = state.conversations.find(c => c.id === convId);
         markConvRead(convId, (curConv && curConv.mtime) ? curConv.mtime : Math.floor(Date.now() / 1000));
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (mode === 'older') state.loadingOlder = false;
+    }
   }
 
   function renderAttachments() {

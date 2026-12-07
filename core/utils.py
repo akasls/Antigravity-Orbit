@@ -135,11 +135,16 @@ class SingleInstanceLock:
                         return False
 
                     def _get_client_key(self) -> str:
-                        return (
-                            self.headers.get("CF-Connecting-IP")
-                            or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-                            or (self.client_address[0] if self.client_address else "local")
-                        )
+                        client_ip = (self.client_address[0] if self.client_address else "") or "local"
+                        # 仅本机回环（cloudflared 隧道反代）来源才信任转发头，局域网直连强制以真实 IP 限流防伪造头绕过
+                        if client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                            fwd = (
+                                self.headers.get("CF-Connecting-IP")
+                                or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                            )
+                            if fwd:
+                                return fwd
+                        return client_ip
 
                     def _check_remote_auth(self) -> tuple[bool, str]:
                         from core.config import load_config

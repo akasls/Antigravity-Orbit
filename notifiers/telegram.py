@@ -232,7 +232,7 @@ class TelegramCommandPoller:
 
         healthy_backups = sum(
             1 for a in accounts
-            if not a.get("is_active") and _acc_status(a) in ("HEALTHY", "LOW_QUOTA", "WARNING")
+            if not a.get("is_active") and _acc_status(a) in ("HEALTHY", "LOW", "LOW_QUOTA", "WARNING")
         )
 
         lines = [
@@ -247,6 +247,7 @@ class TelegramCommandPoller:
             gemini_pct = q.get("gemini_5h_percent", q.get("gemini_5h_pct", -1))
             status_map = {
                 "HEALTHY": "正常",
+                "LOW": "紧张",
                 "LOW_QUOTA": "紧张",
                 "WARNING": "紧张",
                 "EXHAUSTED": "耗尽",
@@ -256,8 +257,9 @@ class TelegramCommandPoller:
             }
             raw_active_st = _acc_status(active)
             fi_act = active.get("forbidden_info") or q.get("forbidden_info") or {}
-            if raw_active_st in ("FORBIDDEN", "RESTRICTED") and isinstance(fi_act, dict) and fi_act.get("badge"):
-                st_label = f"{fi_act['badge']} (403)"
+            act_tag = str(fi_act.get("short_tag") or fi_act.get("badge") or "").strip() if isinstance(fi_act, dict) else ""
+            if raw_active_st in ("FORBIDDEN", "RESTRICTED") and act_tag:
+                st_label = f"{act_tag} (403)"
             else:
                 st_label = status_map.get(raw_active_st, raw_active_st)
             c_str = f"{int(claude_pct)}%" if isinstance(claude_pct, (int, float)) and claude_pct >= 0 else "--"
@@ -280,6 +282,7 @@ class TelegramCommandPoller:
 
         status_map = {
             "HEALTHY": "正常",
+            "LOW": "紧张",
             "LOW_QUOTA": "紧张",
             "WARNING": "紧张",
             "EXHAUSTED": "耗尽",
@@ -294,8 +297,9 @@ class TelegramCommandPoller:
             q = acc.get("quota") or {}
             raw_st = str(acc.get("status") or q.get("status") or "HEALTHY").upper()
             fi = acc.get("forbidden_info") or q.get("forbidden_info") or {}
-            if raw_st in ("FORBIDDEN", "RESTRICTED") and isinstance(fi, dict) and fi.get("badge"):
-                st_label = str(fi["badge"]).strip()
+            fi_tag = str(fi.get("short_tag") or fi.get("badge") or "").strip() if isinstance(fi, dict) else ""
+            if raw_st in ("FORBIDDEN", "RESTRICTED") and fi_tag:
+                st_label = fi_tag
             else:
                 st_label = status_map.get(raw_st, raw_st)
             tier = acc.get("tier") or q.get("tier") or "Free"
@@ -610,10 +614,10 @@ class TelegramCommandPoller:
                     data = resp.json()
                     if data.get("ok") and isinstance(data.get("result"), list):
                         return data["result"]
-                return []
+                continue
             except Exception:
                 continue
-        return []
+        return None
 
     def _sync_bot_commands(self) -> bool:
         """向 Telegram 注册机器人命令菜单，方便输入框键入 / 时一键补全"""
@@ -654,6 +658,8 @@ class TelegramCommandPoller:
         # 首次轮询用短超时快速跳过历史消息，防止重启重放旧指令
         eff_timeout = 0 if not self._initialized_offset else timeout_sec
         updates = self._fetch_updates(timeout_sec=eff_timeout)
+        if updates is None:
+            return 0
         if not self._initialized_offset:
             self._initialized_offset = True
             if updates:

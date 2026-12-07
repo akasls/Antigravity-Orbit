@@ -306,17 +306,21 @@ function startSmartQuotaScheduler() {
 
     const idleAccounts = accounts.filter(a => !a.is_active);
     if (!idleAccounts.length) return;
+    if (!window.__orbitIdleRefreshAttempts) window.__orbitIdleRefreshAttempts = {};
 
-    // 寻找已经超过 idleIntervalMs 且等待时间最久的一个闲置账号
+    // 寻找已经超过 idleIntervalMs 且等待时间最久的一个闲置账号（跳过近期刚尝试过的失败账号，防止饿死其余账号）
     let targetIdleAcc = null;
     let oldestRefreshedTime = Infinity;
 
     for (const acc of idleAccounts) {
+      const qSt = String((acc.quota && acc.quota.status) || '').toUpperCase();
+      if (qSt === 'FORBIDDEN' || qSt === 'EXPIRED') continue;
       const lastRefreshedSec = (acc.quota && acc.quota.last_refreshed) || 0;
-      const lastRefreshedMs = lastRefreshedSec * 1000;
-      if (now - lastRefreshedMs >= idleIntervalMs) {
-        if (lastRefreshedMs < oldestRefreshedTime) {
-          oldestRefreshedTime = lastRefreshedMs;
+      const lastAttemptMs = window.__orbitIdleRefreshAttempts[acc.id] || 0;
+      const effectiveLastMs = Math.max(lastRefreshedSec * 1000, lastAttemptMs);
+      if (now - effectiveLastMs >= idleIntervalMs) {
+        if (effectiveLastMs < oldestRefreshedTime) {
+          oldestRefreshedTime = effectiveLastMs;
           targetIdleAcc = acc;
         }
       }
@@ -325,6 +329,7 @@ function startSmartQuotaScheduler() {
     if (targetIdleAcc) {
       isRefreshingQueue = true;
       lastIdleAccountRefreshTime = now;
+      window.__orbitIdleRefreshAttempts[targetIdleAcc.id] = now;
       try {
         refreshingAccountIds.add(targetIdleAcc.id);
         renderAccountPool();
@@ -1397,7 +1402,10 @@ function gatherCurrentConfig(isExplicitPerf = false) {
       const rawMaxChars = parseInt(getInput('custom-notify-max-chars'));
       cfg.customization.notify_max_summary_chars = isNaN(rawMaxChars) ? 300 : Math.max(0, rawMaxChars);
       cfg.customization.auto_switch_on_low_quota = getCheckbox('custom-auto-switch-quota');
-      cfg.customization.low_quota_threshold_pct = parseInt(getSelect('custom-auto-switch-threshold')) || cfg.customization.low_quota_threshold_pct || 10;
+      const rawThresh = parseInt(getSelect('custom-auto-switch-threshold'), 10);
+      cfg.customization.low_quota_threshold_pct = Number.isFinite(rawThresh)
+        ? Math.max(0, rawThresh)
+        : (cfg.customization.low_quota_threshold_pct ?? 10);
     }
 
     const tgEl = document.getElementById('tg-enabled');
@@ -1741,10 +1749,15 @@ function setupEvents() {
       promptAutoSaveTimer = setTimeout(async () => {
         const content = textareaPrompt.value;
         if (window.pywebview && window.pywebview.api) {
-          const res = await window.pywebview.api.save_system_prompt(content);
+          let res;
+          if (activePromptScopePath) {
+            res = await window.pywebview.api.save_project_prompt(activePromptScopePath, content);
+          } else {
+            res = await window.pywebview.api.save_system_prompt(content);
+          }
           if (res && res.success) {
-            if (appState.prompt) appState.prompt.content = content;
-            showToast("系统提示词已自动保存生效", "success");
+            if (!activePromptScopePath && appState.prompt) appState.prompt.content = content;
+            showToast(activePromptScopePath ? "项目提示词已自动保存生效" : "系统提示词已自动保存生效", "success");
           }
         }
       }, 800);
@@ -2952,7 +2965,9 @@ async function handleRefreshSingleQuota(accountId) {
   try {
     const res = await window.pywebview.api.refresh_account_quota(accountId);
     showToast(res.message, res.success ? "success" : "error");
-    if (res && res.success) {
+    if (res && res.data && Array.isArray(res.data.accounts)) {
+      appState.account_pool = res.data;
+    } else {
       const data = await window.pywebview.api.get_account_pool();
       if (data && data.success) {
         appState.account_pool = data.data;
@@ -2994,7 +3009,8 @@ async function handleSwitchAccount(accountId) {
 async function handleAutoSwitchNow() {
   if (!window.pywebview || !window.pywebview.api) return;
   showToast("正在自动切换至最优健康账号...", "info");
-  const thresh = parseInt(getSelect('custom-auto-switch-threshold')) || 10;
+  const rawThresh = parseInt(getSelect('custom-auto-switch-threshold'), 10);
+  const thresh = Number.isFinite(rawThresh) ? Math.max(0, rawThresh) : 10;
   const res = await window.pywebview.api.auto_switch_account(thresh, true);
   showToast(res && res.success && res.switched_account ? `切换账号成功：${res.switched_account}` : (res.message || "切换完成"), res.success ? "success" : "warning");
   if (res.success && res.data) {
@@ -3434,6 +3450,11 @@ async function handlePerfSaveAndRestart() {
     const res = await window.pywebview.api.save_and_restart(cfg);
     showToast(res.message, res.success ? "success" : "error");
     const data = await window.pywebview.api.get_initial_data();
+    if (data && data.config) {
+      appState.config = data.config;
+    } else if (res && res.success) {
+      appState.config = cfg;
+    }
     if (data && data.status) {
       appState.status = data.status;
       renderSystemStatus();
@@ -3659,9 +3680,13 @@ function handleDownloadExportJson() {
         showToast(`已下载 CPA 文件: ${fname}`, "success");
         return;
       }
-      // 多账号时通过本地守护服务直接下载标准 CPA 结构压缩包 (每个账号一个 antigravity-<email>.json)
+      // 多账号时通过本地守护服务直接下载标准 CPA 结构压缩包 (兼容独立桌面端 file:// 与内嵌 iframe)
+      const lockPort = (appState.config && appState.config.lock_port) ? appState.config.lock_port : 49222;
+      const baseOrigin = (window.location.origin && window.location.origin.startsWith('http'))
+        ? window.location.origin
+        : `http://127.0.0.1:${lockPort}`;
       const a = document.createElement("a");
-      a.href = `${window.location.origin}/export/cpa.zip`;
+      a.href = `${baseOrigin}/export/cpa.zip`;
       a.download = `antigravity_cpa_accounts_${new Date().toISOString().slice(0, 10)}.zip`;
       document.body.appendChild(a);
       a.click();

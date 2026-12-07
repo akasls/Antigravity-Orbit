@@ -349,13 +349,17 @@ class OrbitApi:
             # 3. 深度清理磁盘死缓存
             StorageManager.clean_storage(clean_cache=True, clean_temp_logs=True, vacuum_db=True)
 
-            # 4. 重置个性化配置为官方默认
+            # 4. 仅重置 Antigravity 外观/性能/代理相关字段为默认，保留远程密码、自动切号与通知偏好
             cfg = load_config()
-            cfg["customization"] = {
+            cust = cfg.setdefault("customization", {})
+            cust.update({
                 "language": "zh-CN",
                 "show_quota_badge": False,
                 "clean_ui": False,
                 "clean_sidebar_and_menu": True,
+                "hide_feedback_button": False,
+                "hide_model_menu_footer": False,
+                "compact_ui_mode": False,
                 "disable_auto_update": True,
                 "opt_gpu": False,
                 "opt_max_heap": False,
@@ -373,8 +377,8 @@ class OrbitApi:
                 "proxy_host": "127.0.0.1",
                 "proxy_port": 10808,
                 "proxy_bypass": "localhost, 127.0.0.1, *.local",
-                "proxy_url": ""
-            }
+                "proxy_url": "",
+            })
             save_config(cfg)
             try:
                 SkillsOptimizer.set_pruned(False)
@@ -564,13 +568,17 @@ class OrbitApi:
                 tg = ch.get("telegram", {})
                 if isinstance(tg, dict) and tg.get("bot_token"):
                     tg["bot_token"] = "__REDACTED__"
-                for key in ("feishu", "wecom"):
+                for key in ("feishu", "wecom", "dingtalk", "webhook"):
                     item = ch.get(key, {})
                     if isinstance(item, dict):
-                        if item.get("webhook_url"):
-                            item["webhook_url"] = "__REDACTED__"
-                        if item.get("webhook"):
-                            item["webhook"] = "__REDACTED__"
+                        for secret_f in ("webhook_url", "webhook", "secret", "headers_json"):
+                            if item.get(secret_f):
+                                item[secret_f] = "__REDACTED__"
+                bark = ch.get("bark", {})
+                if isinstance(bark, dict):
+                    for secret_f in ("server_url", "device_key"):
+                        if bark.get(secret_f):
+                            bark[secret_f] = "__REDACTED__"
 
             payload = {
                 "schema": "orbit_backup_v1",
@@ -621,13 +629,17 @@ class OrbitApi:
                     tg = in_ch.get("telegram", {})
                     if isinstance(tg, dict) and tg.get("bot_token") == "__REDACTED__":
                         tg.pop("bot_token", None)
-                    for key in ("feishu", "wecom"):
+                    for key in ("feishu", "wecom", "dingtalk", "webhook"):
                         item = in_ch.get(key, {})
                         if isinstance(item, dict):
-                            if item.get("webhook_url") == "__REDACTED__":
-                                item.pop("webhook_url", None)
-                            if item.get("webhook") == "__REDACTED__":
-                                item.pop("webhook", None)
+                            for secret_f in ("webhook_url", "webhook", "secret", "headers_json"):
+                                if item.get(secret_f) == "__REDACTED__":
+                                    item.pop(secret_f, None)
+                    bark = in_ch.get("bark", {})
+                    if isinstance(bark, dict):
+                        for secret_f in ("server_url", "device_key"):
+                            if bark.get(secret_f) == "__REDACTED__":
+                                bark.pop(secret_f, None)
 
                 current_cfg = load_config()
                 deep_merge(current_cfg, clean_in)

@@ -1984,6 +1984,7 @@ html[data-theme="dark"] .composer-card:focus-within { border-color: #525b73; }
   }
   .sidebar.open { transform: translateX(0); }
   .drawer-backdrop.open { display: block; }
+  .conv-more-btn { display: inline-flex; opacity: 0.72; }
   .topbar {
     padding: env(safe-area-inset-top) 10px 0;
     min-height: calc(48px + env(safe-area-inset-top));

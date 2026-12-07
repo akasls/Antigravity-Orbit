@@ -32,14 +32,18 @@ class AutostartManager:
     @staticmethod
     def enable() -> tuple[bool, str]:
         system = AutostartManager.get_os()
+        is_frozen = bool(getattr(sys, "frozen", False))
         main_py = Path(__file__).resolve().parent.parent / "main.py"
         python_exe = sys.executable
 
         if system == "windows":
-            # 在 Windows 上，寻找 pythonw.exe 避免控制台黑框弹出
-            pythonw_exe = Path(python_exe).parent / "pythonw.exe"
-            runner_exe = str(pythonw_exe) if pythonw_exe.exists() else python_exe
-            cmd = f'"{runner_exe}" "{main_py}" run'
+            if is_frozen:
+                cmd = f'"{python_exe}" run'
+            else:
+                # 在 Windows 上，寻找 pythonw.exe 避免控制台黑框弹出
+                pythonw_exe = Path(python_exe).parent / "pythonw.exe"
+                runner_exe = str(pythonw_exe) if pythonw_exe.exists() else python_exe
+                cmd = f'"{runner_exe}" "{main_py}" run'
             try:
                 import winreg
                 key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
@@ -53,6 +57,11 @@ class AutostartManager:
             launch_dir = Path.home() / "Library" / "LaunchAgents"
             launch_dir.mkdir(parents=True, exist_ok=True)
             plist_path = launch_dir / "com.antigravity.notifier.plist"
+            prog_args = (
+                f"        <string>{python_exe}</string>\n        <string>run</string>"
+                if is_frozen
+                else f"        <string>{python_exe}</string>\n        <string>{main_py}</string>\n        <string>run</string>"
+            )
             plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -61,9 +70,7 @@ class AutostartManager:
     <string>com.antigravity.notifier</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{python_exe}</string>
-        <string>{main_py}</string>
-        <string>run</string>
+{prog_args}
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -84,13 +91,14 @@ class AutostartManager:
             systemd_dir = Path.home() / ".config" / "systemd" / "user"
             systemd_dir.mkdir(parents=True, exist_ok=True)
             service_path = systemd_dir / "antigravity-notifier.service"
+            exec_cmd = f'"{python_exe}" run' if is_frozen else f'"{python_exe}" "{main_py}" run'
             service_content = f"""[Unit]
 Description=Antigravity Task Completion Notifier
 After=network.target
 
 [Service]
 Type=simple
-ExecStart={python_exe} {main_py} run
+ExecStart={exec_cmd}
 Restart=always
 RestartSec=5
 

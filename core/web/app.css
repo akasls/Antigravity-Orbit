@@ -2663,10 +2663,33 @@ body.orbit-dark {
   --purple-light: rgba(139, 92, 246, 0.16);
   --purple-border: rgba(139, 92, 246, 0.35);
 }
+/* Bark / 钉钉 / 自定义 Webhook 表单网格排版 */
+.push-form.push-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+.push-form.push-grid .form-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.push-form.push-grid .form-item label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.push-form.push-grid .form-item input,
+.push-form.push-grid .form-item textarea,
+.push-form.push-grid .form-item select {
+  width: 100%;
+}
+
 body.orbit-dark input,
 body.orbit-dark select,
 body.orbit-dark textarea {
-  background: #1c1c21 !important;
+  background-color: #1c1c21 !important;
   color: #f4f4f5 !important;
   border-color: rgba(255, 255, 255, 0.14) !important;
 }

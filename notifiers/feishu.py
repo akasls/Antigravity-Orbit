@@ -8,7 +8,7 @@ class FeishuNotifier(BaseNotifier):
     def __init__(self, config=None):
         if isinstance(config, dict):
             super().__init__("feishu", config)
-            self.webhook_url = config.get("webhook_url", "").strip()
+            self.webhook_url = str(config.get("webhook_url") or config.get("webhook") or "").strip()
         else:
             url = str(config or "").strip()
             super().__init__("feishu", {"webhook_url": url})
@@ -44,7 +44,10 @@ class FeishuNotifier(BaseNotifier):
         if len(body_txt) > 800:
             body_txt = body_txt[:800] + "\n\n... (回复内容较长，已自动截断)"
 
-        if "安全告警" in status:
+        if "远程" in status and "地址" in status:
+            title = "Antigravity Orbit 远程地址已更新"
+            template = "blue"
+        elif "安全告警" in status:
             title = "Antigravity Orbit 安全告警"
             template = "red"
         elif "账号受限" in status or "账号异常" in status or "403" in status:
@@ -53,9 +56,18 @@ class FeishuNotifier(BaseNotifier):
         elif "凭据" in status or "失效" in status:
             title = "Antigravity 账号凭据预警"
             template = "orange"
+        elif "额度" in status and "恢复" in status:
+            title = "反重力账号额度已恢复"
+            template = "green"
         elif "额度" in status or "耗尽" in status:
             title = "反重力任务中断：额度已耗尽"
             template = "red"
+        elif "切换" in status:
+            title = "反重力账号已自动切换"
+            template = "blue"
+        elif "重试" in status:
+            title = "反重力任务自动重试中"
+            template = "orange"
         elif "失败" in status or "超限" in status or "异常" in status:
             title = "反重力任务执行失败"
             template = "red"

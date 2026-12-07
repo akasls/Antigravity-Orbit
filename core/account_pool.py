@@ -44,7 +44,7 @@ def _compute_token_expiry(expires_in: Any = 3599) -> str:
 # Windows API Types
 if sys.platform == "win32":
     from ctypes import wintypes
-    advapi32 = ctypes.windll.advapi32
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
     class FILETIME(ctypes.Structure):
         _fields_ = [
@@ -262,7 +262,7 @@ class OAuthCallbackServer:
     def _serve(self):
         while self.is_running and self.server:
             if self.received_code or self.error_msg:
-                time.sleep(1.0)
+                time.sleep(5.0)
                 break
             try:
                 self.server.handle_request()
@@ -396,7 +396,10 @@ class AccountPoolManager:
         q = acc.get("quota", {})
         if not isinstance(q, dict):
             return 0.0
-        # 1. 优先读取已计算好的百分比 (0-100)，取所有已存在维度的木桶最小值
+        # 1. 若 status 为明确异常/耗尽状态，优先返回 0.0（防止 429/401/403 残余旧百分比误判为可用）
+        if str(q.get("status") or "").upper() in ("EXHAUSTED", "EXPIRED", "FORBIDDEN"):
+            return 0.0
+        # 2. 优先读取已计算好的百分比 (0-100)，取所有已存在维度的木桶最小值
         pct_vals = []
         for key in ("five_hour_percent", "claude_5h_percent", "gemini_5h_percent", "five_hour_pct"):
             val = q.get(key)
@@ -404,7 +407,7 @@ class AccountPoolManager:
                 pct_vals.append(float(val))
         if pct_vals:
             return min(pct_vals)
-        # 2. 尝试读取小数比例 (0.0-1.0)
+        # 3. 尝试读取小数比例 (0.0-1.0)
         frac_vals = []
         for key in ("five_hour_fraction", "claude_5h_fraction", "gemini_5h_fraction"):
             val = q.get(key)
@@ -412,9 +415,6 @@ class AccountPoolManager:
                 frac_vals.append(float(val) * 100.0)
         if frac_vals:
             return min(frac_vals)
-        # 3. 若 status 为明确异常/耗尽状态
-        if q.get("status") in ("EXHAUSTED", "EXPIRED", "FORBIDDEN"):
-            return 0.0
         return 100.0
 
     @staticmethod
@@ -479,8 +479,10 @@ class AccountPoolManager:
         self._oauth_lock = threading.Lock()
         self._oauth_state: str = "idle"
         self._oauth_last_result: Optional[Dict[str, Any]] = None
+        self._oauth_results_by_code: Dict[str, Dict[str, Any]] = {}
         self._consumed_oauth_codes: set = set()
         self._is_refreshing_all = False
+        self._last_bg_refresh_ts = 0
         self.load_pool()
         if self._is_default_data_dir:
             self._start_auto_refresher(interval_seconds=1800)
@@ -507,7 +509,13 @@ class AccountPoolManager:
                         (now - int((a.get("quota") or {}).get("last_refreshed", 0) or 0)) >= interval_seconds
                         for a in eligible_accounts
                     )
-                    if need_refresh and not self._is_refreshing_all and eligible_accounts:
+                    if (
+                        need_refresh
+                        and not self._is_refreshing_all
+                        and eligible_accounts
+                        and (now - getattr(self, "_last_bg_refresh_ts", 0)) >= 300
+                    ):
+                        self._last_bg_refresh_ts = now
                         self.refresh_all_quotas(interval_sec=2.0, background=True)
 
                     # 主动巡检当前活跃账号配额并在 <= 阈值时自动无感热切换
@@ -615,13 +623,10 @@ class AccountPoolManager:
             UserName=user_name,
         )
 
-        # 先删除旧的
-        advapi32.CredDeleteW(target_name, CRED_TYPE_GENERIC, 0)
-
-        # 写入新的
+        # CredWriteW 原生支持原子覆写，先删后写会在写入失败时永久丢失原凭据
         res = advapi32.CredWriteW(ctypes.byref(credential), 0)
         if not res:
-            err = ctypes.GetLastError()
+            err = ctypes.get_last_error()
             return False, f"写入系统凭据管理器失败 (错误码: {err})"
 
         return True, "成功写入系统凭据管理器"
@@ -1278,13 +1283,7 @@ class AccountPoolManager:
                 code, summary_data, err_text = fb_code, fb_data, fb_err
 
         if code == 401:
-            quota_result["status"] = "EXPIRED"
-            quota_result["error"] = "登录授权已失效，请重新登录或更新 Token"
-            quota_result["five_hour_percent"] = 0
-            quota_result["claude_5h_percent"] = 0
-            quota_result["gemini_5h_percent"] = 0
-            quota_result["weekly_percent"] = 0
-            return quota_result
+            return _finalize_status("EXPIRED", "登录授权已失效，请重新登录或更新 Token")
         elif code == 429 or "RESOURCE_EXHAUSTED" in err_text:
             quota_result["five_hour_fraction"] = 0.0
             quota_result["five_hour_percent"] = 0
@@ -1446,9 +1445,16 @@ class AccountPoolManager:
                             break
         elif m_code == 429:
             quota_result["status"] = "EXHAUSTED"
+            quota_result["five_hour_fraction"] = 0.0
+            quota_result["five_hour_percent"] = 0
+            quota_result["claude_5h_percent"] = 0
+            quota_result["gemini_5h_percent"] = 0
             for m_id in quota_result.get("models", {}):
                 quota_result["models"][m_id]["percent"] = 0
                 quota_result["models"][m_id]["remainingFraction"] = 0.0
+        elif code not in (200, 401, 403, 429) and m_code not in (200, 401, 403, 429):
+            quota_result["status"] = "ERROR"
+            quota_result["error"] = err_text or m_err or f"配额服务返回异常状态码 ({code}/{m_code})"
 
         # 4. 轻量推理权限探活 (v1internal:generateContent, maxOutputTokens=1)
         # Google 对 ToS 封禁/受限账号在 loadCodeAssist / retrieveUserQuotaSummary / fetchAvailableModels 均可能返回 200，
@@ -1717,63 +1723,68 @@ class AccountPoolManager:
             threading.Thread(target=self._background_enrich_account, args=(account_id,), daemon=True).start()
             return True, {"id": account_id, "email": display_email, "name": display_name}, "快速导入成功"
 
-        # 如果 access_token 缺失或接近过期，刷新一次
-        if not access_token:
+        # 如果 access_token 缺失或已临期/过期，先用 refresh_token 刷新一次
+        if not access_token or not self._is_access_token_fresh(token_obj, min_ttl_sec=120):
             ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token)
             if not ref_ok or not ref_data:
-                return False, None, f"刷新当前凭据 Token 失败: {ref_msg}"
-            access_token = ref_data.get("access_token")
-            id_token = ref_data.get("id_token") or id_token
-            expiry = _compute_token_expiry(ref_data.get("expires_in", 3599))
+                if not access_token:
+                    return False, None, f"刷新当前凭据 Token 失败: {ref_msg}"
+            else:
+                access_token = ref_data.get("access_token")
+                id_token = ref_data.get("id_token") or id_token
+                expiry = _compute_token_expiry(ref_data.get("expires_in", 3599))
 
         # 获取用户信息
         user_ok, user_info, user_msg = self.fetch_user_info(access_token)
-        email = (user_info.get("email") if user_ok and user_info else "") or "unknown@gmail.com"
+        real_email = (user_info.get("email") if user_ok and user_info else "").strip()
+        email = real_email or "unknown@gmail.com"
         name = (user_info.get("name") if user_ok and user_info else "") or email.split("@")[0]
         avatar = user_info.get("picture", "") if user_ok and user_info else ""
 
         # 获取额度数据
         quota_data = self.fetch_account_quota_data(access_token)
 
-        # 检查账号池是否已存在
-        account_id = None
-        for acc in self._pool_cache.get("accounts", []):
-            if acc.get("token", {}).get("refresh_token") == refresh_token or acc.get("email") == email:
-                account_id = acc["id"]
-                acc["email"] = email
-                acc["name"] = name
-                acc["avatar"] = avatar
-                acc["token"]["access_token"] = access_token
-                acc["token"]["refresh_token"] = refresh_token
-                acc["token"]["expiry"] = expiry or _compute_token_expiry(3599)
-                if id_token:
-                    acc["token"]["id_token"] = id_token
-                acc["token"]["auth_method"] = auth_method
-                acc["quota"] = quota_data
-                break
+        # 检查账号池是否已存在（加锁重载防覆盖并发修改；占位邮箱不按 email 误合并）
+        with self._pool_io_lock:
+            self.load_pool()
+            account_id = None
+            for acc in self._pool_cache.get("accounts", []):
+                if acc.get("token", {}).get("refresh_token") == refresh_token or (real_email and acc.get("email") == real_email):
+                    account_id = acc["id"]
+                    acc["email"] = email
+                    acc["name"] = name
+                    acc["avatar"] = avatar
+                    acc["token"]["access_token"] = access_token
+                    acc["token"]["refresh_token"] = refresh_token
+                    acc["token"]["expiry"] = expiry or _compute_token_expiry(3599)
+                    if id_token:
+                        acc["token"]["id_token"] = id_token
+                    acc["token"]["auth_method"] = auth_method
+                    acc["quota"] = quota_data
+                    break
 
-        if not account_id:
-            account_id = str(uuid.uuid4())
-            new_acc = {
-                "id": account_id,
-                "email": email,
-                "name": name,
-                "avatar": avatar,
-                "added_at": int(time.time()),
-                "token": {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "id_token": id_token,
-                    "token_type": "Bearer",
-                    "expiry": expiry or _compute_token_expiry(3599),
-                    "auth_method": auth_method,
-                },
-                "quota": quota_data
-            }
-            self._pool_cache.setdefault("accounts", []).append(new_acc)
+            if not account_id:
+                account_id = str(uuid.uuid4())
+                new_acc = {
+                    "id": account_id,
+                    "email": email,
+                    "name": name,
+                    "avatar": avatar,
+                    "added_at": int(time.time()),
+                    "token": {
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "id_token": id_token,
+                        "token_type": "Bearer",
+                        "expiry": expiry or _compute_token_expiry(3599),
+                        "auth_method": auth_method,
+                    },
+                    "quota": quota_data
+                }
+                self._pool_cache.setdefault("accounts", []).append(new_acc)
 
-        self._pool_cache["active_account_id"] = account_id
-        self.save_pool()
+            self._pool_cache["active_account_id"] = account_id
+            self.save_pool()
         return True, {"id": account_id, "email": email, "name": name}, f"成功导入当前账号: {email}"
 
     def add_account_by_token(self, token_input: str, custom_name: Optional[str] = None) -> Tuple[bool, Optional[Dict[str, Any]], str]:
@@ -1867,11 +1878,18 @@ class AccountPoolManager:
                     target_token_obj.get("id_token") or
                     target_token_obj.get("idToken") or ""
                 )
-                expiry = (
+                raw_expiry = (
                     target_token_obj.get("expiry") or
                     target_token_obj.get("expires_at") or
                     target_token_obj.get("expiresIn") or ""
                 )
+                if isinstance(raw_expiry, (int, float)):
+                    if raw_expiry > 1_000_000_000:
+                        expiry = datetime.fromtimestamp(float(raw_expiry), tz=timezone.utc).isoformat()
+                    else:
+                        expiry = _compute_token_expiry(raw_expiry)
+                else:
+                    expiry = str(raw_expiry or "").strip()
             except Exception as e:
                 return False, None, f"解析 Token JSON 失败: {e}"
         else:
@@ -1930,58 +1948,61 @@ class AccountPoolManager:
 
         # 获取用户信息
         user_ok, user_info, _ = self.fetch_user_info(access_token)
-        email = (user_info.get("email") if user_ok and user_info else "") or hint_email or "external@gmail.com"
+        real_email = ((user_info.get("email") if user_ok and user_info else "") or hint_email or "").strip()
+        email = real_email or "external@gmail.com"
         name = custom_name or (user_info.get("name") if user_ok and user_info else "") or hint_name or email.split("@")[0]
         avatar = user_info.get("picture", "") if user_ok and user_info else ""
 
         # 获取额度数据
         quota_data = self.fetch_account_quota_data(access_token)
 
-        # 查找或创建
-        account_id = None
-        for acc in self._pool_cache.get("accounts", []):
-            acc_tok = acc.get("token", {})
-            if (refresh_token and acc_tok.get("refresh_token") == refresh_token) or acc.get("email") == email:
-                account_id = acc["id"]
-                acc["email"] = email
-                acc["name"] = name
-                acc["avatar"] = avatar
-                acc["token"] = {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "id_token": id_token or acc_tok.get("id_token", ""),
-                    "token_type": "Bearer",
-                    "expiry": expiry or _compute_token_expiry(3599),
-                    "auth_method": acc_tok.get("auth_method", "consumer"),
-                    "client_id": used_client_id,
-                    "client_secret": used_client_secret,
+        # 查找或创建（占位邮箱不按 email 误覆盖他人账号）
+        with self._pool_io_lock:
+            self.load_pool()
+            account_id = None
+            for acc in self._pool_cache.get("accounts", []):
+                acc_tok = acc.get("token", {})
+                if (refresh_token and acc_tok.get("refresh_token") == refresh_token) or (real_email and acc.get("email") == real_email):
+                    account_id = acc["id"]
+                    acc["email"] = email
+                    acc["name"] = name
+                    acc["avatar"] = avatar
+                    acc["token"] = {
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "id_token": id_token or acc_tok.get("id_token", ""),
+                        "token_type": "Bearer",
+                        "expiry": expiry or _compute_token_expiry(3599),
+                        "auth_method": acc_tok.get("auth_method", "consumer"),
+                        "client_id": used_client_id,
+                        "client_secret": used_client_secret,
+                    }
+                    acc["quota"] = quota_data
+                    break
+
+            if not account_id:
+                account_id = str(uuid.uuid4())
+                new_acc = {
+                    "id": account_id,
+                    "email": email,
+                    "name": name,
+                    "avatar": avatar,
+                    "added_at": int(time.time()),
+                    "token": {
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "id_token": id_token,
+                        "token_type": "Bearer",
+                        "expiry": expiry or _compute_token_expiry(3599),
+                        "auth_method": "consumer",
+                        "client_id": used_client_id,
+                        "client_secret": used_client_secret,
+                    },
+                    "quota": quota_data
                 }
-                acc["quota"] = quota_data
-                break
+                self._pool_cache.setdefault("accounts", []).append(new_acc)
 
-        if not account_id:
-            account_id = str(uuid.uuid4())
-            new_acc = {
-                "id": account_id,
-                "email": email,
-                "name": name,
-                "avatar": avatar,
-                "added_at": int(time.time()),
-                "token": {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "id_token": id_token,
-                    "token_type": "Bearer",
-                    "expiry": expiry or _compute_token_expiry(3599),
-                    "auth_method": "consumer",
-                    "client_id": used_client_id,
-                    "client_secret": used_client_secret,
-                },
-                "quota": quota_data
-            }
-            self._pool_cache.setdefault("accounts", []).append(new_acc)
-
-        self.save_pool()
+            self.save_pool()
         return True, {"id": account_id, "email": email, "name": name}, f"成功导入账号: {email}"
 
     @staticmethod
@@ -1993,7 +2014,11 @@ class AccountPoolManager:
         email = (acc.get("email") or "").strip()
         if not rf and not at:
             return None
-        expiry = (tok.get("expiry") or "").strip()
+        raw_exp = tok.get("expiry")
+        if isinstance(raw_exp, (int, float)):
+            expiry = datetime.fromtimestamp(float(raw_exp), tz=timezone.utc).isoformat() if raw_exp > 1_000_000_000 else _compute_token_expiry(raw_exp)
+        else:
+            expiry = str(raw_exp or "").strip()
         if not expiry:
             expiry = _compute_token_expiry(3599)
         try:
@@ -2347,11 +2372,13 @@ class AccountPoolManager:
             if not ranked_candidates:
                 return False, curr_acc, "账号池中暂无可用的健康备用账号 (全部账号额度偏低或凭据失效)"
 
-            # 依次尝试得分最高的健康候选账号；若首选候选凭据刚失效，自动顺延尝试下一候选账号
+            # 依次尝试得分最高的健康候选账号；跳过 5h 额度低于阈值的候选，继续检查后续可用账号
             last_fail_msg = ""
+            eligible_found = False
             for best_acc in ranked_candidates:
                 if not force and self.get_account_quota_pct(best_acc) <= threshold_pct:
-                    return False, curr_acc, f"账号池中备用账号额度均低于阈值 ({threshold_pct:.0f}%)，暂不切换"
+                    continue
+                eligible_found = True
 
                 target_id = best_acc.get("id")
                 target_email = best_acc.get("email", "")
@@ -2365,6 +2392,8 @@ class AccountPoolManager:
                     return True, best_acc, f"当前账号额度不足，自动切换至账号：{target_email} (剩余额度: {b_pct_str}){pending_note}"
                 last_fail_msg = msg
 
+            if not eligible_found:
+                return False, curr_acc, f"账号池中备用账号额度均低于阈值 ({threshold_pct:.0f}%)，暂不切换"
             return False, curr_acc, f"自动热切换失败（已顺延尝试 {len(ranked_candidates)} 个备用账号）: {last_fail_msg}"
 
     def refresh_single_account_quota(
@@ -2461,6 +2490,10 @@ class AccountPoolManager:
                 quota = self.fetch_account_quota_data(access_token)
             else:
                 quota = self.fetch_account_quota_data(access_token, check_inference=False)
+
+        if isinstance(quota, dict) and quota.get("status") == "ERROR":
+            # 临时网络/5xx 异常：绝不用默认 Free/ERROR 覆盖原 Pro/Ultra 套餐与配额
+            return False, prev_q, f"额度接口临时异常，已保留上次状态 ({quota.get('error', '')})"
 
         if not need_inference and prev_verified_at and "inference_verified_at" not in quota:
             quota["inference_verified_at"] = prev_verified_at
@@ -2638,57 +2671,68 @@ class AccountPoolManager:
 
         # 获取用户信息
         user_ok, user_info, _ = self.fetch_user_info(access_token)
-        email = (user_info.get("email") if user_ok and user_info else "") or "google_user@gmail.com"
+        real_email = (user_info.get("email") if user_ok and user_info else "").strip()
+        email = real_email or "google_user@gmail.com"
         name = custom_name or (user_info.get("name") if user_ok and user_info else "") or email.split("@")[0]
         avatar = user_info.get("picture", "") if user_ok and user_info else ""
 
         # 获取配额
         quota_data = self.fetch_account_quota_data(access_token)
 
-        # 查重保存
-        account_id = None
-        for acc in self._pool_cache.get("accounts", []):
-            if acc.get("token", {}).get("refresh_token") == refresh_token or (email and acc.get("email") == email):
-                account_id = acc["id"]
-                acc["email"] = email
-                acc["name"] = name
-                acc["avatar"] = avatar
-                acc["token"] = {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "id_token": id_token or acc.get("token", {}).get("id_token", ""),
-                    "token_type": "Bearer",
-                    "expiry": expiry,
-                    "auth_method": "consumer",
+        # 查重保存（加锁重载防覆盖并发修改；占位邮箱不按 email 误合并）
+        with self._pool_io_lock:
+            self.load_pool()
+            account_id = None
+            for acc in self._pool_cache.get("accounts", []):
+                if acc.get("token", {}).get("refresh_token") == refresh_token or (real_email and acc.get("email") == real_email):
+                    account_id = acc["id"]
+                    acc["email"] = email
+                    acc["name"] = name
+                    acc["avatar"] = avatar
+                    acc["token"] = {
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "id_token": id_token or acc.get("token", {}).get("id_token", ""),
+                        "token_type": "Bearer",
+                        "expiry": expiry,
+                        "auth_method": "consumer",
+                    }
+                    acc["quota"] = quota_data
+                    break
+
+            if not account_id:
+                account_id = str(uuid.uuid4())
+                new_acc = {
+                    "id": account_id,
+                    "email": email,
+                    "name": name,
+                    "avatar": avatar,
+                    "added_at": int(time.time()),
+                    "token": {
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "id_token": id_token,
+                        "token_type": "Bearer",
+                        "expiry": expiry,
+                        "auth_method": "consumer",
+                    },
+                    "quota": quota_data
                 }
-                acc["quota"] = quota_data
-                break
+                self._pool_cache.setdefault("accounts", []).append(new_acc)
 
-        if not account_id:
-            account_id = str(uuid.uuid4())
-            new_acc = {
-                "id": account_id,
-                "email": email,
-                "name": name,
-                "avatar": avatar,
-                "added_at": int(time.time()),
-                "token": {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "id_token": id_token,
-                    "token_type": "Bearer",
-                    "expiry": expiry,
-                    "auth_method": "consumer",
-                },
-                "quota": quota_data
-            }
-            self._pool_cache.setdefault("accounts", []).append(new_acc)
+            if not self._pool_cache.get("active_account_id"):
+                self._pool_cache["active_account_id"] = account_id
 
-        if not self._pool_cache.get("active_account_id"):
-            self._pool_cache["active_account_id"] = account_id
-
-        self.save_pool()
-        return True, {"id": account_id, "email": email, "name": name}, f"成功绑定 Google 账号: {email}"
+            self.save_pool()
+        acc_brief = {
+            "id": account_id,
+            "email": email,
+            "name": name,
+            "tier": (quota_data or {}).get("tier_display") or (quota_data or {}).get("tier") or "",
+            "status": (quota_data or {}).get("status") or "HEALTHY",
+            "quota": quota_data,
+        }
+        return True, acc_brief, f"成功绑定 Google 账号: {email}"
 
     def start_oauth_login(self, port: int = 51121) -> Dict[str, Any]:
         """开启本地监听并生成授权 URL"""
@@ -2733,20 +2777,23 @@ class AccountPoolManager:
             summary = self.get_accounts_summary()
             with self._oauth_lock:
                 self._oauth_state = "completed"
-                self._oauth_last_result = {
+                done_payload = {
                     "status": "completed",
                     "success": True,
                     "message": add_msg,
                     "account": info,
                     "data": summary,
                 }
+                self._oauth_last_result = done_payload
+                if code:
+                    self._oauth_results_by_code[code] = dict(done_payload)
         except Exception as e:
             with self._oauth_lock:
                 self._oauth_state = "error"
                 self._oauth_last_result = {"status": "error", "message": f"授权处理异常: {e}"}
 
     def check_oauth_status(self) -> Dict[str, Any]:
-        """轮询检查本地回调是否已收到授权码（并发安全：严格单次消费 code，绝不重复换取触发 HTTP 400）"""
+        """轮询检查本地回调是否已收到授权码（并发安全：先检查已收到的 code 再判断服务是否停止，绝不因竞态丢码）"""
         with self._oauth_lock:
             if self._oauth_state == "processing":
                 return {"status": "processing", "message": "已收到授权回调，正在换取凭据并同步账号信息..."}
@@ -2756,7 +2803,7 @@ class AccountPoolManager:
                 return res
 
             srv = self._oauth_server
-            if not srv or not srv.is_running:
+            if not srv:
                 return {"status": "idle", "message": "监听服务未运行"}
 
             if srv.error_msg:
@@ -2791,6 +2838,9 @@ class AccountPoolManager:
                 ).start()
                 return {"status": "processing", "message": "已收到授权回调，正在换取凭据并同步账号信息..."}
 
+            if not srv.is_running:
+                return {"status": "idle", "message": "监听服务未运行"}
+
         return {"status": "waiting", "message": "正在等待网页端授权回调..."}
 
     def submit_oauth_code(self, code_or_url: str, custom_name: Optional[str] = None) -> Tuple[bool, Optional[Dict[str, Any]], str]:
@@ -2798,6 +2848,11 @@ class AccountPoolManager:
         code = extract_oauth_code(code_or_url)
         with self._oauth_lock:
             if code and code in self._consumed_oauth_codes:
+                cached = self._oauth_results_by_code.get(code)
+                if cached:
+                    acc = cached.get("account")
+                    msg = cached.get("message") or "该账号已通过自动回调绑定成功"
+                    return True, acc, msg
                 if self._oauth_state == "completed" and self._oauth_last_result:
                     acc = self._oauth_last_result.get("account")
                     msg = self._oauth_last_result.get("message") or "该账号已通过自动回调绑定成功"

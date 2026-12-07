@@ -4114,7 +4114,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v5", sw_txt)
+        self.assertIn("orbit-remote-v6", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5326,9 +5326,9 @@ process.stdout.write(JSON.stringify({
         self.assertIn("if (!/[A-Za-z]/.test(raw)) return null;", rt_js)
         self.assertIn("if (norm.length < 15) return null;", rt_js)
 
-        # 2. PWA Service Worker 缓存版本为 orbit-remote-v5
+        # 2. PWA Service Worker 缓存版本为 orbit-remote-v6
         sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v5", sw_txt)
+        self.assertIn("orbit-remote-v6", sw_txt)
 
         # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
         with tempfile.TemporaryDirectory() as td:
@@ -5635,10 +5635,10 @@ process.stdout.write(JSON.stringify({
         self.assertIn("function syncChromeThemeColor", js_txt)
         self.assertIn("document.documentElement.style.backgroundColor", js_txt)
         self.assertIn("document.body.style.backgroundColor", js_txt)
-        self.assertIn("/remote/app.css?v=3.7.6.1", html_txt)
-        self.assertIn("/remote/app.js?v=3.7.6.1", html_txt)
-        self.assertIn("orbit-remote-v5", sw_txt)
-        self.assertIn("/remote/app.css?v=3.7.6.1", sw_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.2", html_txt)
+        self.assertIn("/remote/app.js?v=3.7.6.2", html_txt)
+        self.assertIn("orbit-remote-v6", sw_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.2", sw_txt)
 
     def test_remote_project_pid_fallback_and_account_alert_anti_risk(self):
         """验证远程工程名按 project_id 反查与 outside-of-project 映射、403 预警不隐藏不误标失败、后台轮询防风控降频"""
@@ -5765,6 +5765,232 @@ process.stdout.write(JSON.stringify({
                  patch.object(mgr, "refresh_single_account_quota", side_effect=_fake_ref):
                 mgr.refresh_all_quotas(interval_sec=0.0, background=True)
             self.assertEqual(calls, [("acc-stale", False)])
+
+    def test_audit_p0_p1_p2_comprehensive_fixes(self):
+        """验证全项目深度审计 P0/P1/P2 核心修复（JSON字符串tool_args、额度恢复不误切号、SYSTEM_MESSAGE防幽灵气泡、脱敏全覆盖、OAuth竞态、英文模式、代理容错等）"""
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        from core.account_pool import AccountPoolManager
+        from core.api_bridge import OrbitApi
+        from core.config import normalize_proxy_settings
+        from core.monitor import AntigravityMonitor
+        from core.remote_control import RemoteController
+        from core.skills_optimizer import SkillsOptimizer
+        from core.utils import extract_remote_url
+        from notifiers.bark import BarkNotifier
+        from notifiers.feishu import FeishuNotifier
+        from notifiers.telegram import TelegramCommandPoller
+
+        # 1. P0-1: Antigravity JSON 字符串编码的 tool_calls[*].args（IsDaemon / manage_task kill / RequestFeedback）
+        lines_daemon = [
+            json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "start dev"}),
+            json.dumps({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"CommandLine": '"node server.js"', "IsDaemon": "true"},
+                }],
+            }),
+            json.dumps({
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "GENERIC",
+                "content": "Tool is running as a background task with task id: conv1/task-99\nTask Description: node server.js",
+            }),
+        ]
+        pending_d, _ = AntigravityMonitor._has_pending_turn_work(lines_daemon, conv_id="conv1")
+        self.assertFalse(pending_d)
+
+        lines_killed = [
+            json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "run"}),
+            json.dumps({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"sleep 10"', "IsDaemon": "false"}}],
+            }),
+            json.dumps({
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "GENERIC",
+                "content": "Tool is running as a background task with task id: conv1/task-77\nTask Description: sleep 10",
+            }),
+            json.dumps({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "manage_task", "args": {"Action": '"kill"', "TaskId": '"conv1/task-77"'}}],
+            }),
+        ]
+        pending_k, _ = AntigravityMonitor._has_pending_turn_work(lines_killed, conv_id="conv1")
+        self.assertFalse(pending_k)
+
+        need_fb, _ = AntigravityMonitor._extract_user_input_request([{
+            "tool_calls": [{"name": "write_file", "args": {"ArtifactMetadata": '{"RequestFeedback": true}'}}]
+        }], is_idle=True)
+        self.assertTrue(need_fb)
+
+        # 2. P0-2 & P1-11: 「额度恢复可用」绝不触发强制自动切号；截断保留 [本轮统计]；自动切号不破坏末尾远程链接；前台免打扰不吞安全告警
+        mon = AntigravityMonitor()
+        sent = []
+        fake_n = MagicMock()
+        fake_n.send.side_effect = lambda p, s, b: sent.append((p, s, b))
+        cfg_mock = {
+            "lock_port": 49222,
+            "customization": {
+                "auto_switch_on_low_quota": True,
+                "remote_access_enabled": True,
+                "notify_max_summary_chars": 30,
+                "skip_notify_when_foreground": True,
+            },
+        }
+        with patch("core.monitor.load_config", return_value=cfg_mock), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_n]), \
+             patch("core.localization.LocalizationManager.is_antigravity_foreground", return_value=True), \
+             patch("core.account_pool.AccountPoolManager.auto_switch_on_low_quota") as mock_sw, \
+             patch("core.remote_control.RemoteController.get_remote_conv_url", return_value="https://demo.trycloudflare.com/remote/?conv=c1"):
+            mon.dispatch_notification("Antigravity Orbit", "额度恢复可用", "账号 ok@gmail.com 已恢复")
+            mock_sw.assert_not_called()
+            self.assertEqual(len(sent), 1)
+
+            # 前台免打扰豁免安全告警
+            mon.dispatch_notification("Antigravity Orbit", "远程安全告警", "来源 1.2.3.4 锁定")
+            self.assertEqual(len(sent), 2)
+
+        with patch("core.monitor.load_config", return_value={
+            "lock_port": 49222,
+            "customization": {
+                "auto_switch_on_low_quota": True,
+                "remote_access_enabled": True,
+                "notify_max_summary_chars": 20,
+                "skip_notify_when_foreground": False,
+            },
+        }), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_n]), \
+             patch("core.account_pool.AccountPoolManager.auto_switch_on_low_quota", return_value=(True, {"email": "b@gmail.com"}, "OK")), \
+             patch("core.remote_control.RemoteController.get_remote_conv_url", return_value="https://demo.trycloudflare.com/remote/?conv=c1"):
+            mon.dispatch_notification("Proj", "正常完成", "很长的一段回答内容超过二十个字\n\n[本轮统计] 耗时 10s", conv_id="c1")
+            self.assertIn("[本轮统计] 耗时 10s", sent[-1][2])
+            mon.dispatch_notification("Proj", "任务中断：额度已耗尽", "429", conv_id="c1")
+            _, extracted = extract_remote_url(sent[-1][2])
+            self.assertEqual(extracted, "https://demo.trycloudflare.com/remote/?conv=c1")
+
+        # 飞书卡片标题 + Bark endpoint + Telegram short_tag/LOW + poll_once 首次失败不锁 offset
+        f_url = FeishuNotifier("https://example.invalid")._build_card_payload("Antigravity Orbit", "远程访问地址已更新", "ok", "https://a.b")
+        self.assertEqual(f_url["card"]["header"]["title"]["content"], "Antigravity Orbit 远程地址已更新")
+        f_rec = FeishuNotifier("https://example.invalid")._build_card_payload("Antigravity Orbit", "额度恢复可用", "ok", "https://a.b")
+        self.assertEqual(f_rec["card"]["header"]["title"]["content"], "反重力账号额度已恢复")
+        self.assertEqual(f_rec["card"]["header"]["template"], "green")
+
+        bk = BarkNotifier({"server_url": "https://api.day.app/MYKEY123", "device_key": "MYKEY123"})
+        self.assertEqual(bk._build_endpoint(), "https://api.day.app/push")
+
+        poller = TelegramCommandPoller("tok", "123")
+        with patch.object(poller, "_fetch_updates", return_value=None):
+            poller.poll_once()
+            self.assertFalse(poller._initialized_offset)
+
+        # 3. P0-3 & P1-13: <SYSTEM_MESSAGE> 不生成 "The following is a" 幽灵气泡；无换行末尾行不重复缓存
+        raw_sys = json.dumps({
+            "step_index": 5,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>done</SYSTEM_MESSAGE>",
+        })
+        _, _, parsed_sys = RemoteController._parse_transcript_line(raw_sys)
+        self.assertIsNone(parsed_sys)
+
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "transcript.jsonl"
+            line1 = json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"})
+            line2 = json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "hello"})
+            tf.write_text(line1, encoding="utf-8")  # 故意无换行符
+            msgs1, _, _, _ = RemoteController._load_transcript_cached("cid-trail-test", tf)
+            self.assertEqual(len(msgs1), 1)
+            tf.write_text(line1 + "\n" + line2 + "\n", encoding="utf-8")
+            msgs2, _, _, _ = RemoteController._load_transcript_cached("cid-trail-test", tf)
+            self.assertEqual([m["step"] for m in msgs2], [1, 2])
+
+        # 4. P0-6 & P2-16: 脱敏备份覆盖 Bark/钉钉/Webhook；代理 host:port 与非法端口容错；SkillsOptimizer 双目录去重
+        fake_cfg = {
+            "customization": {"remote_access_password": "pw"},
+            "channels": {
+                "telegram": {"bot_token": "tg-sec"},
+                "feishu": {"webhook_url": "https://fs"},
+                "wecom": {"webhook_url": "https://wc"},
+                "dingtalk": {"webhook_url": "https://dt", "secret": "SEC123"},
+                "bark": {"server_url": "https://api.day.app/K", "device_key": "K"},
+                "webhook": {"webhook_url": "https://wh", "headers_json": '{"Authorization":"Bearer x"}'},
+            },
+        }
+        with patch("core.api_bridge.load_config", return_value=fake_cfg):
+            exp = OrbitApi().export_orbit_backup(include_secrets=False)
+        self.assertTrue(exp["success"])
+        exp_obj = json.loads(exp["content"])
+        self.assertEqual(exp_obj["config"]["channels"]["dingtalk"]["secret"], "__REDACTED__")
+        self.assertEqual(exp_obj["config"]["channels"]["bark"]["device_key"], "__REDACTED__")
+        self.assertEqual(exp_obj["config"]["channels"]["webhook"]["headers_json"], "__REDACTED__")
+
+        px1 = normalize_proxy_settings({"proxy_type": "socks5", "proxy_host": "127.0.0.1:7890", "proxy_port": 10808})
+        self.assertEqual(px1["proxy_host"], "127.0.0.1")
+        self.assertEqual(px1["proxy_port"], 7890)
+        self.assertEqual(px1["proxy_url"], "socks5://127.0.0.1:7890")
+        px2 = normalize_proxy_settings({"proxy_type": "socks5", "proxy_host": "127.0.0.1", "proxy_port": "abc"})
+        self.assertNotIn("proxy_url", px2)
+
+        with tempfile.TemporaryDirectory() as td:
+            sk_dir = Path(td) / "skills"
+            (sk_dir / "antigravity_guide").mkdir(parents=True)
+            (sk_dir / "antigravity_guide.disabled").mkdir(parents=True)
+            self._patcher_skills.stop()
+            try:
+                with patch.object(SkillsOptimizer, "get_skills_dir", return_value=sk_dir):
+                    self.assertTrue(SkillsOptimizer.set_pruned(True))
+                    self.assertFalse((sk_dir / "antigravity_guide").exists())
+                    self.assertTrue((sk_dir / "antigravity_guide.disabled").exists())
+            finally:
+                self._patcher_skills.start()
+
+        # 5. P1-7/8/10: EXHAUSTED 优先返回 0%、auto_switch 不因单个低 5h 候选提前中断、CPA 兼容数字 expiry、OAuth 竞态不丢码
+        self.assertEqual(AccountPoolManager.get_account_quota_pct({"quota": {"status": "EXHAUSTED", "five_hour_percent": 100}}), 0.0)
+        cpa_obj = AccountPoolManager._build_cpa_account_obj({
+            "id": "x1", "email": "a@b.com",
+            "token": {"refresh_token": "rt", "access_token": "at", "expiry": 3599},
+        })
+        self.assertIsNotNone(cpa_obj)
+        self.assertTrue(cpa_obj["expires_at"].endswith("Z"))
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            fake_srv = MagicMock()
+            fake_srv.is_running = False  # 模拟 1.0s 后已停机，但 received_code 仍在
+            fake_srv.error_msg = None
+            fake_srv.received_code = "code-race-123"
+            fake_srv.port = 51121
+            mgr._oauth_server = fake_srv
+            with patch("core.account_pool.threading.Thread") as mock_th:
+                st = mgr.check_oauth_status()
+            self.assertEqual(st["status"], "processing")
+            self.assertEqual(mock_th.call_count, 1)
+
+        # 6. P1-15: 英文模式下 translateString 绝不触发中文正则
+        root = Path(__file__).resolve().parent.parent
+        node_en = r"""
+const vm = require('vm');
+const { LocalizationEngine } = require('./localization/core/engine');
+const eng = new LocalizationEngine();
+const code = eng.generateRuntimeScript(false, { language: 'en' }, true, null);
+if (!code.includes('const IS_ENGLISH = true;')) { console.error('MISSING_IS_ENGLISH'); process.exit(2); }
+console.log('EN_OK');
+"""
+        proc_en = subprocess.run(["node", "-e", node_en], cwd=str(root), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc_en.returncode, 0, proc_en.stderr)
+        self.assertIn("EN_OK", proc_en.stdout)
 
 
 if __name__ == "__main__":

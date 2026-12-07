@@ -105,15 +105,22 @@ def cmd_start(args):
         print(f"⚠️ 监控服务已经在运行中 (端口 {port} 已被占用)。")
         return
 
+    is_frozen = bool(getattr(sys, "frozen", False))
     main_py = Path(__file__).resolve()
     system = platform.system().lower()
 
     if system == "windows":
         # 在 Windows 上使用 pythonw 无窗口启动，通过 WMI 或 Start-Process 完全脱离控制台
         python_exe = Path(sys.executable)
-        pythonw_exe = python_exe.parent / "pythonw.exe"
-        runner = str(pythonw_exe) if pythonw_exe.exists() else str(python_exe)
-        cmd = f'"{runner}" "{main_py}" run'
+        if is_frozen:
+            runner = str(python_exe)
+            cmd = f'"{runner}" run'
+            popen_args = [runner, "run"]
+        else:
+            pythonw_exe = python_exe.parent / "pythonw.exe"
+            runner = str(pythonw_exe) if pythonw_exe.exists() else str(python_exe)
+            cmd = f'"{runner}" "{main_py}" run'
+            popen_args = [runner, str(main_py), "run"]
 
         try:
             # 优先使用 PowerShell WMI 创建，脱离当前命令行会话生命周期并显式指定工作目录
@@ -129,13 +136,13 @@ def cmd_start(args):
             pass
 
         # 回退为标准 Popen（避免同时传入互斥的 CREATE_NO_WINDOW 与 DETACHED_PROCESS）
-        subprocess.Popen([runner, str(main_py), "run"], cwd=str(PROJECT_ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        subprocess.Popen(popen_args, cwd=str(PROJECT_ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
         print("🚀 Antigravity 监控服务已在后台启动！")
 
     else:
-        # macOS / Linux
-        log_f = open(LOG_FILE, "a")
-        subprocess.Popen([sys.executable, str(main_py), "run"], stdout=log_f, stderr=log_f, start_new_session=True)
+        # macOS / Linux（Logger.log 自身已写入 LOG_FILE，stdout 重定向至 DEVNULL 避免双写）
+        popen_args = [sys.executable, "run"] if is_frozen else [sys.executable, str(main_py), "run"]
+        subprocess.Popen(popen_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         print("🚀 Antigravity 监控服务已在后台启动！")
         print("💡 使用 'python main.py status' 可查看运行状态与日志。")
 
@@ -146,7 +153,8 @@ def cmd_stop(args):
     cfg = load_config()
     port = cfg.get("lock_port", 49222)
     system = platform.system().lower()
-    pid_file = PROJECT_ROOT / ".daemon.pid"
+    from core.config import BASE_DIR
+    pid_file = BASE_DIR / ".daemon.pid"
 
     stopped = False
 

@@ -7,7 +7,7 @@ class WeComNotifier(BaseNotifier):
     def __init__(self, config=None):
         if isinstance(config, dict):
             super().__init__("wecom", config)
-            self.webhook_url = config.get("webhook_url", "").strip()
+            self.webhook_url = str(config.get("webhook_url") or config.get("webhook") or "").strip()
         else:
             url = str(config or "").strip()
             super().__init__("wecom", {"webhook_url": url})

@@ -168,7 +168,9 @@ class LocalizationEngine {
                 const raw = fs.readFileSync(configPath, 'utf-8');
                 const cfg = JSON.parse(raw);
                 if (cfg && cfg.customization) {
-                    return cfg.customization;
+                    const merged = Object.assign({}, cfg.customization);
+                    if (cfg.lock_port) merged.lock_port = cfg.lock_port;
+                    return merged;
                 }
             }
         } catch (e) {}
@@ -213,6 +215,7 @@ class LocalizationEngine {
         let template = fs.readFileSync(this.runtimeTemplatePath, 'utf-8');
         const configCode = `
     const IS_TRADITIONAL = ${isTraditional ? 'true' : 'false'};
+    const IS_ENGLISH = ${isEnglish ? 'true' : 'false'};
     const TRANSLATIONS_MAP = ${JSON.stringify(dict, null, 2)};
     const PHRASE_REPLACEMENTS = ${JSON.stringify(phraseEntries)};
     let CUSTOM_CONFIG = ${JSON.stringify(cfg, null, 2)};
@@ -231,6 +234,7 @@ class LocalizationEngine {
                     const _raw = JSON.parse(_fs.readFileSync(_cp, 'utf8'));
                     if (_raw && _raw.customization) {
                         CUSTOM_CONFIG = Object.assign({}, CUSTOM_CONFIG, _raw.customization);
+                        if (_raw.lock_port) CUSTOM_CONFIG.lock_port = _raw.lock_port;
                         break;
                     }
                 }
@@ -368,9 +372,9 @@ class LocalizationEngine {
 
         const resDir = this.getResourcesDir(installDir);
         const customConfig = options.customConfig || this.loadCustomConfig(options.configFile);
-        const patcher = new AsarPatcher(resDir, { ...options, customConfig });
         const isEnglish = !!options.en || (customConfig && customConfig.language === 'en');
-        const isTw = !!options.tw || (customConfig && customConfig.language === 'zh-TW');
+        const isTw = !isEnglish && (!!options.tw || (customConfig && customConfig.language === 'zh-TW'));
+        const patcher = new AsarPatcher(resDir, { ...options, tw: isTw, en: isEnglish, customConfig });
         const runtimeJs = this.generateRuntimeScript(isTw, customConfig, isEnglish, options.configFile);
 
         const ok = patcher.install(runtimeJs);

@@ -501,6 +501,9 @@ class CloudflareTunnelManager:
                 return {"success": False, "message": self._last_error}
             time.sleep(0.35)
 
+        # 超时后主动终止残留的 cloudflared 子进程，避免产生孤儿进程占用内存与端口
+        if proc.poll() is None:
+            self._terminate_processes()
         return {
             "success": False,
             "message": self._last_error or "等待 Cloudflare 分配公网域名超时，请检查网络连接",
@@ -943,49 +946,68 @@ class RemoteController:
         return "", ""
 
     @classmethod
+    def _invalidate_ls_cache(cls):
+        with cls._ls_cache_lock:
+            cls._ls_cache_info = None
+            cls._ls_cache_ts = 0.0
+
+    @classmethod
     def _call_ls_rpc(cls, service_method: str, payload: Dict[str, Any], timeout: float = 2.0) -> Tuple[int, Optional[Dict[str, Any]], str]:
-        """通用调用本机 language_server ConnectRPC (支持 HTTPS/HTTP 自动回退，零 CDP 依赖)"""
+        """通用调用本机 language_server ConnectRPC (支持 HTTPS/HTTP 自动回退，连接/鉴权失败自动失效缓存重连一次)"""
         try:
             import ssl
 
-            ls_info = cls._get_cached_ls_info()
-            if not ls_info or not ls_info.get("port") or not ls_info.get("csrf"):
-                return 0, None, "未检测到运行中的 Antigravity language_server"
-
-            port = int(ls_info["port"])
-            csrf = str(ls_info["csrf"])
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            headers = {
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": csrf,
-                "x-codeium-csrf-token": csrf,
-            }
             ctx = ssl._create_unverified_context()
             opener_no_proxy = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
                 urllib.request.HTTPSHandler(context=ctx),
             )
+            last_code = 0
             last_err = ""
-            for scheme in ("https", "http"):
-                url = f"{scheme}://127.0.0.1:{port}/{service_method}"
-                try:
-                    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-                    with opener_no_proxy.open(req, timeout=timeout) as resp:
-                        raw = resp.read().decode("utf-8", errors="ignore")
-                        data = json.loads(raw) if raw.strip() else {}
-                        return resp.status, data, ""
-                except urllib.error.HTTPError as he:
-                    raw = ""
+            for attempt in range(2):
+                ls_info = cls._get_cached_ls_info(ttl_sec=0.0 if attempt > 0 else 30.0)
+                if not ls_info or not ls_info.get("port") or not ls_info.get("csrf"):
+                    return 0, None, "未检测到运行中的 Antigravity language_server"
+
+                port = int(ls_info["port"])
+                csrf = str(ls_info["csrf"])
+                headers = {
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                    "x-codeium-csrf-token": csrf,
+                }
+                attempt_code = 0
+                attempt_err = ""
+                for scheme in ("https", "http"):
+                    url = f"{scheme}://127.0.0.1:{port}/{service_method}"
                     try:
-                        raw = he.read().decode("utf-8", errors="ignore")
-                    except Exception:
-                        pass
-                    return he.code, None, raw[:240]
-                except Exception as ex:
-                    last_err = str(ex)
+                        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                        with opener_no_proxy.open(req, timeout=timeout) as resp:
+                            raw = resp.read().decode("utf-8", errors="ignore")
+                            data = json.loads(raw) if raw.strip() else {}
+                            return resp.status, data, ""
+                    except urllib.error.HTTPError as he:
+                        raw = ""
+                        try:
+                            raw = he.read().decode("utf-8", errors="ignore")
+                        except Exception:
+                            pass
+                        attempt_code = he.code
+                        attempt_err = raw[:240]
+                        break
+                    except Exception as ex:
+                        attempt_err = str(ex)
+                        continue
+                last_code = attempt_code
+                last_err = attempt_err
+                # 连接失败或 CSRF/鉴权失效 (401/403) 时立即清理过期缓存，重扫一次 language_server 进程再试
+                if attempt == 0 and attempt_code in (0, 401, 403):
+                    cls._invalidate_ls_cache()
                     continue
-            return 0, None, last_err or "连接 language_server 失败"
+                return attempt_code, None, attempt_err or "连接 language_server 失败"
+            return last_code, None, last_err or "连接 language_server 失败"
         except Exception as e:
             return 0, None, str(e)
 
@@ -1119,7 +1141,7 @@ class RemoteController:
                 try:
                     cur.execute(
                         "SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time, parent_conversation_id, nesting_depth, agent_name, project_id "
-                        "FROM conversation_summaries ORDER BY rowid DESC LIMIT ?;",
+                        "FROM conversation_summaries ORDER BY COALESCE(last_modified_time, '') DESC, rowid DESC LIMIT ?;",
                         (max(1, min(200, int(limit) * 3)),),
                     )
                     has_hierarchy = True
@@ -1257,14 +1279,17 @@ class RemoteController:
                             u = cls._brain_asset_url_if_inside(conv_id, mm.group(1).strip())
                             if u:
                                 uploaded_img_md.append(f"![附件图片]({u})")
-            m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", content)
+            raw_content = content
+            m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw_content)
             if m_req:
                 content = m_req.group(1).strip()
             else:
+                if raw_content.lstrip().startswith("The following is a <SYSTEM_MESSAGE>") or raw_content.lstrip().startswith("<SYSTEM_MESSAGE>"):
+                    return s_idx, obj, None
                 content = re.sub(
                     r"<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>[\s\S]*?</(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|CONTEXT_SUMMARY|BROWSER_HOST_FACTS)>",
                     "",
-                    content,
+                    raw_content,
                 ).strip()
             if uploaded_img_md:
                 content = (content + "\n\n" + "\n".join(uploaded_img_md)).strip()
@@ -1584,20 +1609,29 @@ class RemoteController:
                             all_msgs.append(parsed_msg)
                         cls._update_turn_progress(turn_progress, obj, parsed_msg)
 
-            # 兼容文件末尾无换行符的完整 JSON 行（不推进 offset，避免后续写入半行错位）
+            # 兼容文件末尾无换行符的完整 JSON 行：仅合入本次返回快照，绝不写入缓存态（缓存 offset 停在 trailing 之前，防止下次增量读取重复追加）
+            ret_msgs = list(all_msgs)
+            ret_max_step = max_step
+            ret_last_raw_obj = last_raw_obj
+            ret_progress = cls._clone_turn_progress(turn_progress)
             if trailing_bytes.strip():
                 s_idx, obj, parsed_msg = cls._parse_transcript_line(trailing_bytes.decode("utf-8", errors="replace"), conv_id=cid)
                 if s_idx is not None:
-                    last_raw_obj = obj
-                    if s_idx > max_step:
-                        max_step = s_idx
+                    ret_last_raw_obj = obj
+                    if s_idx > ret_max_step:
+                        ret_max_step = s_idx
                     if parsed_msg is not None:
-                        all_msgs.append(parsed_msg)
-                    cls._update_turn_progress(turn_progress, obj, parsed_msg)
+                        ret_msgs.append(parsed_msg)
+                    cls._update_turn_progress(ret_progress, obj, parsed_msg)
         else:
             new_offset = start_off
+            ret_msgs = list(all_msgs)
+            ret_max_step = max_step
+            ret_last_raw_obj = last_raw_obj
+            ret_progress = cls._clone_turn_progress(turn_progress)
 
-        pending_prompt = cls._extract_pending_prompt(last_raw_obj)
+        cached_pending_prompt = cls._extract_pending_prompt(last_raw_obj)
+        ret_pending_prompt = cls._extract_pending_prompt(ret_last_raw_obj)
 
         with cls._transcript_cache_lock:
             cls._transcript_cache[cid] = {
@@ -1608,7 +1642,7 @@ class RemoteController:
                 "all_msgs": all_msgs,
                 "max_step": max_step,
                 "last_raw_obj": last_raw_obj,
-                "pending_prompt": pending_prompt,
+                "pending_prompt": cached_pending_prompt,
                 "turn_progress": cls._clone_turn_progress(turn_progress),
                 "ts": time.time(),
             }
@@ -1617,7 +1651,7 @@ class RemoteController:
                 if oldest_cid != cid:
                     cls._transcript_cache.pop(oldest_cid, None)
 
-        return list(all_msgs), max_step, pending_prompt, turn_progress
+        return ret_msgs, ret_max_step, ret_pending_prompt, ret_progress
 
     @staticmethod
     def _clone_turn_progress(tp: Dict[str, Any]) -> Dict[str, Any]:
@@ -1816,10 +1850,15 @@ class RemoteController:
                 filtered_msgs.append(m)
 
             has_more = False
-            limit_n = max(5, min(100, int(max_messages)))
+            limit_n = max(5, min(5000, int(max_messages)))
             if len(filtered_msgs) > limit_n:
                 has_more = True
-                messages = filtered_msgs[-limit_n:]
+                if after_step >= 0:
+                    # 增量轮询：顺序截取前 limit_n 条并将 max_step 仅推进至本批最后一条，绝不跳过中间消息
+                    messages = filtered_msgs[:limit_n]
+                    max_step = messages[-1]["step"]
+                else:
+                    messages = filtered_msgs[-limit_n:]
             else:
                 messages = filtered_msgs
             earliest_step = messages[0]["step"] if messages else None
@@ -1944,10 +1983,18 @@ class RemoteController:
         """获取正在运行的 Antigravity 主窗口 CDP WebSocket 地址"""
         try:
             port_candidates = []
-            appdata = os.environ.get("APPDATA")
-            if appdata:
-                port_candidates.append(Path(appdata) / "Antigravity" / "DevToolsActivePort")
-            port_candidates.append(Path.home() / "AppData" / "Roaming" / "Antigravity" / "DevToolsActivePort")
+            if sys.platform == "win32":
+                appdata = os.environ.get("APPDATA")
+                if appdata:
+                    port_candidates.append(Path(appdata) / "Antigravity" / "DevToolsActivePort")
+                port_candidates.append(Path.home() / "AppData" / "Roaming" / "Antigravity" / "DevToolsActivePort")
+            elif sys.platform == "darwin":
+                port_candidates.append(Path.home() / "Library" / "Application Support" / "Antigravity" / "DevToolsActivePort")
+            else:
+                xdg = os.environ.get("XDG_CONFIG_HOME")
+                if xdg:
+                    port_candidates.append(Path(xdg) / "Antigravity" / "DevToolsActivePort")
+                port_candidates.append(Path.home() / ".config" / "Antigravity" / "DevToolsActivePort")
 
             cdp_port = None
             for pf in port_candidates:
@@ -2720,20 +2767,24 @@ class RemoteController:
 
     @classmethod
     def list_projects(cls) -> Dict[str, Any]:
-        """列出可用项目（合并活跃会话中的 projectId 与本地已发现项目）"""
-        projects: List[Dict[str, Any]] = []
-        seen_names = set()
+        """列出可用项目（过滤无工程/空 project_id 项，同一工程优先保留有效 project_id）"""
+        projects_by_name: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
         for c in cls.list_conversations(limit=50):
             pname = (c.get("project_name") or "").strip()
             pid = (c.get("project_id") or "").strip()
-            if pname and pname not in seen_names:
-                seen_names.add(pname)
-                projects.append({
+            if not pname or pname == "未关联工程" or not pid or pid.lower() == "outside-of-project":
+                continue
+            if pname not in projects_by_name:
+                order.append(pname)
+                projects_by_name[pname] = {
                     "id": pid,
                     "name": pname,
                     "path": c.get("workspace_path") or "",
-                })
-        return {"success": True, "projects": projects}
+                }
+            elif not projects_by_name[pname].get("path") and c.get("workspace_path"):
+                projects_by_name[pname]["path"] = c.get("workspace_path") or ""
+        return {"success": True, "projects": [projects_by_name[n] for n in order]}
 
     @classmethod
     def save_uploaded_file(cls, filename: str, content_b64: str, mime_type: str = "") -> Dict[str, Any]:

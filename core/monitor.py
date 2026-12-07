@@ -170,7 +170,35 @@ class AntigravityMonitor:
         return "默认工程"
 
     @staticmethod
-    def _extract_user_input_request(new_entries: list[dict], is_idle: bool) -> tuple[bool, str]:
+    def _decode_tool_arg(val):
+        """解码 Antigravity transcript 中序列化为 JSON 字符串的 tool_calls[*].args 字段"""
+        if isinstance(val, str):
+            s = val.strip()
+            if (
+                (len(s) >= 2 and s[0] == '"' and s[-1] == '"')
+                or (len(s) >= 2 and s[0] in "[{" and s[-1] in "]}")
+                or s in ("true", "false", "null")
+            ):
+                try:
+                    return json.loads(s)
+                except Exception:
+                    return val
+        return val
+
+    @classmethod
+    def _has_request_feedback(cls, args: dict) -> bool:
+        if not isinstance(args, dict):
+            return False
+        for k, v in args.items():
+            dv = cls._decode_tool_arg(v)
+            if k == "RequestFeedback" and dv is True:
+                return True
+            if isinstance(dv, dict) and cls._has_request_feedback(dv):
+                return True
+        return False
+
+    @classmethod
+    def _extract_user_input_request(cls, new_entries: list[dict], is_idle: bool) -> tuple[bool, str]:
         """
         识别主任务当前是否处于「等待用户提交信息 / 确认」状态：
         1. 最新的未完成交互工具调用为 ask_question（即使会话处于 RUNNING 阻塞态也立即提醒）；
@@ -210,8 +238,7 @@ class AntigravityMonitor:
                     if not isinstance(tc, dict):
                         continue
                     if tc.get("name") in ("write_file", "edit_file"):
-                        args_str = json.dumps(tc.get("args") or {}, ensure_ascii=False)
-                        if '"RequestFeedback": true' in args_str or '"RequestFeedback":true' in args_str or "'RequestFeedback': True" in args_str:
+                        if cls._has_request_feedback(tc.get("args") or {}):
                             # 优先附带模型最终说明
                             final_txt = ""
                             for e2 in new_entries:
@@ -364,24 +391,32 @@ class AntigravityMonitor:
                     continue
                 if tname == "invoke_subagent":
                     has_invoke_subagent = True
-                elif tname == "run_command" and targs.get("IsDaemon"):
-                    cmd_str = str(targs.get("CommandLine") or "").strip()
+                elif tname == "run_command" and cls._decode_tool_arg(targs.get("IsDaemon")) is True:
+                    cmd_val = cls._decode_tool_arg(targs.get("CommandLine"))
+                    cmd_str = str(cmd_val or "").strip()
                     if cmd_str:
                         daemon_cmds.add(cmd_str)
-                elif tname == "manage_task" and targs.get("Action") == "kill":
-                    tid = str(targs.get("TaskId") or "").strip()
+                elif tname == "schedule" and cls._decode_tool_arg(targs.get("IsDaemon")) is True:
+                    for fk in ("CronExpression", "Prompt"):
+                        fv = str(cls._decode_tool_arg(targs.get(fk)) or "").strip()
+                        if fv:
+                            daemon_cmds.add(fv)
+                elif tname == "manage_task" and cls._decode_tool_arg(targs.get("Action")) == "kill":
+                    tid = str(cls._decode_tool_arg(targs.get("TaskId")) or "").strip()
                     if tid:
                         for ot in list(open_tasks):
                             if ot == tid or ot.endswith(f"/{tid}") or tid.endswith(f"/{ot}"):
                                 open_tasks.discard(ot)
                 elif tname == "manage_subagents":
-                    act = targs.get("Action")
+                    act = cls._decode_tool_arg(targs.get("Action"))
                     if act == "kill_all":
                         open_subagents.clear()
                     elif act == "kill":
-                        for cid in (targs.get("ConversationIds") or []):
-                            if cid:
-                                open_subagents.discard(str(cid).strip())
+                        raw_cids = cls._decode_tool_arg(targs.get("ConversationIds"))
+                        if isinstance(raw_cids, list):
+                            for cid in raw_cids:
+                                if cid:
+                                    open_subagents.discard(str(cid).strip())
 
             # 检测当前会话真实启动的后台任务（行首锚定，且必须归属当前 conv_id）
             if etype == "GENERIC":
@@ -809,9 +844,39 @@ class AntigravityMonitor:
             stats_match = re.search(r"(\[本轮统计\][^\n]*)", str(summary or ""))
             summary = stats_match.group(1) if stats_match else "（已开启隐藏对话内容）"
         elif (not is_system_notice) and max_chars > 0 and len(str(summary or "")) > max_chars:
-            summary = str(summary)[:max_chars].rstrip() + "..."
+            raw_s = str(summary or "")
+            stats_match = re.search(r"(\n*\[本轮统计\][^\n]*)\s*$", raw_s)
+            if stats_match:
+                stats_tail = stats_match.group(1).strip()
+                body_part = raw_s[:stats_match.start()].rstrip()
+                if len(body_part) > max_chars:
+                    body_part = body_part[:max_chars].rstrip() + "..."
+                summary = f"{body_part}\n\n{stats_tail}"
+            else:
+                summary = raw_s[:max_chars].rstrip() + "..."
 
-        # 若开启了远程网页控制，附带该任务会话的直达链接
+        # 检查是否为额度耗尽或低额度预警通知（排除「额度恢复可用」），先执行自动热切换并将提示追加到正文，再挂末尾「远程查看」URL 以防破坏 extract_remote_url()
+        if ("额度" in status or "耗尽" in status) and "恢复" not in status:
+            custom = self.config.get("customization", {})
+            if custom.get("auto_switch_on_low_quota", True):
+                now_ts = time.time()
+                cooldown = custom.get("auto_switch_cooldown_sec", 60)
+                if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
+                    self._last_auto_switch_time = now_ts
+                    try:
+                        from .account_pool import AccountPoolManager
+                        mgr = AccountPoolManager()
+                        sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
+                        if sw_ok and new_acc:
+                            summary += f"\n【已自动热切换】已免重启热切换至健康账号 {new_acc.get('email')} 接力！"
+                            Logger.log(f"触发低额度自动热切换: {sw_desc}")
+                        else:
+                            summary += f"\n【自动切号提示】{sw_desc}"
+                            Logger.log(f"自动热切换提示: {sw_desc}")
+                    except Exception as sw_err:
+                        Logger.log(f"自动切号异常: {sw_err}")
+
+        # 若开启了远程网页控制，附带该任务会话的直达链接（保持位于摘要最末尾，确保所有通知渠道均可正确提取）
         if conv_id and custom_cfg.get("remote_access_enabled", False):
             try:
                 from core.remote_control import RemoteController
@@ -838,30 +903,9 @@ class AntigravityMonitor:
                     return
                 recent[dedup_key] = now_dedup
 
-        # 检查是否为额度耗尽或低额度预警通知，如果是且开启了自动热切号，优先触发无感自动热切号接力
-        if "额度" in status or "耗尽" in status:
-            custom = self.config.get("customization", {})
-            if custom.get("auto_switch_on_low_quota", True):
-                now_ts = time.time()
-                cooldown = custom.get("auto_switch_cooldown_sec", 60)
-                if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
-                    self._last_auto_switch_time = now_ts
-                    try:
-                        from .account_pool import AccountPoolManager
-                        mgr = AccountPoolManager()
-                        sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
-                        if sw_ok and new_acc:
-                            summary += f"\n【已自动热切换】已免重启热切换至健康账号 {new_acc.get('email')} 接力！"
-                            Logger.log(f"触发低额度自动热切换: {sw_desc}")
-                        else:
-                            summary += f"\n【自动切号提示】{sw_desc}"
-                            Logger.log(f"自动热切换提示: {sw_desc}")
-                    except Exception as sw_err:
-                        Logger.log(f"自动切号异常: {sw_err}")
-
-        # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过外部推送
+        # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过普通对话类推送（系统安全/账号预警/远程地址变更豁免）
         custom_cfg = self.config.get("customization", {})
-        if custom_cfg.get("skip_notify_when_foreground", False):
+        if (not is_system_notice) and custom_cfg.get("skip_notify_when_foreground", False):
             try:
                 from core.localization import LocalizationManager
                 if LocalizationManager.is_antigravity_foreground():
@@ -1180,7 +1224,7 @@ class AntigravityMonitor:
                     Logger.log(f"[AutoUpdate] {msg}")
                     self._set_auto_update_status("updated", msg)
                     try:
-                        LocalizationManager.show_desktop_floating_toast("Antigravity Orbit 自动更新", msg, variant="success")
+                        LocalizationManager.show_desktop_floating_toast(f"Antigravity Orbit 自动更新：{msg}")
                     except Exception:
                         pass
                 elif res and not res.get("success"):
@@ -1281,8 +1325,15 @@ class AntigravityMonitor:
             )
             if has_pending_work:
                 self._pending_completions.pop(conv_id, None)
-                Logger.log(f"跳过完成通知（仍有未结束子代理或后台任务）: 会话={conv_id[:8]}, {pending_reason}", echo=False)
+                if not hasattr(self, "_last_pending_skip_log") or self._last_pending_skip_log is None:
+                    self._last_pending_skip_log = {}
+                skip_sig = (max_step, pending_reason)
+                if self._last_pending_skip_log.get(conv_id) != skip_sig:
+                    self._last_pending_skip_log[conv_id] = skip_sig
+                    Logger.log(f"跳过完成通知（仍有未结束子代理或后台任务）: 会话={conv_id[:8]}, {pending_reason}", echo=False)
                 return
+            if hasattr(self, "_last_pending_skip_log") and self._last_pending_skip_log:
+                self._last_pending_skip_log.pop(conv_id, None)
 
             # 若主回复内容明确提示需要用户登录/确认/提交信息（且以问号或确认请求结尾），立即归类为“等待您提交信息”
             tail_txt = target_response[-180:]
@@ -1348,11 +1399,24 @@ class AntigravityMonitor:
 
                 p_name = (info.get("project_name") or info.get("title") or "默认工程") if info else "默认工程"
 
-                if is_quota and (self.config.get("notify_on_quota_exhausted", False) or custom.get("notify_on_quota_exhausted", False) or auto_switch_enabled):
+                notify_quota_on = bool(self.config.get("notify_on_quota_exhausted", False) or custom.get("notify_on_quota_exhausted", False))
+                if is_quota and (notify_quota_on or auto_switch_enabled):
                     if now_ts - self.last_quota_alerts.get(conv_id, 0) >= 600:
                         self.last_quota_alerts[conv_id] = now_ts
                         Logger.log(f"检测到额度耗尽！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
-                        self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。", conv_id=conv_id)
+                        if notify_quota_on:
+                            self.dispatch_notification(p_name, "任务中断：额度已耗尽", error_text or "模型限额已达上限，任务暂停执行。", conv_id=conv_id)
+                        elif auto_switch_enabled:
+                            cooldown = float(custom.get("auto_switch_cooldown_sec", 60))
+                            if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
+                                self._last_auto_switch_time = now_ts
+                                try:
+                                    from .account_pool import AccountPoolManager
+                                    mgr = getattr(self, "_account_mgr", None) or AccountPoolManager()
+                                    sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
+                                    Logger.log(f"静默触发额度耗尽自动热切换: {sw_desc}")
+                                except Exception as sw_err:
+                                    Logger.log(f"静默自动切号异常: {sw_err}")
                 elif error_text and (self.config.get("notify_on_error", False) or custom.get("notify_on_error", False)):
                     Logger.log(f"检测到任务执行异常！会话={conv_id[:8]}, 工程={p_name}, Step={max_step}")
                     self.dispatch_notification(p_name, "任务中断：执行异常", error_text[:300], conv_id=conv_id)
@@ -1374,8 +1438,10 @@ class AntigravityMonitor:
             Logger.log(f"服务已在运行中 (端口 {lock_port} 被占用)，当前进程退出。")
             return
 
-        pid_file = Path(__file__).resolve().parent.parent / ".daemon.pid"
+        from .config import BASE_DIR
+        pid_file = BASE_DIR / ".daemon.pid"
         try:
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
         except Exception:
             pass
@@ -1511,9 +1577,19 @@ class AntigravityMonitor:
                                                 if sw_ok and new_acc:
                                                     Logger.log(f"【智能额度预警】当前账号额度已降至阈值 ({pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
                                 self._check_pool_quota_recovery(mgr, thresh)
-                                self._check_account_abnormal_alerts(mgr)
                             except Exception as q_err:
                                 Logger.log(f"自动额度巡检异常: {q_err}", echo=False)
+
+                    # 2c. 账号池异常预警检测（不受 auto_switch_on_low_quota 开关限制，每 120 秒巡检一次）
+                    if now_ts - getattr(self, "_last_abnormal_alert_poll_time", 0) >= 120.0:
+                        self._last_abnormal_alert_poll_time = now_ts
+                        try:
+                            from .account_pool import AccountPoolManager
+                            if not hasattr(self, "_account_mgr") or not self._account_mgr:
+                                self._account_mgr = AccountPoolManager()
+                            self._check_account_abnormal_alerts(self._account_mgr)
+                        except Exception as ab_err:
+                            Logger.log(f"账号异常状态巡检异常: {ab_err}", echo=False)
 
                     active_notifiers = get_active_notifiers(self.config)
                     if not active_notifiers and not auto_switch_enabled:

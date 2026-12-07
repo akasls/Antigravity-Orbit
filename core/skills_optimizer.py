@@ -17,10 +17,11 @@ class SkillsOptimizer:
     def get_status(cls) -> Dict[str, Any]:
         skills_dir = cls.get_skills_dir()
         if not skills_dir.exists():
-            return {"available": False, "skills": [], "total_guide_bytes": 0, "is_pruned": False}
+            return {"available": False, "skills": [], "total_guide_bytes": 0, "approx_tokens_saved": 0, "is_pruned": False}
 
         skills = []
         total_guide_bytes = 0
+        pruned_bytes = 0
         pruned_count = 0
         guide_count = 0
 
@@ -36,6 +37,7 @@ class SkillsOptimizer:
                     total_guide_bytes += size
                     if is_disabled:
                         pruned_count += 1
+                        pruned_bytes += size
 
                 skills.append({
                     "name": clean_name,
@@ -51,7 +53,7 @@ class SkillsOptimizer:
             "available": True,
             "skills": skills,
             "total_guide_bytes": total_guide_bytes,
-            "approx_tokens_saved": int(total_guide_bytes / 3.5),
+            "approx_tokens_saved": int((pruned_bytes if is_pruned else total_guide_bytes) / 3.5),
             "is_pruned": is_pruned,
         }
 
@@ -61,21 +63,28 @@ class SkillsOptimizer:
         if not skills_dir.exists():
             return False
 
+        import shutil
+        all_ok = True
         for name in cls.GUIDE_SKILL_NAMES:
             active_path = skills_dir / name
             disabled_path = skills_dir / f"{name}.disabled"
 
             if prune:
-                if active_path.exists() and not disabled_path.exists():
+                if active_path.exists():
                     try:
+                        if disabled_path.exists():
+                            shutil.rmtree(disabled_path)
                         active_path.rename(disabled_path)
                     except Exception:
-                        pass
+                        all_ok = False
             else:
-                if disabled_path.exists() and not active_path.exists():
+                if disabled_path.exists():
                     try:
-                        disabled_path.rename(active_path)
+                        if active_path.exists():
+                            shutil.rmtree(disabled_path)
+                        else:
+                            disabled_path.rename(active_path)
                     except Exception:
-                        pass
+                        all_ok = False
 
-        return True
+        return all_ok

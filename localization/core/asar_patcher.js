@@ -11,9 +11,10 @@ class AsarPatcher {
         this.asarPath = path.join(this.resourcesDir, 'app.asar');
         this.bakPath = path.join(this.resourcesDir, 'app.asar.bak');
         this.metaPath = path.join(this.resourcesDir, '.localization_info.json');
-        this.isTraditional = !!options.tw;
         this.options = options;
         this.customConfig = options.customConfig || {};
+        this.isEnglish = !!options.en || (this.customConfig && this.customConfig.language === 'en');
+        this.isTraditional = !this.isEnglish && (!!options.tw || (this.customConfig && this.customConfig.language === 'zh-TW'));
         this.tempDir = path.join(this.resourcesDir, '_temp_asar_build');
     }
 
@@ -121,10 +122,12 @@ class AsarPatcher {
         try {
             this._patchPreload(runtimeJs);
             this._patchIdeInstalled();
-            this._patchMenu();
-            this._patchTray();
-            this._patchLoadingOverlay();
-            this._patchUpdater();
+            if (!this.isEnglish) {
+                this._patchMenu();
+                this._patchTray();
+                this._patchLoadingOverlay();
+                this._patchUpdater();
+            }
             this._patchPerformanceAndTelemetry();
             this._handleAppUpdateYml();
         } catch (e) {
@@ -149,11 +152,12 @@ class AsarPatcher {
         }
 
         // 若为 --stage-only 模式，保留 app.asar.new 与元数据等待调用方关闭客户端后毫秒级原子切换
+        const metaLang = this.isEnglish ? 'en' : (this.isTraditional ? 'zh-TW' : 'zh-CN');
         if (this.options && this.options.stageOnly) {
             try {
                 fs.writeFileSync(this.metaPath, JSON.stringify({
-                    localized: true,
-                    lang: this.isTraditional ? 'zh-TW' : 'zh-CN',
+                    localized: !this.isEnglish,
+                    lang: metaLang,
                     version: detectedVersion,
                     runtime_version: '3.7.6',
                     engine: 'Antigravity-Custom-Localization',
@@ -175,8 +179,8 @@ class AsarPatcher {
         // 5. 记录元数据并重签名
         try {
             fs.writeFileSync(this.metaPath, JSON.stringify({
-                localized: true,
-                lang: this.isTraditional ? 'zh-TW' : 'zh-CN',
+                localized: !this.isEnglish,
+                lang: metaLang,
                 version: detectedVersion,
                 runtime_version: '3.7.6',
                 engine: 'Antigravity-Custom-Localization',

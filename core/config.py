@@ -465,6 +465,11 @@ def normalize_proxy_settings(custom: dict) -> dict:
                 raw_port = u.port
         except Exception:
             pass
+    elif raw_host and raw_host.count(":") == 1 and not raw_host.startswith("["):
+        h_part, p_part = raw_host.rsplit(":", 1)
+        if h_part.strip() and p_part.strip().isdigit():
+            raw_host = h_part.strip()
+            raw_port = int(p_part.strip())
 
     if raw_host:
         raw_host = raw_host.strip("[]/ ")
@@ -483,10 +488,10 @@ def normalize_proxy_settings(custom: dict) -> dict:
         custom["proxy_host"] = raw_host
     if port_int > 0:
         custom["proxy_port"] = port_int
-    if custom.get("proxy_host") and custom.get("proxy_port"):
+    if custom.get("proxy_host") and port_int > 0:
         host_s = str(custom["proxy_host"]).strip()
         host_fmt = f"[{host_s}]" if (":" in host_s and not host_s.startswith("[")) else host_s
-        custom["proxy_url"] = f"{p_type}://{host_fmt}:{int(custom['proxy_port'])}"
+        custom["proxy_url"] = f"{p_type}://{host_fmt}:{port_int}"
     return custom
 
 
@@ -515,14 +520,20 @@ def save_config(cfg: dict):
                         not is_placeholder(ex_tg.get("bot_token")) and not is_placeholder(ex_tg.get("chat_id"))
                     ):
                         cur_ch["telegram"] = copy.deepcopy(ex_tg)
-                    # 飞书 / 企微保护
-                    for ch_key in ("feishu", "wecom"):
+                    # 飞书 / 企微 / 钉钉 / 自定义 Webhook / Bark 防误清空保护
+                    for ch_key in ("feishu", "wecom", "dingtalk", "webhook"):
                         ex_item = ex_ch.get(ch_key, {})
                         cur_item = cur_ch.setdefault(ch_key, {})
                         ex_url = ex_item.get("webhook_url") or ex_item.get("webhook") or ""
                         cur_url = cur_item.get("webhook_url") or cur_item.get("webhook") or ""
                         if not cur_url and ex_url:
                             cur_ch[ch_key] = copy.deepcopy(ex_item)
+                    ex_bark = ex_ch.get("bark", {})
+                    cur_bark = cur_ch.setdefault("bark", {})
+                    if (not cur_bark.get("server_url") and not cur_bark.get("device_key")) and (
+                        ex_bark.get("server_url") or ex_bark.get("device_key")
+                    ):
+                        cur_ch["bark"] = copy.deepcopy(ex_bark)
                     break
                 except Exception:
                     pass
