@@ -100,7 +100,7 @@ class OrbitWindowManager:
             from ctypes import wintypes
             user32 = ctypes.windll.user32
 
-            hwnd = user32.FindWindowW(None, "Antigravity Orbit")
+            hwnd = _find_orbit_window_hwnd(own_pid_only=True)
             if not hwnd:
                 return
 
@@ -188,8 +188,10 @@ class OrbitWindowManager:
             if sys.platform == "win32":
                 try:
                     import ctypes
+                    from ctypes import wintypes
                     user32 = ctypes.windll.user32
-                    hwnd = user32.FindWindowW(None, "Antigravity Orbit")
+                    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                    hwnd = _find_orbit_window_hwnd(own_pid_only=True)
                     if hwnd:
                         user32.ShowWindow(hwnd, 0)
                 except Exception:
@@ -278,8 +280,11 @@ class OrbitWindowManager:
         if sys.platform == "win32":
             try:
                 import ctypes
+                from ctypes import wintypes
                 user32 = ctypes.windll.user32
-                hwnd = user32.FindWindowW(None, "Antigravity Orbit")
+                user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                hwnd = _find_orbit_window_hwnd(own_pid_only=True)
                 if hwnd:
                     user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE = 3
                     user32.SetForegroundWindow(hwnd)
@@ -419,8 +424,8 @@ class OrbitWindowManager:
         webview.start(self._on_gui_ready, **start_kwargs)
 
 
-def _find_orbit_window_hwnd() -> int:
-    """精准定位已运行的 Antigravity Orbit 桌面窗口句柄，严格排除同名的 Windows 文件资源管理器 (CabinetWClass) 窗口"""
+def _find_orbit_window_hwnd(own_pid_only: bool = False) -> int:
+    """精准定位已运行的 Antigravity Orbit 桌面窗口句柄，严格排除同名的 Windows 文件资源管理器 (CabinetWClass) 窗口，并兼容 64 位 HWND"""
     if sys.platform != "win32":
         return 0
     try:
@@ -428,10 +433,24 @@ def _find_orbit_window_hwnd() -> int:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
         found_hwnd = 0
+        my_pid = os.getpid()
         EXCLUDED_CLASSES = {"CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}
 
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_t, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        @enum_proc_t
         def _enum_cb(hwnd, _lparam):
             nonlocal found_hwnd
             length = user32.GetWindowTextLengthW(hwnd)
@@ -445,6 +464,11 @@ def _find_orbit_window_hwnd() -> int:
             user32.GetClassNameW(hwnd, cls_buf, 128)
             if cls_buf.value in EXCLUDED_CLASSES:
                 return True
+            if own_pid_only:
+                pid_dw = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+                if int(pid_dw.value) != my_pid:
+                    return True
             found_hwnd = int(hwnd)
             return False
 
@@ -459,8 +483,11 @@ def launch_gui(start_in_tray: bool = False):
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
             user32 = ctypes.windll.user32
-            hwnd = _find_orbit_window_hwnd()
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            hwnd = _find_orbit_window_hwnd(own_pid_only=False)
             if hwnd:
                 if not start_in_tray:
                     user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE = 3

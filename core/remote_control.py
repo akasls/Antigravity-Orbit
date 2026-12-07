@@ -2280,49 +2280,54 @@ class RemoteController:
                 pending_cids = [cid for cid, q in cls._pending_send_queue.items() if q]
 
             for cid in pending_cids:
-                ls_running, _, _ = cls._get_ls_trajectory_state(cid, force_refresh=True)
-                running = ls_running if ls_running is not None else cls._is_db_conversation_running(cid)
-                if running:
-                    continue
-                with cls._queue_lock:
-                    if not hasattr(cls, "_inflight_queue_cids"):
-                        cls._inflight_queue_cids = set()
-                    if cid in cls._inflight_queue_cids:
-                        continue
-                    q = cls._pending_send_queue.get(cid)
-                    if not q:
-                        continue
-                    head = dict(q[0])
-                    cls._inflight_queue_cids.add(cid)
                 try:
-                    code, _, err = cls._call_ls_rpc(
-                        "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
-                        head["rpc_payload"],
-                        timeout=6.0,
-                    )
-                finally:
-                    snapshot = None
+                    ls_running, _, _ = cls._get_ls_trajectory_state(cid, force_refresh=True)
+                    running = ls_running if ls_running is not None else cls._is_db_conversation_running(cid)
+                    if running:
+                        continue
                     with cls._queue_lock:
-                        cls._inflight_queue_cids.discard(cid)
+                        if not hasattr(cls, "_inflight_queue_cids"):
+                            cls._inflight_queue_cids = set()
+                        if cid in cls._inflight_queue_cids:
+                            continue
                         q = cls._pending_send_queue.get(cid)
-                        if q and q[0]["id"] == head["id"]:
-                            if code == 200:
-                                q.pop(0)
-                                if not q:
-                                    cls._pending_send_queue.pop(cid, None)
-                                snapshot = cls._snapshot_queue_unlocked()
-                            elif code >= 400:
-                                err_l = (err or "").lower()
-                                if not any(k in err_l for k in ("busy", "running", "active", "progress", "locked")):
-                                    q[0]["retries"] = int(q[0].get("retries") or 0) + 1
-                                    if q[0]["retries"] >= 3:
-                                        q.pop(0)
-                                        if not q:
-                                            cls._pending_send_queue.pop(cid, None)
+                        if not q:
+                            continue
+                        head = dict(q[0])
+                        cls._inflight_queue_cids.add(cid)
+                    code = 0
+                    err = ""
+                    try:
+                        code, _, err = cls._call_ls_rpc(
+                            "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                            head["rpc_payload"],
+                            timeout=6.0,
+                        )
+                    finally:
+                        snapshot = None
+                        with cls._queue_lock:
+                            cls._inflight_queue_cids.discard(cid)
+                            q = cls._pending_send_queue.get(cid)
+                            if q and q[0]["id"] == head["id"]:
+                                if code == 200:
+                                    q.pop(0)
+                                    if not q:
+                                        cls._pending_send_queue.pop(cid, None)
                                     snapshot = cls._snapshot_queue_unlocked()
-                    if snapshot is not None:
-                        cls._invalidate_trajectory_cache()
-                        cls._persist_queue_snapshot(snapshot)
+                                elif code >= 400:
+                                    err_l = (err or "").lower()
+                                    if not any(k in err_l for k in ("busy", "running", "active", "progress", "locked")):
+                                        q[0]["retries"] = int(q[0].get("retries") or 0) + 1
+                                        if q[0]["retries"] >= 3:
+                                            q.pop(0)
+                                            if not q:
+                                                cls._pending_send_queue.pop(cid, None)
+                                        snapshot = cls._snapshot_queue_unlocked()
+                        if snapshot is not None:
+                            cls._invalidate_trajectory_cache()
+                            cls._persist_queue_snapshot(snapshot)
+                except Exception:
+                    continue
 
             with cls._queue_lock:
                 cls._queue_cond.wait(timeout=1.2)

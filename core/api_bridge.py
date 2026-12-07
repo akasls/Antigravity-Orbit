@@ -968,13 +968,17 @@ class OrbitApi:
 
         if is_frozen:
             wait_int = max(1, int(round(float(delay_sec))))
+            frozen_cwd = str(Path(py_exe).resolve().parent)
+            popen_kw["cwd"] = frozen_cwd
             if os.name == "nt":
-                cmd_str = (
-                    f'ping 127.0.0.1 -n {wait_int + 1} >nul & '
-                    f'set ORBIT_INTERNAL_RESTART=1 & "{py_exe}" stop & '
-                    f'ping 127.0.0.1 -n 2 >nul & "{py_exe}" start'
+                # Windows 传入原始命令行字符串，避免 list2cmdline 将内层引号转义为 \" 导致 cmd.exe 报错 rc=1；
+                # 使用 set "ORBIT_INTERNAL_RESTART=1"& 避免值末尾带空格导致 != "1"
+                raw_cmd = (
+                    f'cmd /c "ping 127.0.0.1 -n {wait_int + 1} >nul & '
+                    f'set "ORBIT_INTERNAL_RESTART=1"& "{py_exe}" stop & '
+                    f'set "ORBIT_INTERNAL_RESTART="& ping 127.0.0.1 -n 2 >nul & "{py_exe}" start"'
                 )
-                subprocess.Popen(["cmd", "/c", cmd_str], **popen_kw)
+                subprocess.Popen(raw_cmd, **popen_kw)
             else:
                 sh_str = f'sleep {float(delay_sec):.2f}; ORBIT_INTERNAL_RESTART=1 "$1" stop; sleep 0.8; "$1" start'
                 subprocess.Popen(["/bin/sh", "-c", sh_str, "_", py_exe], **popen_kw)

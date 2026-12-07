@@ -88,8 +88,8 @@ function main() {
                 } else {
                     console.log(`• 软件路径: ${s.installDir}`);
                     const langStr = s.lang === 'zh-TW' ? '繁体中文' : (s.lang === 'zh-CN' ? '简体中文' : '官方英文');
-                    const stateDesc = s.isLocalized 
-                        ? `🟢 已汉化 (${langStr})` 
+                    const stateDesc = s.isLocalized
+                        ? (s.lang === 'en' ? '🟢 已部署 Orbit 补丁 (官方英文)' : `🟢 已汉化 (${langStr})`)
                         : '⚪ 官方原版英文';
                     console.log(`• 界面语言: ${stateDesc}`);
                     console.log(`• 官方备份: ${s.hasBackup ? '🟢 存在 (可随时一键还原)' : '⚪ 未创建'}`);

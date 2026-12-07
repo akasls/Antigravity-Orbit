@@ -1782,10 +1782,12 @@ class LocalizationManager:
 
             is_loc = status.get("is_localized")
             lang = status.get("lang")
-            lang_str = "繁体中文 (zh-TW)" if lang == "zh-TW" else ("简体中文 (zh-CN)" if lang == "zh-CN" else "中文语言包")
+            lang_str = "繁体中文 (zh-TW)" if lang == "zh-TW" else ("简体中文 (zh-CN)" if lang == "zh-CN" else ("官方英文 (en)" if lang == "en" else "中文语言包"))
             brand = status.get("brand_title") or "english"
 
-            if is_loc:
+            if is_loc and lang == "en":
+                lines.append("• 界面语言: 🟢 已部署 Orbit 补丁 [官方英文 (en)]")
+            elif is_loc:
                 lines.append(f"• 界面语言: 🟢 已汉化 [{lang_str}]")
             else:
                 lines.append("• 界面语言: ⚪ 官方原版英文")

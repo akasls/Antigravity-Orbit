@@ -699,20 +699,19 @@ function renderAccountPool() {
             ? String(q.error).trim()
             : (q.status === 'FORBIDDEN' ? 'Google 拒绝访问，账号已被限制使用 Antigravity' : '点击查看详细报错原因'))
     );
+    const safeEmail = escapeHtml(acc.email || '');
+    const safeName = escapeHtml(acc.name || 'Antigravity 用户');
+    const safeAvatar = acc.avatar ? escapeHtml(acc.avatar) : '';
+    const escapeJsAttr = (v) => escapeHtml(String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\r\n]+/g, ' '));
+    const safeIdJs = escapeJsAttr(acc.id);
+    const safeEmailJs = escapeJsAttr(acc.email);
     const anomalyBannerHtml = isAbnormal ? `
-        <button type="button" class="account-anomaly-banner" onclick="showAccountStatusModal('${acc.id}')" title="点击查看完整异常原因与诊断详情">
+        <button type="button" class="account-anomaly-banner" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看完整异常原因与诊断详情">
           <span class="account-anomaly-tag">${anomalyPrefix}</span>
           <span class="account-anomaly-text">${anomalyBrief}</span>
           <span class="account-anomaly-more">详情 &rsaquo;</span>
         </button>
     ` : '';
-
-
-    const safeEmail = escapeHtml(acc.email || '');
-    const safeName = escapeHtml(acc.name || 'Antigravity 用户');
-    const safeAvatar = acc.avatar ? escapeHtml(acc.avatar) : '';
-    const safeIdJs = String(acc.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const safeEmailJs = String(acc.email || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const avatarHtml = safeAvatar
       ? `<img src="${safeAvatar}" alt="Avatar">`
       : escapeHtml((acc.email || "A").charAt(0).toUpperCase());
@@ -970,7 +969,9 @@ function updatePerfStatus() {
   if (dirEl) dirEl.textContent = st.install_dir || "未探测到安装目录";
   if (locEl) {
     if (st.is_localized) {
-      locEl.innerHTML = `<span class="badge-status-active"><span class="status-dot-pulse"></span> 已注入深度汉化 (${st.lang || 'zh-CN'})</span>`;
+      const safeLang = escapeHtml(st.lang || 'zh-CN');
+      const statusText = st.lang === 'en' ? `已部署 Orbit 补丁 (官方英文)` : `已注入深度汉化 (${safeLang})`;
+      locEl.innerHTML = `<span class="badge-status-active"><span class="status-dot-pulse"></span> ${statusText}</span>`;
     } else {
       locEl.textContent = "官方未汉化原版 (点击【保存并重启】即可一键注入)";
     }

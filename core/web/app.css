@@ -2692,7 +2692,9 @@ body.orbit-dark {
 body.orbit-dark .toast {
   background: #23232b;
   color: #f4f4f5;
-  border-color: rgba(255, 255, 255, 0.12);
+  border-top-color: rgba(255, 255, 255, 0.12);
+  border-right-color: rgba(255, 255, 255, 0.12);
+  border-bottom-color: rgba(255, 255, 255, 0.12);
 }
 body.orbit-dark .account-models-collapse,
 body.orbit-dark .account-models-drawer,
@@ -2704,15 +2706,15 @@ body.orbit-dark .account-models-collapse:hover {
   background: #23232c;
 }
 body.orbit-dark .model-item-card,
-body.orbit-dark .btn-model-filter,
+body.orbit-dark .btn-model-filter:not(.active),
 body.orbit-dark .progress-block,
 body.orbit-dark .app-footer,
-body.orbit-dark .oauth-status-box {
+body.orbit-dark .oauth-status-box:not(.active):not(.success) {
   background: #22222a;
   color: #f4f4f5;
   border-color: rgba(255, 255, 255, 0.1);
 }
-body.orbit-dark .btn-model-filter:hover {
+body.orbit-dark .btn-model-filter:not(.active):hover {
   background: #2c2c36;
 }
 body.orbit-dark input,

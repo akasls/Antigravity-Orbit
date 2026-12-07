@@ -128,7 +128,7 @@ reg delete "HKCU\\Software\\AntigravityOrbit" /f >nul 2>nul
 
 echo 正在清理程序安装目录...
 cd /d "%TEMP%"
-start "" /b cmd /c "timeout /t 2 /nobreak >nul & rmdir /s /q \\"{install_dir}\\" 2>nul"
+start "" /b cmd /c "ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}" 2>nul"
 
 echo.
 echo {APP_NAME} 已成功从您的电脑中卸载。

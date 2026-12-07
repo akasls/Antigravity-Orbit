@@ -6114,6 +6114,29 @@ console.log('MD_OK');
         self.assertNotIn('value="ko"', web_html)
         gui_txt = (root / "core" / "gui.py").read_text(encoding="utf-8")
         self.assertIn("CabinetWClass", gui_txt)
+        self.assertNotIn('FindWindowW(None, "Antigravity Orbit")', gui_txt)
+        self.assertIn("GetWindowThreadProcessId", gui_txt)
+
+        # 8. 冻结版 Windows 重启命令无 \" 转义与尾空格；卸载脚本 rmdir 无 \"；英文状态不误显「已汉化」
+        ab_txt = (root / "core" / "api_bridge.py").read_text(encoding="utf-8")
+        self.assertIn('set "ORBIT_INTERNAL_RESTART=1"&', ab_txt)
+        self.assertNotIn('subprocess.Popen(["cmd", "/c", cmd_str]', ab_txt)
+        inst_txt = (root / "scripts" / "installer_template.py").read_text(encoding="utf-8")
+        self.assertNotIn(r'rmdir /s /q \\"{install_dir}\\"', inst_txt)
+        self.assertIn('rmdir /s /q "{install_dir}"', inst_txt)
+        from core.localization import LocalizationManager
+        en_report = LocalizationManager.format_status({
+            "installed": True,
+            "install_dir": "C:/AG",
+            "is_v2": True,
+            "is_localized": True,
+            "lang": "en",
+            "has_backup": True,
+            "node_available": True,
+            "node_version": "v22",
+        })
+        self.assertIn("官方英文", en_report)
+        self.assertNotIn("已汉化", en_report)
 
 
 if __name__ == "__main__":

@@ -76,8 +76,8 @@ class BarkNotifier(BaseNotifier):
             payload["device_key"] = self.device_key or key_from_path
 
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(post_url, data=data_bytes, headers={"Content-Type": "application/json; charset=utf-8"})
         try:
+            req = urllib.request.Request(post_url, data=data_bytes, headers={"Content-Type": "application/json; charset=utf-8"})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("code") == 200:
