@@ -802,7 +802,7 @@ def format_notification(project_name: str, status: str, summary: str) -> str:
         title = "【Antigravity Orbit 远程地址已更新】"
     elif "安全告警" in status:
         title = "【Antigravity Orbit 安全告警】"
-    elif "账号受限" in status or "403" in status:
+    elif "账号受限" in status or "账号异常" in status or "403" in status:
         title = "【Antigravity 账号受限预警】"
     elif "凭据" in status or "失效" in status:
         title = "【Antigravity 账号凭据预警】"

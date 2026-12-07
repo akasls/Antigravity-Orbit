@@ -47,7 +47,7 @@ class FeishuNotifier(BaseNotifier):
         if "安全告警" in status:
             title = "Antigravity Orbit 安全告警"
             template = "red"
-        elif "账号受限" in status or "403" in status:
+        elif "账号受限" in status or "账号异常" in status or "403" in status:
             title = "Antigravity 账号受限预警"
             template = "orange"
         elif "凭据" in status or "失效" in status:

@@ -771,7 +771,7 @@ class RemoteController:
         for c in conversations:
             if not isinstance(c, dict):
                 continue
-            pname = str(c.get("project_name") or "默认工程").strip() or "默认工程"
+            pname = str(c.get("project_name") or "未关联工程").strip() or "未关联工程"
             if pname not in grouped:
                 grouped[pname] = (set(), set())
             pid = str(c.get("project_id") or "").strip()
@@ -997,27 +997,59 @@ class RemoteController:
             return data
         return None
 
+    @staticmethod
+    def _resolve_project_display(proj_name: str, project_id: str = "") -> str:
+        name = str(proj_name or "").strip()
+        if name:
+            return name
+        if str(project_id or "").strip().lower() == "outside-of-project":
+            return "未关联工程"
+        return "未关联工程"
+
     @classmethod
-    def _load_db_workspace_map(cls) -> Dict[str, Tuple[str, str]]:
-        """从 conversation_summaries.db 构建 conversation_id -> (project_name, workspace_path) 映射"""
-        mapping: Dict[str, Tuple[str, str]] = {}
+    def _load_db_project_maps(cls) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
+        """从 conversation_summaries.db 同时构建 conversation_id 与 project_id -> (project_name, workspace_path) 映射"""
+        cid_map: Dict[str, Tuple[str, str]] = {}
+        pid_map: Dict[str, Tuple[str, str]] = {}
         if not DB_PATH.exists():
-            return mapping
+            return cid_map, pid_map
         try:
             with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:
                 cur = con.cursor()
-                cur.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries;")
-                for cid, raw_uris in cur.fetchall():
+                try:
+                    cur.execute("SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries;")
+                    rows = cur.fetchall()
+                    has_pid = True
+                except sqlite3.OperationalError:
+                    cur.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries;")
+                    rows = cur.fetchall()
+                    has_pid = False
+                for row in rows:
+                    if has_pid:
+                        cid, pid, raw_uris = row
+                    else:
+                        cid, raw_uris = row
+                        pid = ""
+                    decoded = cls._decode_workspace_project(raw_uris)
                     if cid:
-                        mapping[str(cid)] = cls._decode_workspace_project(raw_uris)
+                        cid_map[str(cid)] = decoded
+                    pid_s = str(pid or "").strip()
+                    if pid_s and pid_s.lower() != "outside-of-project" and decoded[0] and pid_s not in pid_map:
+                        pid_map[pid_s] = decoded
         except Exception:
             pass
-        return mapping
+        return cid_map, pid_map
+
+    @classmethod
+    def _load_db_workspace_map(cls) -> Dict[str, Tuple[str, str]]:
+        """从 conversation_summaries.db 构建 conversation_id -> (project_name, workspace_path) 映射"""
+        cid_map, _ = cls._load_db_project_maps()
+        return cid_map
 
     @classmethod
     def list_conversations(cls, limit: int = 40, only_archived: bool = False) -> List[Dict[str, Any]]:
         """读取主会话列表（支持筛选未归档或已归档会话，精准剔除子代理）"""
-        ws_map = cls._load_db_workspace_map()
+        ws_map, pid_map = cls._load_db_project_maps()
 
         # 1. 优先调用本机 language_server 官方接口，支持 includeArchived 参数精准区分归档状态
         ls_resp = cls._call_ls_conversation_service(
@@ -1045,7 +1077,10 @@ class RemoteController:
                 title = (ann.get("title") or st.get("summary") or "").strip()
                 if not title:
                     continue
+                proj_id = str(meta.get("projectId") or "").strip()
                 proj_name, ws_path = ws_map.get(cid, ("", ""))
+                if not proj_name and proj_id and proj_id.lower() != "outside-of-project":
+                    proj_name, ws_path = pid_map.get(proj_id, ("", ""))
                 run_state = str(st.get("runState") or "")
                 is_running = run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
                 t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
@@ -1058,8 +1093,8 @@ class RemoteController:
                 result.append({
                     "id": cid,
                     "title": title,
-                    "project_name": proj_name or "默认工程",
-                    "project_id": str(meta.get("projectId") or ""),
+                    "project_name": cls._resolve_project_display(proj_name, proj_id),
+                    "project_id": proj_id,
                     "workspace_path": ws_path,
                     "status": "running" if is_running else "idle",
                     "is_running": is_running,
@@ -1114,7 +1149,10 @@ class RemoteController:
             # 无标题的通常是浏览器/工具子代理会话，跳过
             if not conv_id or not clean_title:
                 continue
+            proj_id_s = str(row_proj_id or "").strip()
             proj_name, ws_path = cls._decode_workspace_project(workspace_uris)
+            if not proj_name and proj_id_s and proj_id_s.lower() != "outside-of-project":
+                proj_name, ws_path = pid_map.get(proj_id_s, ("", ""))
             is_running = bool(status == "CASCADE_RUN_STATUS_RUNNING" or not_fully_idle)
             t_path = BRAIN_DIR / str(conv_id) / ".system_generated" / "logs" / "transcript.jsonl"
             mtime = 0
@@ -1126,8 +1164,8 @@ class RemoteController:
             result.append({
                 "id": str(conv_id),
                 "title": clean_title,
-                "project_name": proj_name or "默认工程",
-                "project_id": str(row_proj_id or ""),
+                "project_name": cls._resolve_project_display(proj_name, proj_id_s),
+                "project_id": proj_id_s,
                 "workspace_path": ws_path,
                 "status": "running" if is_running else "idle",
                 "is_running": is_running,
@@ -1854,7 +1892,7 @@ class RemoteController:
             return {"success": False, "message": "无效的会话 ID"}
 
         title = f"Conversation {cid[:8]}"
-        proj_name = "默认工程"
+        proj_name = "未关联工程"
         try:
             if DB_PATH.exists():
                 with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2.0)) as con:

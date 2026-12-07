@@ -797,7 +797,7 @@ class AntigravityMonitor:
         hide_content = bool(custom_cfg.get("notify_hide_content", False))
         is_system_notice = any(
             k in str(status or "")
-            for k in ("远程访问地址", "额度恢复可用", "自动切换", "凭据已失效", "账号受限", "安全告警")
+            for k in ("远程访问地址", "额度恢复可用", "自动切换", "凭据已失效", "账号受限", "账号异常", "安全告警")
         )
         try:
             max_chars = int(custom_cfg.get("notify_max_summary_chars", 300))
@@ -963,9 +963,9 @@ class AntigravityMonitor:
                             fi = AccountPoolManager.classify_forbidden_error(None, str(q.get("error") or ""))
                         except Exception:
                             fi = {}
-                    badge = str((fi or {}).get("badge") or "受限").strip()
+                    badge = str((fi or {}).get("short_tag") or (fi or {}).get("badge") or "受限").strip()
                     title = str((fi or {}).get("title") or "账号受限 (403 Forbidden)").strip()
-                    advice = str((fi or {}).get("advice") or "").strip()
+                    advice = str((fi or {}).get("summary") or (fi or {}).get("advice") or "").strip()
                     action_url = str((fi or {}).get("action_url") or "").strip()
                     action_label = str((fi or {}).get("action_label") or "官方处理链接").strip()
                     lines = [f"账号 {email} 新触发 403 受限：[{badge}] {title}"]
@@ -976,7 +976,7 @@ class AntigravityMonitor:
                     Logger.log(f"[AccountAlert] 账号新触发 403 ({badge}): {email}")
                     self.dispatch_notification(
                         "Antigravity Orbit",
-                        f"账号异常：{badge}",
+                        f"账号受限预警 ({badge})",
                         "\n".join(lines),
                     )
 
@@ -1490,8 +1490,8 @@ class AntigravityMonitor:
                             except Exception:
                                 pass
 
-                        # 2b. 账号池远端配额同步巡检 (每 60 秒检查一次活跃账号额度)
-                        poll_interval = 60.0
+                        # 2b. 账号池远端配额同步巡检 (每 120 秒轻量化检查一次活跃账号额度，不频繁触发推理探活以防同 IP 风控)
+                        poll_interval = 120.0
                         if now_ts - getattr(self, "_last_quota_poll_time", 0) >= poll_interval:
                             self._last_quota_poll_time = now_ts
                             try:
@@ -1501,7 +1501,7 @@ class AntigravityMonitor:
                                 mgr = self._account_mgr
                                 active_id = mgr.get_active_account_id()
                                 if active_id:
-                                    ref_ok, quota_data, _ = mgr.refresh_single_account_quota(active_id)
+                                    ref_ok, quota_data, _ = mgr.refresh_single_account_quota(active_id, force_inference_check=False)
                                     if ref_ok and quota_data:
                                         pct = mgr.get_account_quota_pct({"quota": quota_data})
                                         if pct <= thresh:

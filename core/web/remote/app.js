@@ -860,7 +860,7 @@
     } else {
       const groupMap = new Map();
       for (const c of filtered) {
-        const proj = (c.project_name || '默认工程').trim();
+        const proj = (c.project_name || '未关联工程').trim();
         if (!groupMap.has(proj)) groupMap.set(proj, []);
         groupMap.get(proj).push(c);
       }
@@ -1666,7 +1666,7 @@
           const created = state.conversations.find(c => c.id === res.conversation_id) || {
             id: res.conversation_id,
             title: res.title || '新对话',
-            project_name: state.selectedProjectName || '默认工程',
+            project_name: state.selectedProjectName || '未关联工程',
             is_running: true,
             mtime: Math.floor(Date.now() / 1000),
           };

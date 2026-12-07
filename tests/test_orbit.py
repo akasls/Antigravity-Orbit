@@ -5640,6 +5640,132 @@ process.stdout.write(JSON.stringify({
         self.assertIn("orbit-remote-v5", sw_txt)
         self.assertIn("/remote/app.css?v=3.7.6.1", sw_txt)
 
+    def test_remote_project_pid_fallback_and_account_alert_anti_risk(self):
+        """验证远程工程名按 project_id 反查与 outside-of-project 映射、403 预警不隐藏不误标失败、后台轮询防风控降频"""
+        import sqlite3
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import core.remote_control as rc_mod
+        from core.account_pool import AccountPoolManager
+        from core.monitor import AntigravityMonitor
+        from core.utils import format_notification
+        from notifiers.feishu import FeishuNotifier
+
+        # 1. RemoteController.list_conversations：按 project_id 反查真实工程名，outside-of-project 显示「未关联工程」
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "conversation_summaries.db"
+            con = sqlite3.connect(str(db_p))
+            con.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, project_id TEXT, workspace_uris TEXT)"
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("old-conv-1", "proj-uuid-orbit", '["file:///d%3A/dev/Antigravity%20Orbit"]'),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("new-conv-2", "proj-uuid-orbit", ""),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("free-conv-3", "outside-of-project", ""),
+            )
+            con.commit()
+            con.close()
+
+            fake_ls = {
+                "conversations": [
+                    {
+                        "id": "new-conv-2",
+                        "annotations": {"title": "新建同工程对话"},
+                        "metadata": {"projectId": "proj-uuid-orbit"},
+                        "state": {"runState": "RUN_STATE_IDLE"},
+                    },
+                    {
+                        "id": "free-conv-3",
+                        "annotations": {"title": "独立服务器管理"},
+                        "metadata": {"projectId": "outside-of-project"},
+                        "state": {"runState": "RUN_STATE_IDLE"},
+                    },
+                ]
+            }
+            with patch.object(rc_mod, "DB_PATH", db_p), \
+                 patch.object(rc_mod.RemoteController, "_call_ls_conversation_service", return_value=fake_ls):
+                convs = rc_mod.RemoteController.list_conversations(limit=10)
+            by_id = {c["id"]: c for c in convs}
+            self.assertEqual(by_id["new-conv-2"]["project_name"], "Antigravity Orbit")
+            self.assertEqual(by_id["free-conv-3"]["project_name"], "未关联工程")
+
+        # 2. _check_account_abnormal_alerts 读取 short_tag / summary，开启隐藏对话内容时仍完整推送且标题非「任务执行失败」
+        mon = AntigravityMonitor()
+        fake_mgr = MagicMock()
+        fake_mgr._pool_cache = {
+            "accounts": [
+                {"id": "a1", "email": "verify@gmail.com", "quota": {"status": "HEALTHY"}},
+            ]
+        }
+        fake_mgr.load_pool.side_effect = lambda: fake_mgr._pool_cache
+        mon._check_account_abnormal_alerts(fake_mgr)
+
+        fi_real = AccountPoolManager.classify_forbidden_error(
+            None,
+            "[VALIDATION_REQUIRED] Verify your account to continue.",
+            ineligible_tiers=[{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationUrl": "https://accounts.google.com/v3/signin/continue?sarp=1",
+                "validationErrorMessage": "Verify your account to continue.",
+            }],
+        )
+        fake_mgr._pool_cache["accounts"][0]["quota"] = {
+            "status": "FORBIDDEN",
+            "error": "[VALIDATION_REQUIRED] Verify your account to continue.",
+            "forbidden_info": fi_real,
+        }
+        sent_args = []
+        fake_notifier = MagicMock()
+        fake_notifier.send.side_effect = lambda p, s, b: sent_args.append((p, s, b))
+        with patch("core.monitor.load_config", return_value={"customization": {"notify_hide_content": True}}), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_notifier]):
+            mon._check_account_abnormal_alerts(fake_mgr)
+        self.assertEqual(len(sent_args), 1)
+        self.assertEqual(sent_args[0][1], "账号受限预警 (待验证)")
+        self.assertIn("verify@gmail.com", sent_args[0][2])
+        self.assertIn("https://accounts.google.com/v3/signin/continue?sarp=1", sent_args[0][2])
+        self.assertNotIn("已开启隐藏对话内容", sent_args[0][2])
+
+        # 兼容历史「账号异常：受限」与新版「账号受限预警 (待验证)」标题，均不得误判为「任务执行失败」
+        self.assertIn("【Antigravity 账号受限预警】", format_notification("Antigravity Orbit", "账号异常：受限", "detail"))
+        self.assertNotIn("任务执行失败", format_notification("Antigravity Orbit", "账号异常：受限", "detail"))
+        feishu_card = FeishuNotifier("https://example.invalid")._build_card_payload(
+            "Antigravity Orbit", "账号异常：受限", "detail", ""
+        )
+        self.assertEqual(feishu_card["card"]["header"]["title"]["content"], "Antigravity 账号受限预警")
+
+        # 3. 后台 refresh_all_quotas(background=True) 跳过 FORBIDDEN/EXPIRED 及近期已刷账号，且关闭强制推理探活
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            now_ts = int(time.time())
+            mgr._pool_cache = {
+                "active_account_id": "acc-stale",
+                "accounts": [
+                    {"id": "acc-stale", "email": "stale@gmail.com", "quota": {"status": "HEALTHY", "last_refreshed": now_ts - 3600}},
+                    {"id": "acc-fresh", "email": "fresh@gmail.com", "quota": {"status": "HEALTHY", "last_refreshed": now_ts - 60}},
+                    {"id": "acc-403", "email": "ban@gmail.com", "quota": {"status": "FORBIDDEN", "last_refreshed": 0}},
+                    {"id": "acc-401", "email": "exp@gmail.com", "quota": {"status": "EXPIRED", "last_refreshed": 0}},
+                ],
+            }
+            calls = []
+            def _fake_ref(aid, force_inference_check=True):
+                calls.append((aid, force_inference_check))
+                return True, {"status": "HEALTHY"}, "ok"
+
+            with patch.object(mgr, "load_pool", return_value=mgr._pool_cache), \
+                 patch.object(mgr, "refresh_single_account_quota", side_effect=_fake_ref):
+                mgr.refresh_all_quotas(interval_sec=0.0, background=True)
+            self.assertEqual(calls, [("acc-stale", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

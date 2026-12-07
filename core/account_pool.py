@@ -483,10 +483,10 @@ class AccountPoolManager:
         self._is_refreshing_all = False
         self.load_pool()
         if self._is_default_data_dir:
-            self._start_auto_refresher(interval_seconds=300)
+            self._start_auto_refresher(interval_seconds=1800)
 
-    def _start_auto_refresher(self, interval_seconds: int = 300):
-        """启动后台静默定时器，自动轮询刷新过期的账号配额并在低额度时自动触发无感热切号 (单例锁保护)"""
+    def _start_auto_refresher(self, interval_seconds: int = 1800):
+        """启动后台静默定时器，低频平滑刷新有效账号配额并在低额度时自动触发无感热切号 (单例锁保护，降低同 IP 多号风控)"""
         with AccountPoolManager._auto_refresher_lock:
             if AccountPoolManager._auto_refresher_started:
                 return
@@ -499,9 +499,16 @@ class AccountPoolManager:
                     now = int(time.time())
                     self.load_pool()
                     accounts = self._pool_cache.get("accounts", [])
-                    need_refresh = any((now - a.get("quota", {}).get("last_refreshed", 0)) >= interval_seconds for a in accounts)
-                    if need_refresh and not self._is_refreshing_all and accounts:
-                        self.refresh_all_quotas()
+                    eligible_accounts = [
+                        a for a in accounts
+                        if str((a.get("quota") or {}).get("status") or "").upper() not in ("FORBIDDEN", "EXPIRED")
+                    ]
+                    need_refresh = any(
+                        (now - int((a.get("quota") or {}).get("last_refreshed", 0) or 0)) >= interval_seconds
+                        for a in eligible_accounts
+                    )
+                    if need_refresh and not self._is_refreshing_all and eligible_accounts:
+                        self.refresh_all_quotas(interval_sec=2.0, background=True)
 
                     # 主动巡检当前活跃账号配额并在 <= 阈值时自动无感热切换
                     from core.config import load_config
@@ -2431,12 +2438,12 @@ class AccountPoolManager:
         if not access_token:
             return False, None, "缺少有效 Token"
 
-        # 决定是否执行轻量推理探活：手动刷新 / 之前状态异常 / 超过 15 分钟未探活时必定执行
+        # 决定是否执行轻量推理探活：手动刷新 / 之前网络出错 / 超过 6 小时未探活时才执行，避免后台高频打 generateContent 引发同 IP 风控
         prev_verified_at = int(prev_q.get("inference_verified_at") or 0)
         need_inference = bool(
             force_inference_check
-            or prev_status in ("FORBIDDEN", "EXPIRED", "ERROR")
-            or (int(time.time()) - prev_verified_at) >= 900
+            or prev_status == "ERROR"
+            or (prev_status not in ("FORBIDDEN", "EXPIRED") and (int(time.time()) - prev_verified_at) >= 21600)
         )
 
         # 重新获取配额（默认 check_inference=True，保持单参调用兼容）
@@ -2465,12 +2472,26 @@ class AccountPoolManager:
             return True, quota, f"账号 {target_acc.get('email')} 已失效 (401)：{quota.get('error', '')}"
         return True, quota, f"账号 {target_acc.get('email')} 额度已更新"
 
-    def refresh_all_quotas(self, interval_sec: float = 1.0) -> Tuple[bool, int, str]:
-        """批量自动刷新所有账号的额度 (支持分段间隔刷新与并发增删安全合并，绝不复活已删账号)"""
+    def refresh_all_quotas(self, interval_sec: float = 1.0, background: bool = False) -> Tuple[bool, int, str]:
+        """批量自动刷新所有账号的额度 (支持分段间隔刷新与并发增删安全合并，后台模式跳过已受限/失效账号并关闭高频推理探活)"""
         self.load_pool()
-        account_ids = [a.get("id") for a in self._pool_cache.get("accounts", []) if a.get("id")]
+        raw_accounts = list(self._pool_cache.get("accounts", []))
+        now = int(time.time())
+        account_ids = []
+        for a in raw_accounts:
+            aid = a.get("id")
+            if not aid:
+                continue
+            if background:
+                q = a.get("quota") or {}
+                st = str(q.get("status") or "").upper()
+                if st in ("FORBIDDEN", "EXPIRED"):
+                    continue
+                if (now - int(q.get("last_refreshed", 0) or 0)) < 1500:
+                    continue
+            account_ids.append(aid)
         if not account_ids:
-            return True, 0, "账号池为空，无需刷新"
+            return True, 0, "当前无需刷新账号配额" if background else "账号池为空，无需刷新"
 
         self._is_refreshing_all = True
         success_count = 0
@@ -2481,7 +2502,7 @@ class AccountPoolManager:
                     time.sleep(interval_sec)
 
                 try:
-                    ok, quota, _ = self.refresh_single_account_quota(acc_id)
+                    ok, quota, _ = self.refresh_single_account_quota(acc_id, force_inference_check=(not background))
                     if ok and isinstance(quota, dict) and quota.get("status") not in ["ERROR", "EXPIRED"]:
                         success_count += 1
                 except Exception as e:
