@@ -1886,7 +1886,7 @@ html[data-theme="dark"] .tp-subagent-chip {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 60;
+  z-index: 95;
   pointer-events: none;
 }
 .toast-item {

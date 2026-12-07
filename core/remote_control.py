@@ -8,6 +8,7 @@ Antigravity Orbit 远程网页控制引擎 (Remote Web Control Engine)
 
 import os
 import re
+import sys
 import hmac
 import json
 import time
@@ -1358,8 +1359,24 @@ class RemoteController:
                 except Exception:
                     pass
             elif tc_name in ("write_file", "edit_file") and isinstance(tc_args, dict):
-                args_s = json.dumps(tc_args, ensure_ascii=False)
-                if '"RequestFeedback": true' in args_s or '"RequestFeedback":true' in args_s:
+                def _has_rf(obj: Any) -> bool:
+                    if isinstance(obj, str):
+                        s = obj.strip()
+                        if (len(s) >= 2 and s[0] in '{["' and s[-1] in '}]"') or s in ("true", "false"):
+                            try:
+                                obj = json.loads(s)
+                            except Exception:
+                                return False
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if k == "RequestFeedback":
+                                if v is True or (isinstance(v, str) and v.strip().lower() == "true"):
+                                    return True
+                            if _has_rf(v):
+                                return True
+                    return False
+
+                if _has_rf(tc_args):
                     return {
                         "type": "feedback",
                         "question": "已生成待确认方案，是否继续执行？",
@@ -1555,10 +1572,10 @@ class RemoteController:
             ):
                 entry["ts"] = time.time()
                 return (
-                    list(entry["all_msgs"]),
-                    int(entry["max_step"]),
-                    entry["pending_prompt"],
-                    cls._clone_turn_progress(entry["turn_progress"]),
+                    list(entry.get("ret_msgs", entry["all_msgs"])),
+                    int(entry.get("ret_max_step", entry["max_step"])),
+                    entry.get("ret_pending_prompt", entry["pending_prompt"]),
+                    cls._clone_turn_progress(entry.get("ret_progress", entry["turn_progress"])),
                 )
 
             # 增量追加场景：同一文件体积增大且已有合法偏移，仅 seek 读新增完整行
@@ -1644,6 +1661,10 @@ class RemoteController:
                 "last_raw_obj": last_raw_obj,
                 "pending_prompt": cached_pending_prompt,
                 "turn_progress": cls._clone_turn_progress(turn_progress),
+                "ret_msgs": list(ret_msgs),
+                "ret_max_step": ret_max_step,
+                "ret_pending_prompt": ret_pending_prompt,
+                "ret_progress": cls._clone_turn_progress(ret_progress),
                 "ts": time.time(),
             }
             if len(cls._transcript_cache) > cls._TRANSCRIPT_CACHE_MAX:
@@ -2264,38 +2285,44 @@ class RemoteController:
                 if running:
                     continue
                 with cls._queue_lock:
+                    if not hasattr(cls, "_inflight_queue_cids"):
+                        cls._inflight_queue_cids = set()
+                    if cid in cls._inflight_queue_cids:
+                        continue
                     q = cls._pending_send_queue.get(cid)
                     if not q:
                         continue
                     head = dict(q[0])
-                code, _, err = cls._call_ls_rpc(
-                    "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
-                    head["rpc_payload"],
-                    timeout=6.0,
-                )
-                snapshot = None
-                with cls._queue_lock:
-                    q = cls._pending_send_queue.get(cid)
-                    if not q or q[0]["id"] != head["id"]:
-                        continue
-                    if code == 200:
-                        q.pop(0)
-                        if not q:
-                            cls._pending_send_queue.pop(cid, None)
-                        snapshot = cls._snapshot_queue_unlocked()
-                    elif code >= 400:
-                        err_l = (err or "").lower()
-                        if any(k in err_l for k in ("busy", "running", "active", "progress", "locked")):
-                            continue
-                        q[0]["retries"] = int(q[0].get("retries") or 0) + 1
-                        if q[0]["retries"] >= 3:
-                            q.pop(0)
-                            if not q:
-                                cls._pending_send_queue.pop(cid, None)
-                        snapshot = cls._snapshot_queue_unlocked()
-                if snapshot is not None:
-                    cls._invalidate_trajectory_cache()
-                    cls._persist_queue_snapshot(snapshot)
+                    cls._inflight_queue_cids.add(cid)
+                try:
+                    code, _, err = cls._call_ls_rpc(
+                        "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                        head["rpc_payload"],
+                        timeout=6.0,
+                    )
+                finally:
+                    snapshot = None
+                    with cls._queue_lock:
+                        cls._inflight_queue_cids.discard(cid)
+                        q = cls._pending_send_queue.get(cid)
+                        if q and q[0]["id"] == head["id"]:
+                            if code == 200:
+                                q.pop(0)
+                                if not q:
+                                    cls._pending_send_queue.pop(cid, None)
+                                snapshot = cls._snapshot_queue_unlocked()
+                            elif code >= 400:
+                                err_l = (err or "").lower()
+                                if not any(k in err_l for k in ("busy", "running", "active", "progress", "locked")):
+                                    q[0]["retries"] = int(q[0].get("retries") or 0) + 1
+                                    if q[0]["retries"] >= 3:
+                                        q.pop(0)
+                                        if not q:
+                                            cls._pending_send_queue.pop(cid, None)
+                                    snapshot = cls._snapshot_queue_unlocked()
+                    if snapshot is not None:
+                        cls._invalidate_trajectory_cache()
+                        cls._persist_queue_snapshot(snapshot)
 
             with cls._queue_lock:
                 cls._queue_cond.wait(timeout=1.2)
@@ -2380,29 +2407,46 @@ class RemoteController:
             elif err:
                 last_err = err[:120]
 
+        head = None
+        already_inflight = False
         with cls._queue_lock:
+            if not hasattr(cls, "_inflight_queue_cids"):
+                cls._inflight_queue_cids = set()
             local_q = list(cls._pending_send_queue.get(cid) or [])
-        if local_q and not ls_running:
-            head = local_q[0]
-            code, _, err = cls._call_ls_rpc(
-                "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
-                head["rpc_payload"],
-                timeout=6.0,
-            )
-            if code == 200:
+            if local_q and not ls_running:
+                if cid in cls._inflight_queue_cids:
+                    already_inflight = True
+                else:
+                    head = dict(local_q[0])
+                    cls._inflight_queue_cids.add(cid)
+        if head is not None:
+            code = 0
+            err = ""
+            try:
+                code, _, err = cls._call_ls_rpc(
+                    "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+                    head["rpc_payload"],
+                    timeout=6.0,
+                )
+            finally:
                 snapshot = None
                 with cls._queue_lock:
-                    q = cls._pending_send_queue.get(cid) or []
-                    if q and q[0]["id"] == head["id"]:
-                        q.pop(0)
-                        if not q:
-                            cls._pending_send_queue.pop(cid, None)
-                        snapshot = cls._snapshot_queue_unlocked()
+                    cls._inflight_queue_cids.discard(cid)
+                    if code == 200:
+                        q = cls._pending_send_queue.get(cid) or []
+                        if q and q[0]["id"] == head["id"]:
+                            q.pop(0)
+                            if not q:
+                                cls._pending_send_queue.pop(cid, None)
+                            snapshot = cls._snapshot_queue_unlocked()
                 if snapshot is not None:
                     cls._persist_queue_snapshot(snapshot)
+            if code == 200:
                 did_any = True
             elif err:
                 last_err = err[:120]
+        elif already_inflight:
+            did_any = True
 
         cls._invalidate_trajectory_cache()
         if did_any:

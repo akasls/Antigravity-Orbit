@@ -220,9 +220,7 @@ async function loadInitialData() {
       appState.prompt = data.prompt || {};
       appState.logs = data.logs || "";
 
-      renderAll();
-
-      // 初次载入完成，平滑关闭全屏骨架同步状态
+      // 初次载入完成，平滑关闭全屏骨架同步状态并统一渲染一次
       appState.isSyncingPool = false;
       renderAll();
       isAppInitializing = false;
@@ -710,9 +708,14 @@ function renderAccountPool() {
     ` : '';
 
 
-    const avatarHtml = acc.avatar 
-      ? `<img src="${acc.avatar}" alt="Avatar">`
-      : (acc.email || "A").charAt(0).toUpperCase();
+    const safeEmail = escapeHtml(acc.email || '');
+    const safeName = escapeHtml(acc.name || 'Antigravity 用户');
+    const safeAvatar = acc.avatar ? escapeHtml(acc.avatar) : '';
+    const safeIdJs = String(acc.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeEmailJs = String(acc.email || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const avatarHtml = safeAvatar
+      ? `<img src="${safeAvatar}" alt="Avatar">`
+      : escapeHtml((acc.email || "A").charAt(0).toUpperCase());
 
     return `
       <div class="account-card ${acc.is_active ? 'active' : ''}">
@@ -720,8 +723,8 @@ function renderAccountPool() {
           <div class="account-card-user">
             <div class="account-card-avatar">${avatarHtml}</div>
             <div class="account-card-name-wrap">
-              <div class="account-card-email" title="${acc.email}">${acc.email}</div>
-              <div class="account-card-name">${acc.name || 'Antigravity 用户'}</div>
+              <div class="account-card-email" title="${safeEmail}">${safeEmail}</div>
+              <div class="account-card-name">${safeName}</div>
             </div>
           </div>
           <div class="account-card-badges">
@@ -807,14 +810,14 @@ function renderAccountPool() {
           <div class="account-card-actions">
             ${acc.is_active 
               ? `<span class="badge-status-active"><span class="status-dot-pulse"></span> 使用中</span>`
-              : `<button class="btn-icon" title="免重启热切换至此账号" onclick="handleSwitchAccount('${acc.id}')">
+              : `<button class="btn-icon" title="免重启热切换至此账号" onclick="handleSwitchAccount('${safeIdJs}')">
                   <svg style="width: 14px; height: 14px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
                 </button>`
             }
-            <button class="btn-icon" title="刷新该账号配额" onclick="handleRefreshSingleQuota('${acc.id}')">
+            <button class="btn-icon" title="刷新该账号配额" onclick="handleRefreshSingleQuota('${safeIdJs}')">
               <svg style="width: 14px; height: 14px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
             </button>
-            <button class="btn-icon btn-icon-danger" title="移除账号" onclick="handleDeleteAccount('${acc.id}', '${acc.email}')">
+            <button class="btn-icon btn-icon-danger" title="移除账号" onclick="handleDeleteAccount('${safeIdJs}', '${safeEmailJs}')">
               <svg style="width: 14px; height: 14px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             </button>
           </div>
@@ -1037,6 +1040,10 @@ async function loadPromptProjects() {
 }
 
 async function handlePromptScopeChange() {
+  if (window.__orbitPromptAutoSaveTimer) {
+    clearTimeout(window.__orbitPromptAutoSaveTimer);
+    window.__orbitPromptAutoSaveTimer = null;
+  }
   const sel = document.getElementById('prompt-scope-select');
   const textarea = document.getElementById('prompt-editor-content');
   if (!sel || !textarea) return;
@@ -1379,12 +1386,14 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.proxy_type = getSelect('custom-proxy-type') || cfg.customization.proxy_type || 'socks5';
     cfg.customization.proxy_host = getInput('custom-proxy-host') || cfg.customization.proxy_host || '127.0.0.1';
     cfg.customization.proxy_port = parseInt(getInput('custom-proxy-port')) || cfg.customization.proxy_port || 10808;
-    cfg.customization.proxy_bypass = getInput('custom-proxy-bypass') || cfg.customization.proxy_bypass || '';
+    const bypassEl = document.getElementById('custom-proxy-bypass');
+    cfg.customization.proxy_bypass = bypassEl ? bypassEl.value.trim() : (cfg.customization.proxy_bypass || '');
     const pType = (cfg.customization.proxy_type || 'socks5').toLowerCase();
     cfg.customization.proxy_url = `${pType}://${cfg.customization.proxy_host}:${cfg.customization.proxy_port}`;
   }
 
-  // 3. 自愈与推送 (仅在当前处于「自愈推送」标签页时从 DOM 采集，彻底杜绝在其他标签页操作时误将未激活表单覆盖到 channels)
+  // 3. 自愈与推送 (仅在当前处于「自愈推送」标签页时从 DOM 采集，并显式清理非该页的 _allow_clear_channels 标志防粘滞泄露)
+  delete cfg._allow_clear_channels;
   if (appState.activeTab === 'healing_notify') {
     cfg._allow_clear_channels = true;
     const autoRetryEl = document.getElementById('custom-auto-retry');
@@ -1521,7 +1530,9 @@ async function handleAutoSaveConfig() {
     if (window.pywebview && window.pywebview.api) {
       const res = await window.pywebview.api.save_and_apply(updatedCfg);
       if (res && res.success) {
-        appState.config = updatedCfg;
+        const cleanCfg = JSON.parse(JSON.stringify(updatedCfg));
+        delete cleanCfg._allow_clear_channels;
+        appState.config = cleanCfg;
         showToast("配置已保存生效", "success");
       }
     }
@@ -1739,25 +1750,27 @@ function setupEvents() {
   const btnClean = document.getElementById('btn-clean-storage');
   if (btnClean) btnClean.addEventListener('click', handleCleanStorage);
 
-  // 9. 系统提示词 (输入实时自动保存 + 手动按钮保存)
-  let promptAutoSaveTimer = null;
+  // 9. 系统提示词 (输入实时自动保存 + 手动按钮保存，锁定作用域防止切换瞬间跨文件覆写)
   const textareaPrompt = document.getElementById('prompt-editor-content');
   if (textareaPrompt) {
     textareaPrompt.addEventListener('input', () => {
       updatePromptStats();
-      if (promptAutoSaveTimer) clearTimeout(promptAutoSaveTimer);
-      promptAutoSaveTimer = setTimeout(async () => {
-        const content = textareaPrompt.value;
+      if (window.__orbitPromptAutoSaveTimer) clearTimeout(window.__orbitPromptAutoSaveTimer);
+      const capturedScope = activePromptScopePath;
+      const capturedContent = textareaPrompt.value;
+      window.__orbitPromptAutoSaveTimer = setTimeout(async () => {
+        window.__orbitPromptAutoSaveTimer = null;
+        if (capturedScope !== activePromptScopePath) return;
         if (window.pywebview && window.pywebview.api) {
           let res;
-          if (activePromptScopePath) {
-            res = await window.pywebview.api.save_project_prompt(activePromptScopePath, content);
+          if (capturedScope) {
+            res = await window.pywebview.api.save_project_prompt(capturedScope, capturedContent);
           } else {
-            res = await window.pywebview.api.save_system_prompt(content);
+            res = await window.pywebview.api.save_system_prompt(capturedContent);
           }
           if (res && res.success) {
-            if (!activePromptScopePath && appState.prompt) appState.prompt.content = content;
-            showToast(activePromptScopePath ? "项目提示词已自动保存生效" : "系统提示词已自动保存生效", "success");
+            if (!capturedScope && appState.prompt) appState.prompt.content = capturedContent;
+            showToast(capturedScope ? "项目提示词已自动保存生效" : "系统提示词已自动保存生效", "success");
           }
         }
       }, 800);
@@ -3750,7 +3763,7 @@ function showToast(msg, type = "success") {
   if (type === 'error') icon = '✕';
   if (type === 'warning') icon = '⚡';
 
-  toast.innerHTML = `<span style="font-weight:700;">${icon}</span> <span>${msg}</span>`;
+  toast.innerHTML = `<span style="font-weight:700;">${icon}</span> <span>${escapeHtml(String(msg ?? ''))}</span>`;
   container.appendChild(toast);
 
   setTimeout(() => {

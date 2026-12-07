@@ -1180,12 +1180,12 @@ class LocalizationManager:
 
             from core.config import find_active_config_file
             active_cfg = find_active_config_file()
-            cfg_path_str = str(active_cfg).replace("\\", "/")
+            cfg_path_js = json.dumps(str(active_cfg).replace("\\", "/"))
 
             node_script = (
                 f"const {{ LocalizationEngine }} = require('./localization/core/engine');"
                 f"const engine = new LocalizationEngine();"
-                f"const script = engine.generateRuntimeScript({str(is_tw).lower()}, null, {str(is_en).lower()}, '{cfg_path_str}');"
+                f"const script = engine.generateRuntimeScript({str(is_tw).lower()}, null, {str(is_en).lower()}, {cfg_path_js});"
                 f"process.stdout.write(script);"
             )
             res = cls._run_subp(["node", "-e", node_script], cwd=str(RESOURCE_DIR), capture_output=True, timeout=8)
@@ -1262,7 +1262,7 @@ class LocalizationManager:
                     return True, "已自动应用暂存的最新客户端补丁"
 
             repatched_asar = False
-            needs_rebuild = (not st.get("is_localized")) or (installed_rt_ver != cls.ORBIT_RUNTIME_VERSION)
+            needs_rebuild = (not st.get("asar_patched")) or (not st.get("is_localized")) or (installed_rt_ver != cls.ORBIT_RUNTIME_VERSION)
             if needs_rebuild:
                 if not cls.is_running():
                     ok, _ = cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)

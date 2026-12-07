@@ -38,8 +38,8 @@ class DingTalkNotifier(BaseNotifier):
             return False, "钉钉配置不完整：缺少 webhook_url"
         url = self._signed_url()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json; charset=utf-8"})
         try:
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json; charset=utf-8"})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("errcode") == 0:
@@ -51,9 +51,10 @@ class DingTalkNotifier(BaseNotifier):
     def send(self, project_name: str, status: str, summary: str) -> bool:
         clean_summary, remote_url = extract_remote_url(summary)
         if remote_url:
+            body_md = clean_summary if len(clean_summary) <= 800 else (clean_summary[:800] + "\n\n... (回复内容较长，已自动截断)")
             md_text = (
                 f"### {project_name} · {status}\n\n"
-                f"{clean_summary}\n\n"
+                f"{body_md}\n\n"
                 f"[打开远程会话]({remote_url})"
             )
             ok, msg = self._post_body({

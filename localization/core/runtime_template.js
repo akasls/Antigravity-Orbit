@@ -56,7 +56,9 @@
         'save', 'add', 'edit', 'delete', 'copy', 'view', 'check', 'clear', 'new',
         'next', 'back', 'exit', 'done', 'error', 'info', 'help', 'debug', 'exec',
         'reset', 'undo', 'redo', 'apply', 'cancel', 'status', 'diff', 'format',
-        'search', 'filter', 'cut', 'paste', 'load', 'send', 'export', 'import'
+        'search', 'filter', 'cut', 'paste', 'load', 'send', 'export', 'import',
+        'plan', 'tab', 'app', 'global', 'models', 'around', 'fill', 'fork',
+        'grill-me', 'learn', 'btw'
     ]);
 
     /**
@@ -1733,7 +1735,7 @@
         const buttons = rootNode.querySelectorAll('button, [role="button"], a');
         for (const btn of buttons) {
             if (!isVisibleClickable(btn) || btn.getAttribute('data-orbit-dismiss-clicked') === '1') continue;
-            if (btn.closest('#orbit-embedded-iframe, #orbit-nonblocking-toast-box, .orbit-settings-nav')) continue;
+            if (btn.closest('#antigravity-orbit-settings-iframe, #antigravity-orbit-settings-panel, #orbit-nonblocking-toast-box, .orbit-settings-nav-section')) continue;
             const bTxt = (btn.innerText || btn.textContent || '').trim();
             const aria = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim();
             const isContinue = CONTINUE_BTN_RE.test(bTxt);
@@ -1756,8 +1758,9 @@
                 }
                 const rect = cur.getBoundingClientRect();
                 const isFloatingCard = rect.width >= 120 && rect.width <= 620 && rect.height >= 50 && rect.height <= 460 && txt.length <= 450;
-                const isBottomRight = rect.bottom >= vh - 180 && rect.right >= vw - 220;
-                if (isDismiss && isFloatingCard && (PROMO_CARD_RE.test(txt) || isBottomRight)) {
+                const curPos = window.getComputedStyle ? window.getComputedStyle(cur).position : '';
+                const isOverlayPopup = curPos === 'fixed' || curPos === 'absolute' || cur.getAttribute('role') === 'dialog';
+                if (isDismiss && isFloatingCard && isOverlayPopup && PROMO_CARD_RE.test(txt)) {
                     if (!/(?:quota|429|error|failed|retry|sign in|login|登录|失败|重试|报错|异常)/i.test(txt)) {
                         btn.setAttribute('data-orbit-dismiss-clicked', '1');
                         cur.setAttribute('data-orbit-dismiss-clicked', '1');
@@ -1880,6 +1883,20 @@
                     window.__orbitModelMenuClickHandler = null;
                 }
             } catch (e) {}
+            try {
+                if (window.__orbitQuotaFocusHandler) {
+                    window.removeEventListener('focus', window.__orbitQuotaFocusHandler);
+                    window.__orbitQuotaFocusHandler = null;
+                }
+                if (window.__orbitQuotaVisHandler) {
+                    document.removeEventListener('visibilitychange', window.__orbitQuotaVisHandler);
+                    window.__orbitQuotaVisHandler = null;
+                }
+                if (window.__orbitLoadObserverHandler) {
+                    window.removeEventListener('load', window.__orbitLoadObserverHandler);
+                    window.__orbitLoadObserverHandler = null;
+                }
+            } catch (e) {}
         };
     } catch (e) {}
 
@@ -1893,10 +1910,12 @@
         if (!quotaPollTimer) {
             const intervalSec = (cfg.quota_refresh_interval && cfg.quota_refresh_interval >= 5) ? cfg.quota_refresh_interval : 60;
             quotaPollTimer = setInterval(fetchQuotaSummary, intervalSec * 1000);
-            window.addEventListener('focus', fetchQuotaSummary);
-            document.addEventListener('visibilitychange', () => {
+            window.__orbitQuotaFocusHandler = fetchQuotaSummary;
+            window.__orbitQuotaVisHandler = () => {
                 if (document.visibilityState === 'visible') fetchQuotaSummary();
-            });
+            };
+            window.addEventListener('focus', window.__orbitQuotaFocusHandler);
+            document.addEventListener('visibilitychange', window.__orbitQuotaVisHandler);
             // 立即发起一次刷新
             fetchQuotaSummary();
         }
@@ -3050,28 +3069,33 @@
             activeObserver.observe(root, config);
         } catch (e) {}
 
-        // Shadow DOM 穿透拦截 (仅首次挂载)
+        // Shadow DOM 穿透拦截（通过动态回调挂钩，CDP 热注入新版运行时自动切换至最新闭包，绝不残留旧观察器）
+        window.__orbitOnAttachShadow = (shadowRoot) => {
+            try {
+                trackedShadowRoots.add(shadowRoot);
+                if (cfg.hide_ide_buttons === true || cfg.clean_ui === true) {
+                    injectIdeHidingStyle(shadowRoot);
+                    removeIdeHeaderButtons(shadowRoot);
+                }
+                if (cfg.compact_ui_mode === true) {
+                    injectCompactUiStyle(shadowRoot);
+                }
+                if (cfg.clean_sidebar_and_menu === true) {
+                    injectCleanSidebarStyle(shadowRoot);
+                }
+                if (activeObserver) activeObserver.observe(shadowRoot, config);
+                translateNode(shadowRoot);
+                autoDismissAntigravityPopups(shadowRoot);
+            } catch (e) {}
+        };
         if (!Element.prototype.__orbitShadowHooked) {
             Element.prototype.__orbitShadowHooked = true;
             const originalAttachShadow = Element.prototype.attachShadow;
             Element.prototype.attachShadow = function(...args) {
                 const shadowRoot = originalAttachShadow.apply(this, args);
-                try {
-                    trackedShadowRoots.add(shadowRoot);
-                    if (cfg.hide_ide_buttons === true || cfg.clean_ui === true) {
-                        injectIdeHidingStyle(shadowRoot);
-                        removeIdeHeaderButtons(shadowRoot);
-                    }
-                    if (cfg.compact_ui_mode === true) {
-                        injectCompactUiStyle(shadowRoot);
-                    }
-                    if (cfg.clean_sidebar_and_menu === true) {
-                        injectCleanSidebarStyle(shadowRoot);
-                    }
-                    if (activeObserver) activeObserver.observe(shadowRoot, config);
-                    translateNode(shadowRoot);
-                    autoDismissAntigravityPopups(shadowRoot);
-                } catch (e) {}
+                if (typeof window.__orbitOnAttachShadow === 'function') {
+                    window.__orbitOnAttachShadow(shadowRoot);
+                }
                 return shadowRoot;
             };
         }
@@ -3083,7 +3107,8 @@
     } else {
         startLocalizationObserver();
     }
-    window.addEventListener('load', startLocalizationObserver);
+    window.__orbitLoadObserverHandler = startLocalizationObserver;
+    window.addEventListener('load', window.__orbitLoadObserverHandler);
     setTimeout(startLocalizationObserver, 50);
     setTimeout(startLocalizationObserver, 150);
     setTimeout(startLocalizationObserver, 300);

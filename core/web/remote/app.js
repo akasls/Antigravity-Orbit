@@ -129,6 +129,9 @@
   function renderMarkdown(raw) {
     const text = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
     if (!text) return '';
+    const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const cbPrefix = `\u0000CB_${nonce}_`;
+    const inPrefix = `\u0000IN_${nonce}_`;
     const codeBlocks = [];
     let safe = esc(text);
     safe = safe.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -138,7 +141,7 @@
       codeBlocks.push(
         `<pre><div class="code-block-head"><span>${langLabel}</span><button type="button" class="code-copy-btn" data-copy-code="1">复制</button></div><code>${cleanCode}</code></pre>`
       );
-      return `@@CODEBLOCK_${idx}@@`;
+      return `${cbPrefix}${idx}\u0000`;
     });
 
     const formatInline = (s) => {
@@ -146,7 +149,7 @@
       const stash = (html) => {
         const i = tokens.length;
         tokens.push(html);
-        return `@@INLINE_${i}@@`;
+        return `${inPrefix}${i}\u0000`;
       };
       let out = s
         .replace(/!\[([^\]]*)\]\((\/api\/remote\/brain_asset\?[^)\s]+)\)/g, (_, alt, url) =>
@@ -158,9 +161,15 @@
         )
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
         .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
-      return out.replace(/@@INLINE_(\d+)@@/g, (_, i) => tokens[Number(i)] || '');
+      const inRe = new RegExp(`${inPrefix}(\\d+)\u0000`, 'g');
+      for (let pass = 0; pass < 4 && out.includes(inPrefix); pass++) {
+        out = out.replace(inRe, (_, i) => tokens[Number(i)] || '');
+      }
+      return out;
     };
 
+    const cbExactRe = new RegExp(`^${cbPrefix}(\\d+)\u0000$`);
+    const cbAnyRe = new RegExp(`${cbPrefix}(\\d+)\u0000`, 'g');
     const lines = safe.split('\n');
     const out = [];
     let inUl = false;
@@ -174,9 +183,10 @@
       const line = lines[i];
       const trimmed = line.trim();
 
-      if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) {
+      const cbMatch = trimmed.match(cbExactRe);
+      if (cbMatch) {
         closeOpenBlocks();
-        const idx = parseInt(trimmed.match(/^@@CODEBLOCK_(\d+)@@$/)[1], 10);
+        const idx = parseInt(cbMatch[1], 10);
         out.push(codeBlocks[idx] || '');
         i++;
         continue;
@@ -246,7 +256,7 @@
       i++;
     }
     closeOpenBlocks();
-    return out.join('').replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[parseInt(idx, 10)] || '');
+    return out.join('').replace(cbAnyRe, (_, idx) => codeBlocks[parseInt(idx, 10)] || '');
   }
 
   function copyPlainText(txt, onDone) {
@@ -435,6 +445,16 @@
     clearAgOfflineTimer();
     setOfflineState(false);
     state.readBaselineSeeded = false;
+    state.activeConvId = '';
+    state.activeConvTitle = '';
+    state.conversations = [];
+    state.loadedMessages = [];
+    state.maxStep = -1;
+    state.earliestStep = null;
+    state.hasMore = false;
+    state.isRunning = false;
+    const msgInner = $('messages-inner');
+    if (msgInner) msgInner.innerHTML = '';
     const offView = $('offline-ag-view');
     if (offView) offView.style.display = 'none';
     $('app-view').style.display = 'none';
@@ -620,8 +640,11 @@
             method: 'POST',
             body: JSON.stringify({ id: state.selectedModel, label: state.selectedModelLabel }),
           });
-          toast((res && res.message) || `已切换模型：${state.selectedModelLabel}`);
-        } catch (_) {}
+          const ok = !res || res.success !== false;
+          toast((res && res.message) || (ok ? `已切换模型：${state.selectedModelLabel}` : '切换模型失败'), ok ? 'ok' : 'err');
+        } catch (e) {
+          toast('切换模型失败: ' + e.message, 'err');
+        }
       });
     });
   }
@@ -1592,7 +1615,14 @@
       }
     } catch (_) {
     } finally {
-      if (mode === 'older') state.loadingOlder = false;
+      if (mode === 'older') {
+        state.loadingOlder = false;
+        const moreBtn = document.getElementById('btn-load-more-msgs');
+        if (moreBtn) {
+          moreBtn.disabled = false;
+          moreBtn.textContent = '加载更早的消息';
+        }
+      }
     }
   }
 
@@ -1962,45 +1992,52 @@
           exportConvMarkdown(cid);
           return;
         }
-        if (act === 'rename') {
-          const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
-          if (!newTitle || !newTitle.trim()) return;
-          const res = await api('/api/remote/update_conversation', {
-            method: 'POST',
-            body: JSON.stringify({ conv_id: cid, title: newTitle.trim() }),
-          });
-          toast((res && res.message) || '已重命名', res && res.success ? 'ok' : 'err');
-          if (res && res.success && cid === state.activeConvId) {
-            $('active-conv-title').textContent = newTitle.trim();
+        try {
+          if (act === 'rename') {
+            const newTitle = prompt('输入新的对话名称：', found ? found.title : '');
+            if (!newTitle || !newTitle.trim()) return;
+            const trimmed = newTitle.trim();
+            const res = await api('/api/remote/update_conversation', {
+              method: 'POST',
+              body: JSON.stringify({ conv_id: cid, title: trimmed }),
+            });
+            toast((res && res.message) || (res && res.success ? '已重命名' : '重命名失败'), res && res.success ? 'ok' : 'err');
+            if (res && res.success && cid === state.activeConvId) {
+              state.activeConvTitle = trimmed;
+              $('active-conv-title').textContent = trimmed;
+              updateDocumentTitle();
+            }
+            refreshConversations(false);
+            if (state.archivedLoaded) loadArchivedConversations();
+          } else if (act === 'archive') {
+            const isCurrentlyArchived = btn.dataset.isArchived === '1';
+            const res = await api('/api/remote/update_conversation', {
+              method: 'POST',
+              body: JSON.stringify({ conv_id: cid, archived: !isCurrentlyArchived }),
+            });
+            toast((res && res.message) || (isCurrentlyArchived ? '已恢复对话' : '已归档'), res && res.success ? 'ok' : 'err');
+            if (res && res.success && !isCurrentlyArchived && cid === state.activeConvId) {
+              state.activeConvId = '';
+              enterNewChatMode();
+            }
+            refreshConversations(false);
+            if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
+          } else if (act === 'delete') {
+            if (!confirm(`确定要永久删除对话「${found ? found.title : cid}」吗？此操作不可恢复。`)) return;
+            const res = await api('/api/remote/delete_conversation', {
+              method: 'POST',
+              body: JSON.stringify({ conv_id: cid }),
+            });
+            toast((res && res.message) || '已删除', res && res.success ? 'ok' : 'err');
+            if (res && res.success && cid === state.activeConvId) {
+              state.activeConvId = '';
+              enterNewChatMode();
+            }
+            refreshConversations(false);
+            if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
           }
-          refreshConversations(false);
-          if (state.archivedLoaded) loadArchivedConversations();
-        } else if (act === 'archive') {
-          const isCurrentlyArchived = btn.dataset.isArchived === '1';
-          const res = await api('/api/remote/update_conversation', {
-            method: 'POST',
-            body: JSON.stringify({ conv_id: cid, archived: !isCurrentlyArchived }),
-          });
-          toast((res && res.message) || (isCurrentlyArchived ? '已恢复对话' : '已归档'), res && res.success ? 'ok' : 'err');
-          if (!isCurrentlyArchived && cid === state.activeConvId) {
-            state.activeConvId = '';
-            enterNewChatMode();
-          }
-          refreshConversations(false);
-          if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
-        } else if (act === 'delete') {
-          if (!confirm(`确定要永久删除对话「${found ? found.title : cid}」吗？此操作不可恢复。`)) return;
-          const res = await api('/api/remote/delete_conversation', {
-            method: 'POST',
-            body: JSON.stringify({ conv_id: cid }),
-          });
-          toast((res && res.message) || '已删除', res && res.success ? 'ok' : 'err');
-          if (cid === state.activeConvId) {
-            state.activeConvId = '';
-            enterNewChatMode();
-          }
-          refreshConversations(false);
-          if (state.archivedLoaded || state.archivedExpanded) loadArchivedConversations();
+        } catch (err) {
+          toast('操作失败: ' + err.message, 'err');
         }
       });
     });

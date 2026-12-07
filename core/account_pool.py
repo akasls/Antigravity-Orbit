@@ -396,8 +396,9 @@ class AccountPoolManager:
         q = acc.get("quota", {})
         if not isinstance(q, dict):
             return 0.0
-        # 1. 若 status 为明确异常/耗尽状态，优先返回 0.0（防止 429/401/403 残余旧百分比误判为可用）
-        if str(q.get("status") or "").upper() in ("EXHAUSTED", "EXPIRED", "FORBIDDEN"):
+        # 1. 若 status 为永久失效/受限状态，直接返回 0.0；EXHAUSTED 仍优先读取真实 5h 数值（避免 11%-14% 被误判为 0% 提前切号）
+        st_u = str(q.get("status") or "").upper()
+        if st_u in ("EXPIRED", "FORBIDDEN"):
             return 0.0
         # 2. 优先读取已计算好的百分比 (0-100)，取所有已存在维度的木桶最小值
         pct_vals = []
@@ -415,6 +416,8 @@ class AccountPoolManager:
                 frac_vals.append(float(val) * 100.0)
         if frac_vals:
             return min(frac_vals)
+        if st_u == "EXHAUSTED":
+            return 0.0
         return 100.0
 
     @staticmethod
@@ -580,7 +583,7 @@ class AccountPoolManager:
         cred_ptr = ctypes.POINTER(CREDENTIAL)()
         res = advapi32.CredReadW(CRED_TARGET_NAME, CRED_TYPE_GENERIC, 0, ctypes.byref(cred_ptr))
         if not res:
-            err = ctypes.GetLastError()
+            err = ctypes.get_last_error()
             return False, None, f"未找到系统登录凭据 (错误码: {err})"
 
         try:

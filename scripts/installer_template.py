@@ -15,7 +15,7 @@ from pathlib import Path
 
 DEFAULT_INSTALL_DIR = Path.home() / "AppData" / "Local" / "Programs" / "Antigravity-Orbit"
 APP_NAME = "Antigravity Orbit"
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.7.6"
 APP_PUBLISHER = "Antigravity Team"
 EXE_NAME = "Antigravity-Orbit.exe"
 
@@ -124,10 +124,11 @@ if exist "{start_menu_lnk}" del /f /q "{start_menu_lnk}"
 
 echo 正在清理系统注册表...
 reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AntigravityOrbit" /f >nul 2>nul
+reg delete "HKCU\\Software\\AntigravityOrbit" /f >nul 2>nul
 
 echo 正在清理程序安装目录...
 cd /d "%TEMP%"
-rmdir /s /q "{install_dir}" 2>nul
+start "" /b cmd /c "timeout /t 2 /nobreak >nul & rmdir /s /q \\"{install_dir}\\" 2>nul"
 
 echo.
 echo {APP_NAME} 已成功从您的电脑中卸载。
@@ -301,6 +302,15 @@ def run_gui_installer():
     btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
     def do_install():
+        raw_target = path_var.get().strip()
+        if not raw_target:
+            messagebox.showerror("路径无效", "请先选择一个有效的安装目录。")
+            return
+        target = Path(raw_target)
+        want_desktop = bool(var_desktop.get())
+        want_startmenu = bool(var_startmenu.get())
+        want_launch = bool(var_launch.get())
+
         entry_path.config(state="disabled")
         btn_browse.config(state="disabled")
         chk_desktop.config(state="disabled")
@@ -312,23 +322,33 @@ def run_gui_installer():
         import threading
         def _worker():
             def _cb(pct, text):
-                progress_var.set(pct)
-                status_var.set(text)
-                root.update_idletasks()
+                def _ui_progress():
+                    progress_var.set(pct)
+                    status_var.set(text)
+                root.after(0, _ui_progress)
 
-            target = Path(path_var.get().strip())
-            ok, msg = perform_installation(target, var_desktop.get(), var_startmenu.get(), progress_callback=_cb)
-            if ok:
-                btn_install.config(text="完成并退出", state="normal", bg="#10b981", activebackground="#059669", cursor="hand2", command=root.destroy)
-                if var_launch.get():
-                    app_exe = target / EXE_NAME
-                    if app_exe.exists():
-                        subprocess.Popen([str(app_exe)], cwd=str(target))
-                messagebox.showinfo("安装成功", f"{APP_NAME} 已成功安装到您的电脑！\n\n您现在可以通过桌面快捷方式享受 0.017 秒秒开体验。")
-                root.destroy()
-            else:
-                messagebox.showerror("安装失败", f"安装过程出错: {msg}")
-                btn_cancel.config(state="normal", bg="#e2e8f0", fg="#334155", cursor="hand2")
+            ok, msg = perform_installation(target, want_desktop, want_startmenu, progress_callback=_cb)
+
+            def _ui_finish():
+                if ok:
+                    btn_install.config(text="完成并退出", state="normal", bg="#10b981", activebackground="#059669", cursor="hand2", command=root.destroy)
+                    if want_launch:
+                        app_exe = target / EXE_NAME
+                        if app_exe.exists():
+                            subprocess.Popen([str(app_exe)], cwd=str(target))
+                    messagebox.showinfo("安装成功", f"{APP_NAME} 已成功安装到您的电脑！\n\n您现在可以通过桌面快捷方式享受 0.017 秒秒开体验。")
+                    root.destroy()
+                else:
+                    messagebox.showerror("安装失败", f"安装过程出错: {msg}")
+                    entry_path.config(state="normal")
+                    btn_browse.config(state="normal")
+                    chk_desktop.config(state="normal")
+                    chk_start.config(state="normal")
+                    chk_launch.config(state="normal")
+                    btn_install.config(state="normal", bg="#2563eb", cursor="hand2")
+                    btn_cancel.config(state="normal", bg="#e2e8f0", fg="#334155", cursor="hand2")
+
+            root.after(0, _ui_finish)
 
         threading.Thread(target=_worker, daemon=True).start()
 

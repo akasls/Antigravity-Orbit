@@ -2,13 +2,13 @@
 ; PrivilegesRequired=lowest ensures smooth user-level install without admin UAC popups
 
 #define MyAppName "Antigravity Orbit"
-#define MyAppVersion "3.7.0"
+#define MyAppVersion "3.7.6"
 #define MyAppPublisher "Antigravity Team"
 #define MyAppURL "https://github.com/akasls/Antigravity-Orbit"
 #define MyAppExeName "Antigravity-Orbit.exe"
 
 [Setup]
-AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}}
+AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
@@ -47,9 +47,9 @@ Source: "..\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recur
 Source: "..\config.example.json"; DestDir: "{app}"; DestName: "config.json"; Flags: onlyifdoesntexist
 
 [Registry]
-Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekeyifempty
-Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\AntigravityOrbit"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 
 [Icons]

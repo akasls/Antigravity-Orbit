@@ -119,7 +119,7 @@ class LocalizationEngine {
         const total = {};
 
         if (fs.existsSync(dictDir)) {
-            const files = fs.readdirSync(dictDir);
+            const files = fs.readdirSync(dictDir).sort();
             for (const f of files) {
                 if (f.endsWith('.json')) {
                     try {
@@ -242,7 +242,7 @@ class LocalizationEngine {
         }
     } catch (e) {}
 `;
-        return template.replace('/* --- I18N_CONFIG_PLACEHOLDER --- */', configCode);
+        return template.replace('/* --- I18N_CONFIG_PLACEHOLDER --- */', () => configCode);
     }
 
     /**

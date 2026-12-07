@@ -1,5 +1,5 @@
-const CACHE_NAME = 'orbit-remote-v6';
-const STATIC_ASSETS = ['/remote/', '/remote/app.css?v=3.7.6.2', '/remote/app.js?v=3.7.6.2', '/remote/manifest.json', '/remote/icon.svg'];
+const CACHE_NAME = 'orbit-remote-v7';
+const STATIC_ASSETS = ['/remote/', '/remote/app.css?v=3.7.6.3', '/remote/app.js?v=3.7.6.3', '/remote/manifest.json', '/remote/icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

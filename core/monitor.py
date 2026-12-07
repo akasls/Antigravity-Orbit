@@ -855,6 +855,23 @@ class AntigravityMonitor:
             else:
                 summary = raw_s[:max_chars].rstrip() + "..."
 
+        # 45 秒内容指纹去重保护（在自动切号与远程链接追加之前计算指纹，避免同一额度耗尽事件在切号冷却前后产生不同摘要绕过去重）
+        now_dedup = time.time()
+        dedup_key = (str(proj_display or "").strip(), str(status or "").strip(), str(summary or "").strip()[:160])
+        lock = getattr(self, "_notify_lock", None)
+        recent = getattr(self, "_recent_notifications", None)
+        if lock is not None and recent is not None:
+            with lock:
+                # 清理过期记录
+                expired = [k for k, ts in recent.items() if now_dedup - ts > 60.0]
+                for k in expired:
+                    recent.pop(k, None)
+                last_ts = recent.get(dedup_key)
+                if last_ts is not None and (now_dedup - last_ts) < 45.0:
+                    Logger.log(f"跳过 45s 内重复通知: 工程={proj_display}, 状态={status}", echo=False)
+                    return
+                recent[dedup_key] = now_dedup
+
         # 检查是否为额度耗尽或低额度预警通知（排除「额度恢复可用」），先执行自动热切换并将提示追加到正文，再挂末尾「远程查看」URL 以防破坏 extract_remote_url()
         if ("额度" in status or "耗尽" in status) and "恢复" not in status:
             custom = self.config.get("customization", {})
@@ -885,23 +902,6 @@ class AntigravityMonitor:
                     summary = f"{summary}\n\n远程查看: {remote_url}"
             except Exception:
                 pass
-
-        # 45 秒内容指纹去重保护：彻底杜绝 transcript 轮询与 /notify 并发或连续步进触发重复发送两次通知
-        now_dedup = time.time()
-        dedup_key = (str(proj_display or "").strip(), str(status or "").strip(), str(summary or "").strip()[:160])
-        lock = getattr(self, "_notify_lock", None)
-        recent = getattr(self, "_recent_notifications", None)
-        if lock is not None and recent is not None:
-            with lock:
-                # 清理过期记录
-                expired = [k for k, ts in recent.items() if now_dedup - ts > 60.0]
-                for k in expired:
-                    recent.pop(k, None)
-                last_ts = recent.get(dedup_key)
-                if last_ts is not None and (now_dedup - last_ts) < 45.0:
-                    Logger.log(f"跳过 45s 内重复通知: 工程={proj_display}, 状态={status}", echo=False)
-                    return
-                recent[dedup_key] = now_dedup
 
         # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过普通对话类推送（系统安全/账号预警/远程地址变更豁免）
         custom_cfg = self.config.get("customization", {})

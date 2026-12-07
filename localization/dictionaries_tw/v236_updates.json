@@ -221,5 +221,11 @@
   "Other": "其他",
   "Unknown": "未知",
   "Errors": "錯誤",
-  "Last Prompt": "上一條提示詞"
+  "Last Prompt": "上一條提示詞",
+  "VCS used when creating a new workspace, including workspaces generated based off your initial prompt.": "建立新工作區時預設使用的版本控制系統。",
+  "Optional branch or ref used when creating a new Cog workspace (defaults to main if unset).": "建立新 Cog 工作區時可選的分支或參照（未設定時預設為 main）。",
+  "Sync newly created JJ worktrees to head when starting a conversation.": "開啟新對話時將新建的 JJ 工作樹同步至最新提交。",
+  "True changes vs the parent workspace": "相對於父工作區的實際變更",
+  "Your agent's ability to execute commands is also controlled by enterprise security policies.": "智慧體的命令執行能力同時受企業安全原則管控。",
+  "Choose between non-colliding VS Code defaults or standalone Antigravity chords.": "選擇無衝突的 VS Code 預設快捷鍵或 Antigravity 獨立組合鍵。"
 }

@@ -328,9 +328,21 @@ def _sync_config_aliases(merged: dict, user_config: dict | None = None):
             custom[a] = True
             custom[b] = True
 
-    # 同步 auto_retry_on_error / notify_on_quota_exhausted / max_retry_count
+    # 同步 auto_retry_on_error / notify_on_quota_exhausted / max_retry_count（以 customization 为主真相，避免单侧关闭后被根级旧 True 复活）
+    u_custom_in = (user_config.get("customization", {}) if isinstance(user_config, dict) and isinstance(user_config.get("customization"), dict) else None)
     for field in ("auto_retry_on_error", "notify_on_quota_exhausted"):
-        val = bool(merged.get(field) or custom.get(field))
+        if u_custom_in is not None:
+            if field in u_custom_in:
+                val = bool(u_custom_in[field])
+            elif field in user_config:
+                val = bool(user_config[field])
+            else:
+                val = bool(custom.get(field, merged.get(field, False)))
+        else:
+            if field in custom:
+                val = bool(custom[field])
+            else:
+                val = bool(merged.get(field, False))
         merged[field] = val
         custom[field] = val
 

@@ -324,6 +324,7 @@ class SingleInstanceLock:
                                 self.send_header("Content-Length", str(len(blob)))
                                 self.send_header("Cache-Control", "private, max-age=300")
                                 self.send_header("X-Content-Type-Options", "nosniff")
+                                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
                                 self.end_headers()
                                 self.wfile.write(blob)
                                 return

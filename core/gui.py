@@ -419,13 +419,48 @@ class OrbitWindowManager:
         webview.start(self._on_gui_ready, **start_kwargs)
 
 
+def _find_orbit_window_hwnd() -> int:
+    """精准定位已运行的 Antigravity Orbit 桌面窗口句柄，严格排除同名的 Windows 文件资源管理器 (CabinetWClass) 窗口"""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found_hwnd = 0
+        EXCLUDED_CLASSES = {"CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            nonlocal found_hwnd
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value != "Antigravity Orbit":
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value in EXCLUDED_CLASSES:
+                return True
+            found_hwnd = int(hwnd)
+            return False
+
+        user32.EnumWindows(_enum_cb, 0)
+        return found_hwnd
+    except Exception:
+        return 0
+
+
 def launch_gui(start_in_tray: bool = False):
     """桌面可视化管理中心统一启动入口 (支持多实例防重激活与最大化聚焦)"""
     if sys.platform == "win32":
         try:
             import ctypes
             user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, "Antigravity Orbit")
+            hwnd = _find_orbit_window_hwnd()
             if hwnd:
                 if not start_in_tray:
                     user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE = 3

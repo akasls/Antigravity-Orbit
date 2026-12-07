@@ -19,6 +19,17 @@ class WebhookNotifier(BaseNotifier):
             self.webhook_url = url
             self.headers_json = ""
 
+    def _validate_headers_json(self) -> str:
+        if not self.headers_json:
+            return ""
+        try:
+            parsed = json.loads(self.headers_json)
+            if not isinstance(parsed, dict):
+                return "自定义 Headers 必须是 JSON 对象（如 {\"Authorization\": \"Bearer xxx\"}）"
+        except Exception as e:
+            return f"自定义 Headers JSON 格式无效: {e}"
+        return ""
+
     def _build_headers(self) -> dict:
         headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "Antigravity-Orbit"}
         if self.headers_json:
@@ -37,9 +48,12 @@ class WebhookNotifier(BaseNotifier):
             return False, "自定义 Webhook 配置不完整：缺少 URL"
         if not self.webhook_url.startswith(("http://", "https://")):
             return False, "自定义 Webhook URL 必须以 http:// 或 https:// 开头"
+        hdr_err = self._validate_headers_json()
+        if hdr_err:
+            return False, hdr_err
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(self.webhook_url, data=body, headers=self._build_headers(), method="POST")
         try:
+            req = urllib.request.Request(self.webhook_url, data=body, headers=self._build_headers(), method="POST")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 if 200 <= resp.status < 300:
                     return True, f"Webhook 推送成功 (HTTP {resp.status})"

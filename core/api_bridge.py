@@ -955,9 +955,31 @@ class OrbitApi:
 
     @staticmethod
     def _spawn_daemon_restart(delay_sec: float = 0.8):
-        """在独立脱离进程中平滑重启 Orbit 后台守护服务（供在线更新与局域网绑定切换复用）"""
+        """在独立脱离进程中平滑重启 Orbit 后台守护服务（同时兼容源码模式与 PyInstaller 打包后的 .exe）"""
         repo_dir = Path(__file__).resolve().parent.parent
         py_exe = sys.executable
+        is_frozen = bool(getattr(sys, "frozen", False))
+        popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+        if os.name == "nt":
+            # Windows 下避免同时传入互斥的 CREATE_NO_WINDOW 与 DETACHED_PROCESS
+            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        else:
+            popen_kw["start_new_session"] = True
+
+        if is_frozen:
+            wait_int = max(1, int(round(float(delay_sec))))
+            if os.name == "nt":
+                cmd_str = (
+                    f'ping 127.0.0.1 -n {wait_int + 1} >nul & '
+                    f'set ORBIT_INTERNAL_RESTART=1 & "{py_exe}" stop & '
+                    f'ping 127.0.0.1 -n 2 >nul & "{py_exe}" start'
+                )
+                subprocess.Popen(["cmd", "/c", cmd_str], **popen_kw)
+            else:
+                sh_str = f'sleep {float(delay_sec):.2f}; ORBIT_INTERNAL_RESTART=1 "$1" stop; sleep 0.8; "$1" start'
+                subprocess.Popen(["/bin/sh", "-c", sh_str, "_", py_exe], **popen_kw)
+            return
+
         restart_script = (
             f"import os, time, subprocess; time.sleep({float(delay_sec):.2f}); "
             "env_stop = os.environ.copy(); env_stop['ORBIT_INTERNAL_RESTART'] = '1'; "
@@ -965,12 +987,6 @@ class OrbitApi:
             "time.sleep(0.8); "
             f"subprocess.run([{py_exe!r}, 'main.py', 'start'], cwd={str(repo_dir)!r})"
         )
-        popen_kw = {"cwd": str(repo_dir), "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
-        if os.name == "nt":
-            # Windows 下避免同时传入互斥的 CREATE_NO_WINDOW 与 DETACHED_PROCESS
-            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        else:
-            popen_kw["start_new_session"] = True
         subprocess.Popen([py_exe, "-c", restart_script], **popen_kw)
 
     def restart_orbit_daemon(self) -> dict:

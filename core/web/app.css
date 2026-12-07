@@ -10,8 +10,10 @@
   --border-focus: #3b82f6;
 
   --text-main: #0f172a;
+  --text-secondary: #475569;
   --text-muted: #475569;
   --text-dim: #94a3b8;
+  --radius-xs: 6px;
 
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
@@ -2650,6 +2652,7 @@ body.orbit-dark {
   --border-card: rgba(255, 255, 255, 0.09);
   --border-subtle: rgba(255, 255, 255, 0.06);
   --text-main: #f4f4f5;
+  --text-secondary: #a1a1aa;
   --text-muted: #a1a1aa;
   --text-dim: #71717a;
   --accent-light: rgba(59, 130, 246, 0.16);
@@ -2686,6 +2689,32 @@ body.orbit-dark {
   width: 100%;
 }
 
+body.orbit-dark .toast {
+  background: #23232b;
+  color: #f4f4f5;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+body.orbit-dark .account-models-collapse,
+body.orbit-dark .account-models-drawer,
+body.orbit-dark .custom-prompts-empty {
+  background: #1b1b21;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+body.orbit-dark .account-models-collapse:hover {
+  background: #23232c;
+}
+body.orbit-dark .model-item-card,
+body.orbit-dark .btn-model-filter,
+body.orbit-dark .progress-block,
+body.orbit-dark .app-footer,
+body.orbit-dark .oauth-status-box {
+  background: #22222a;
+  color: #f4f4f5;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+body.orbit-dark .btn-model-filter:hover {
+  background: #2c2c36;
+}
 body.orbit-dark input,
 body.orbit-dark select,
 body.orbit-dark textarea {

@@ -156,7 +156,7 @@ class AsarPatcher {
         if (this.options && this.options.stageOnly) {
             try {
                 fs.writeFileSync(this.metaPath, JSON.stringify({
-                    localized: !this.isEnglish,
+                    localized: true,
                     lang: metaLang,
                     version: detectedVersion,
                     runtime_version: '3.7.6',
@@ -179,7 +179,7 @@ class AsarPatcher {
         // 5. 记录元数据并重签名
         try {
             fs.writeFileSync(this.metaPath, JSON.stringify({
-                localized: !this.isEnglish,
+                localized: true,
                 lang: metaLang,
                 version: detectedVersion,
                 runtime_version: '3.7.6',

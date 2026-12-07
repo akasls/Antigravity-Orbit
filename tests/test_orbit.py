@@ -4114,7 +4114,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v6", sw_txt)
+        self.assertIn("orbit-remote-v7", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5326,9 +5326,9 @@ process.stdout.write(JSON.stringify({
         self.assertIn("if (!/[A-Za-z]/.test(raw)) return null;", rt_js)
         self.assertIn("if (norm.length < 15) return null;", rt_js)
 
-        # 2. PWA Service Worker 缓存版本为 orbit-remote-v6
+        # 2. PWA Service Worker 缓存版本为 orbit-remote-v7
         sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v6", sw_txt)
+        self.assertIn("orbit-remote-v7", sw_txt)
 
         # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
         with tempfile.TemporaryDirectory() as td:
@@ -5635,10 +5635,10 @@ process.stdout.write(JSON.stringify({
         self.assertIn("function syncChromeThemeColor", js_txt)
         self.assertIn("document.documentElement.style.backgroundColor", js_txt)
         self.assertIn("document.body.style.backgroundColor", js_txt)
-        self.assertIn("/remote/app.css?v=3.7.6.2", html_txt)
-        self.assertIn("/remote/app.js?v=3.7.6.2", html_txt)
-        self.assertIn("orbit-remote-v6", sw_txt)
-        self.assertIn("/remote/app.css?v=3.7.6.2", sw_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.3", html_txt)
+        self.assertIn("/remote/app.js?v=3.7.6.3", html_txt)
+        self.assertIn("orbit-remote-v7", sw_txt)
+        self.assertIn("/remote/app.css?v=3.7.6.3", sw_txt)
 
     def test_remote_project_pid_fallback_and_account_alert_anti_risk(self):
         """验证远程工程名按 project_id 反查与 outside-of-project 映射、403 预警不隐藏不误标失败、后台轮询防风控降频"""
@@ -5956,8 +5956,10 @@ process.stdout.write(JSON.stringify({
             finally:
                 self._patcher_skills.start()
 
-        # 5. P1-7/8/10: EXHAUSTED 优先返回 0%、auto_switch 不因单个低 5h 候选提前中断、CPA 兼容数字 expiry、OAuth 竞态不丢码
-        self.assertEqual(AccountPoolManager.get_account_quota_pct({"quota": {"status": "EXHAUSTED", "five_hour_percent": 100}}), 0.0)
+        # 5. P1-7/8/10: FORBIDDEN/无数值 EXHAUSTED 返回 0%、12% EXHAUSTED 保留真实百分比不提前切号、CPA 兼容数字 expiry、OAuth 竞态不丢码
+        self.assertEqual(AccountPoolManager.get_account_quota_pct({"quota": {"status": "FORBIDDEN", "five_hour_percent": 100}}), 0.0)
+        self.assertEqual(AccountPoolManager.get_account_quota_pct({"quota": {"status": "EXHAUSTED"}}), 0.0)
+        self.assertEqual(AccountPoolManager.get_account_quota_pct({"quota": {"status": "EXHAUSTED", "five_hour_percent": 12}}), 12.0)
         cpa_obj = AccountPoolManager._build_cpa_account_obj({
             "id": "x1", "email": "a@b.com",
             "token": {"refresh_token": "rt", "access_token": "at", "expiry": 3599},
@@ -5991,6 +5993,127 @@ console.log('EN_OK');
         proc_en = subprocess.run(["node", "-e", node_en], cwd=str(root), capture_output=True, text=True, timeout=15)
         self.assertEqual(proc_en.returncode, 0, proc_en.stderr)
         self.assertIn("EN_OK", proc_en.stdout)
+
+    def test_second_pass_audit_regressions_and_edge_cases(self):
+        """验证第二轮全项目深度审计修复：import sys、无换行末尾行缓存命中、RequestFeedback字符串、45s去重、$密码转义、嵌套Markdown与通知器容错"""
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import core.remote_control as rc_mod
+        from core.config import _sync_config_aliases
+        from core.monitor import AntigravityMonitor
+        from core.remote_control import RemoteController
+        from notifiers.dingtalk import DingTalkNotifier
+        from notifiers.feishu import FeishuNotifier
+        from notifiers.webhook import WebhookNotifier
+        from notifiers.wecom import WeComNotifier
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. remote_control.py 已导入 sys；无换行末尾行在二次缓存命中时不消失、追加新行时不重复
+        self.assertTrue(hasattr(rc_mod, "sys"))
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "transcript.jsonl"
+            l1 = json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "<USER_REQUEST>q1</USER_REQUEST>"})
+            l2 = json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "a1"})
+            tf.write_text(l1, encoding="utf-8")
+            m_first, step_first, _, _ = RemoteController._load_transcript_cached("cid-trail-hit", tf)
+            m_hit, step_hit, _, _ = RemoteController._load_transcript_cached("cid-trail-hit", tf)
+            self.assertEqual([m["step"] for m in m_first], [1])
+            self.assertEqual([m["step"] for m in m_hit], [1])
+            self.assertEqual(step_first, 1)
+            self.assertEqual(step_hit, 1)
+            tf.write_text(l1 + "\n" + l2 + "\n", encoding="utf-8")
+            m_grow, _, _, _ = RemoteController._load_transcript_cached("cid-trail-hit", tf)
+            self.assertEqual([m["step"] for m in m_grow], [1, 2])
+
+        # 2. RemoteController._extract_pending_prompt 支持 JSON 字符串编码的 RequestFeedback
+        pp = RemoteController._extract_pending_prompt({
+            "source": "MODEL",
+            "tool_calls": [{"name": "write_file", "args": {"ArtifactMetadata": '{"RequestFeedback": true}'}}],
+        })
+        self.assertIsNotNone(pp)
+        self.assertEqual(pp["type"], "feedback")
+
+        # 3. 45s 去重在自动切号追加文案之前生效，不因切号冷却导致二次重推
+        mon = AntigravityMonitor()
+        sent = []
+        fake_n = MagicMock()
+        fake_n.send.side_effect = lambda p, s, b: sent.append((p, s, b))
+        cfg_q = {
+            "lock_port": 49222,
+            "customization": {"auto_switch_on_low_quota": True, "auto_switch_cooldown_sec": 60, "remote_access_enabled": False},
+        }
+        with patch("core.monitor.load_config", return_value=cfg_q), \
+             patch("core.monitor.get_active_notifiers", return_value=[fake_n]), \
+             patch("core.account_pool.AccountPoolManager.auto_switch_on_low_quota", return_value=(True, {"email": "b@g.com"}, "OK")):
+            mon.dispatch_notification("Proj", "任务中断：额度已耗尽", "429 limit")
+            mon.dispatch_notification("Proj", "任务中断：额度已耗尽", "429 limit")
+        self.assertEqual(len(sent), 1)
+
+        # 4. 密码含 $& / $' / $$ 时 LocalizationEngine.generateRuntimeScript 绝不破坏生成脚本语法
+        node_dollar = r"""
+const vm = require('vm');
+const { LocalizationEngine } = require('./localization/core/engine');
+const eng = new LocalizationEngine();
+const code = eng.generateRuntimeScript(false, { language: 'zh-CN', remote_access_password: "p@$&$$'$$123" }, false, null);
+new vm.Script(code);
+if (!code.includes("p@$&$$'$$123")) { console.error('PASS_CORRUPTED'); process.exit(2); }
+console.log('DOLLAR_SAFE');
+"""
+        proc_d = subprocess.run(["node", "-e", node_dollar], cwd=str(root), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc_d.returncode, 0, proc_d.stderr)
+        self.assertIn("DOLLAR_SAFE", proc_d.stdout)
+
+        # 5. Remote renderMarkdown 正确展开嵌套 [`code`](url) 且不被字面量 @@CODEBLOCK_0@@ 污染
+        node_md = r"""
+const fs = require('fs');
+const src = fs.readFileSync('./core/web/remote/app.js', 'utf8');
+const mEsc = src.match(/function esc\(s\)\s*\{[\s\S]*?\n  \}/);
+const mMd = src.match(/function renderMarkdown\(raw\)\s*\{[\s\S]*?\n  \}/);
+if (!mEsc || !mMd) { console.error('EXTRACT_FAIL'); process.exit(2); }
+const fn = new Function(mEsc[0] + '\n' + mMd[0] + '\nreturn renderMarkdown;')();
+const h1 = fn('看 [`core/monitor.py`](https://example.com/a) 说明');
+if (h1.includes('INLINE_') || !h1.includes('<code>core/monitor.py</code>') || !h1.includes('href="https://example.com/a"')) {
+  console.error('NESTED_FAIL:', h1); process.exit(3);
+}
+const h2 = fn('```js\nconst a = 1;\n```\n\n字面量 @@CODEBLOCK_0@@ 不应被替换');
+if (!h2.includes('字面量 @@CODEBLOCK_0@@ 不应被替换')) {
+  console.error('COLLISION_FAIL:', h2); process.exit(4);
+}
+console.log('MD_OK');
+"""
+        proc_md = subprocess.run(["node", "-e", node_md], cwd=str(root), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc_md.returncode, 0, proc_md.stderr)
+        self.assertIn("MD_OK", proc_md.stdout)
+
+        # 6. 通知器非法 URL 不抛未捕获异常；Webhook 校验非法 headers_json；_sync_config_aliases 不复活 False
+        ok_dt, _ = DingTalkNotifier({"webhook_url": "not-a-url"})._post_body({"msgtype": "text"})
+        self.assertFalse(ok_dt)
+        ok_fs, _ = FeishuNotifier({"webhook_url": "not-a-url"})._post_body({"msg_type": "text"})
+        self.assertFalse(ok_fs)
+        ok_wc, _ = WeComNotifier({"webhook_url": "not-a-url"})._post_body({"msgtype": "text"})
+        self.assertFalse(ok_wc)
+        ok_wh, msg_wh = WebhookNotifier({"webhook_url": "https://example.invalid", "headers_json": "{bad-json"}).test()
+        self.assertFalse(ok_wh)
+        self.assertIn("JSON", msg_wh)
+
+        cfg_alias = {"auto_retry_on_error": True, "customization": {"auto_retry_on_error": False}}
+        _sync_config_aliases(cfg_alias)
+        self.assertFalse(cfg_alias["auto_retry_on_error"])
+        self.assertFalse(cfg_alias["customization"]["auto_retry_on_error"])
+
+        # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
+        iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
+        self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
+        self.assertIn('#define MyAppVersion "3.7.6"', iss_txt)
+        web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('value="ja"', web_html)
+        self.assertNotIn('value="ko"', web_html)
+        gui_txt = (root / "core" / "gui.py").read_text(encoding="utf-8")
+        self.assertIn("CabinetWClass", gui_txt)
 
 
 if __name__ == "__main__":
