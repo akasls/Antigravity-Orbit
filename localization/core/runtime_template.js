@@ -178,7 +178,7 @@
         if (curr.closest) {
             const insideChat = curr.closest('[data-testid="conversation-view"], [data-testid="autoscroll-viewport"], .prose, .markdown-body, [data-role="message-body"]');
             if (insideChat) {
-                const isInteractive = curr.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], [role="switch"], [data-testid*="button"], [data-testid*="toggle"], [data-testid*="collapsible"]');
+                const isInteractive = curr.closest('button, a, [role="button"], [role="menuitem"], [role="menu"], [role="listbox"], [role="option"], [role="dialog"], [role="tab"], [role="switch"], [data-floating-ui-portal], [data-radix-popper-content-wrapper], [data-base-ui-portal], [data-testid*="button"], [data-testid*="toggle"], [data-testid*="collapsible"]');
                 if (!isInteractive) {
                     return true;
                 }
@@ -682,51 +682,58 @@
             const style = (doc.ownerDocument || document).createElement('style');
             style.id = 'antigravity-clean-sidebar-style';
             style.textContent = `
-                /* 1. 隐藏顶部原生菜单栏中的 文件、视图、窗口 菜单项 (保留第一个 Antigravity 及新设置按钮与额度胶囊) */
+                /* 1. 隐藏旧版 2.36/2.38 顶部原生菜单栏中的 文件、视图、窗口 菜单项 (保留第一个 Antigravity 及新设置按钮与额度胶囊) */
                 [data-testid="title-menu-bar"] > div.relative:not(:first-child):not(#antigravity-top-settings-wrapper):not(#antigravity-quota-root) {
                     display: none !important;
                 }
 
-                /* 2. 隐藏左侧边栏顶部浮动工具栏容器与多余图标 (展开收缩侧栏、搜索对话、反重力图标、前进后退) */
-                div.absolute.left-0.top-0,
+                /* 2. 隐藏左侧边栏顶部多余浮动图标，兼容 2.42+ app-logo-menu-trigger 且绝不误伤 overview-panel-settled-sentinel */
+                div.absolute.left-0.top-0:not(:has([data-testid="app-logo-menu-trigger"])):not(:has([data-testid="overview-panel-settled-sentinel"])),
+                div.absolute.left-0.top-0:has([data-testid="app-logo-menu-trigger"]) > div > div:not(#antigravity-top-settings-wrapper),
                 [data-testid="sidebar-toggle"],
                 [data-testid="sidebar-search-button"],
                 [data-testid="app-icon-new-conversation-button"] {
                     display: none !important;
                 }
 
-                /* 3. 隐藏侧边栏顶部原第一行占位空白与快捷操作，消除项目列表上方一切多余留白！ */
-                .bg-sidebar.flex-col > div.shrink-0:first-child,
-                .bg-sidebar > div.shrink-0.flex.items-center.pr-2,
-                .bg-sidebar.flex-col > div:has([data-testid="new-conversation-button"]),
-                .bg-sidebar.flex-col > div:has([data-testid="history-button"]),
-                .bg-sidebar.flex-col > div:has([data-testid="automations-button"]),
-                .bg-sidebar.flex-col > div:has(a[href="/customizations"]),
-                .bg-sidebar.flex-col > div:nth-child(2):has(button),
-                .bg-sidebar.flex-col > div:nth-child(2):has(a) {
+                /* 2b. 2.42+ 存在 app-logo-menu-trigger 时，保留左侧顶栏紧凑占位高度，避免项目列表与左上角 Logo+设置按钮重叠 */
+                body:has([data-testid="app-logo-menu-trigger"]) .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div.shrink-0:first-child {
+                    display: flex !important;
+                    height: 44px !important;
+                    min-height: 44px !important;
+                }
+
+                /* 3. 隐藏侧边栏顶部快捷操作（新建对话、历史、自动化、插件）及旧版空白占位，严格排除设置弹窗侧栏 settings-sidebar */
+                body:not(:has([data-testid="app-logo-menu-trigger"])) .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div.shrink-0:first-child,
+                body:not(:has([data-testid="app-logo-menu-trigger"])) .bg-sidebar:not([data-testid="settings-sidebar"]) > div.shrink-0.flex.items-center.pr-2,
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has([data-testid="new-conversation-button"]),
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has([data-testid="history-button"]),
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has([data-testid="automations-button"]),
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has([data-testid="sidebar-navigation-items"]),
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has(a[href="/customizations"]) {
                     display: none !important;
                 }
 
                 /* 隐藏快捷操作与项目列表之间、以及项目列表与底部设置之间的分割线 */
-                .bg-sidebar.flex-col > div.h-px,
-                .bg-sidebar.flex-col > div.mx-2.h-px {
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div.h-px,
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div.mx-2.h-px {
                     display: none !important;
                 }
 
-                /* 4. 隐藏左侧边栏底部的设置按钮区域 (设置已迁移至左上角顶栏) */
-                .bg-sidebar.flex-col > div:has([data-testid="settings-button"]),
-                .bg-sidebar.flex-col > div:last-child:has([data-testid="settings-button"]) {
+                /* 4. 仅当左上角设置按钮成功挂载后才隐藏左下角设置按钮，彻底杜绝未来改版导致双设置入口同时消失 */
+                html.orbit-top-settings-mounted .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:has([data-testid="settings-button"]),
+                html.orbit-top-settings-mounted .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div:last-child:has([data-testid="settings-button"]) {
                     display: none !important;
                 }
 
                 /* 5. 消除项目列表上方多余的留白，紧凑优雅展示项目列表 */
-                .bg-sidebar.flex-col > div.flex-1.min-h-0 {
-                    padding-top: 8px !important;
+                .bg-sidebar.flex-col:not([data-testid="settings-sidebar"]) > div.flex-1.min-h-0 {
+                    padding-top: 4px !important;
                 }
 
-                /* 6. 顶部设置按钮精致微调 */
+                /* 6. 顶部设置按钮精致微调 (兼容 2.36/2.38 菜单栏与 2.42+ 顶栏明暗双主题) */
                 #antigravity-top-settings-wrapper {
-                    display: inline-flex;
+                    display: inline-flex !important;
                     align-items: center;
                     position: relative;
                     user-select: none;
@@ -737,22 +744,23 @@
                 #antigravity-top-settings-btn {
                     display: inline-flex;
                     align-items: center;
-                    gap: 4px;
-                    padding: 2px 7px;
-                    height: 24px;
-                    border-radius: 4px;
-                    font-size: 12px;
+                    gap: 5px;
+                    padding: 0 8px;
+                    height: 28px;
+                    border-radius: 8px;
+                    font-size: 12.5px;
+                    font-weight: 500;
                     line-height: 1;
                     cursor: pointer;
                     background: transparent;
                     border: none;
                     outline: none;
                     color: inherit;
-                    opacity: 0.85;
+                    opacity: 0.82;
                     transition: background-color 0.15s ease, opacity 0.15s ease;
                 }
                 #antigravity-top-settings-btn:hover {
-                    background-color: rgba(255, 255, 255, 0.09);
+                    background-color: color-mix(in srgb, currentColor 10%, transparent);
                     opacity: 1;
                 }
 
@@ -777,27 +785,57 @@
             }
         } catch (e) {}
 
-        if (doc.getElementById('antigravity-top-settings-wrapper')) return;
+        const existing = doc.getElementById('antigravity-top-settings-wrapper');
+        if (existing) {
+            // 校验已挂载节点是否仍可见，若父容器被隐藏或已脱离 DOM 则移除重挂
+            let isVis = existing.isConnected;
+            if (isVis && typeof window !== 'undefined' && window.getComputedStyle) {
+                try {
+                    const r = existing.getBoundingClientRect();
+                    const st = window.getComputedStyle(existing);
+                    if (st.display === 'none' || st.visibility === 'hidden' || (r.width === 0 && r.height === 0)) {
+                        isVis = false;
+                    }
+                } catch (e) {}
+            }
+            if (isVis) {
+                if (doc.documentElement && doc.documentElement.classList && typeof doc.documentElement.classList.add === 'function') {
+                    doc.documentElement.classList.add('orbit-top-settings-mounted');
+                }
+                return;
+            }
+            try { existing.remove(); } catch (e) {}
+        }
 
-        // 优先挂载到不被隐藏的原生顶栏 [data-testid="title-menu-bar"]，避免插入到被精简 CSS 设为 display:none 的 div.absolute.left-0.top-0 中导致双设置按钮同时消失
+        // 按版本优先级查找顶栏挂载点：
+        // 1) 2.36/2.38 原生顶栏 [data-testid="title-menu-bar"]
+        // 2) 2.42.0+ 左上角应用菜单触发器 [data-testid="app-logo-menu-trigger"]
+        // 3) 兜底：可见的 div.absolute.left-0.top-0 标题容器
         const titleBar = doc.querySelector('[data-testid="title-menu-bar"]');
-        const absTopBar = doc.querySelector('div.absolute.left-0.top-0');
+        const logoMenuBtn = doc.querySelector('[data-testid="app-logo-menu-trigger"]');
+        const absTopBar = doc.querySelector('div.absolute.left-0.top-0:not(:has([data-testid="overview-panel-settled-sentinel"]))');
         const absHidden = !!(absTopBar && typeof window !== 'undefined' && window.getComputedStyle && window.getComputedStyle(absTopBar).display === 'none');
         const titleSpan = (!absHidden && absTopBar)
             ? (absTopBar.querySelector('span.font-semibold') ||
                Array.from(absTopBar.querySelectorAll('*')).find(el => (el.textContent || '').trim() === 'Antigravity'))
             : null;
 
-        if (!titleBar && !titleSpan) return;
+        if (!titleBar && !logoMenuBtn && !titleSpan) {
+            if (doc.documentElement && doc.documentElement.classList && typeof doc.documentElement.classList.remove === 'function') {
+                doc.documentElement.classList.remove('orbit-top-settings-mounted');
+            }
+            return;
+        }
 
         const isEn = typeof IS_ENGLISH !== 'undefined' && IS_ENGLISH;
         const isTw = typeof IS_TRADITIONAL !== 'undefined' && IS_TRADITIONAL;
         const wrapper = doc.createElement('div');
         wrapper.id = 'antigravity-top-settings-wrapper';
-        wrapper.className = 'relative flex items-center';
+        wrapper.className = 'relative flex items-center text-secondary-foreground';
+        wrapper.setAttribute('data-no-drag', '');
         wrapper.innerHTML = `
-            <button id="antigravity-top-settings-btn" type="button" title="打开设置 (Settings)">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.9;">
+            <button id="antigravity-top-settings-btn" type="button" title="${isEn ? 'Open Settings (Ctrl+,)' : (isTw ? '開啟設定 (Ctrl+,)' : '打开设置 (Ctrl+,)')}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.9;">
                     <circle cx="12" cy="12" r="3"></circle>
                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
@@ -809,8 +847,14 @@
             const firstItem = titleBar.querySelector('div.relative');
             if (firstItem) firstItem.after(wrapper);
             else titleBar.appendChild(wrapper);
+        } else if (logoMenuBtn) {
+            logoMenuBtn.after(wrapper);
         } else if (titleSpan) {
             titleSpan.after(wrapper);
+        }
+
+        if (doc.documentElement && doc.documentElement.classList && typeof doc.documentElement.classList.add === 'function') {
+            doc.documentElement.classList.add('orbit-top-settings-mounted');
         }
 
         const btn = wrapper.querySelector('#antigravity-top-settings-btn');
@@ -1936,7 +1980,7 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.7.7';
+        window.__orbitRuntimeVersion = '3.7.8';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
@@ -2716,7 +2760,8 @@
             let headerNode = null;
             for (const node of candidates) {
                 if (!node || !node.getBoundingClientRect) continue;
-                if (node.closest && node.closest('[role="dialog"], [data-testid="settings-sidebar"], .bg-sidebar, #antigravity-orbit-settings-panel, #antigravity-orbit-overview-card')) continue;
+                if (node.closest && node.closest('[data-testid="settings-sidebar"], .bg-sidebar, #antigravity-orbit-settings-panel, #antigravity-orbit-overview-card')) continue;
+                if (node.closest && node.closest('[role="dialog"]') && !node.closest('[data-testid^="overview-panel-host"]')) continue;
                 const txt = (node.textContent || '').trim();
                 if (!/^(?:Overview|概览|概覽)$/i.test(txt)) continue;
                 if (node.children && node.children.length > 1) continue;
@@ -3001,6 +3046,9 @@
         }
 
         if (cfg.clean_sidebar_and_menu === true) {
+            // 热重载时先移除旧版样式确保新规则立即生效
+            const prevCleanStyle = document.getElementById('antigravity-clean-sidebar-style');
+            if (prevCleanStyle) prevCleanStyle.remove();
             injectCleanSidebarStyle(document);
             mountTopSettingsButton(document);
         } else {
@@ -3008,6 +3056,9 @@
             if (oldSidebarStyle) oldSidebarStyle.remove();
             const oldSettingsBtn = document.getElementById('antigravity-top-settings-wrapper');
             if (oldSettingsBtn) oldSettingsBtn.remove();
+            if (document.documentElement && document.documentElement.classList && typeof document.documentElement.classList.remove === 'function') {
+                document.documentElement.classList.remove('orbit-top-settings-mounted');
+            }
         }
 
         // 移除顶栏右上角悬浮额度胶囊，同时保留后台低额度自动切换监控轮询

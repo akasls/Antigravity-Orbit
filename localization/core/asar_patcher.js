@@ -159,7 +159,7 @@ class AsarPatcher {
                     localized: true,
                     lang: metaLang,
                     version: detectedVersion,
-                    runtime_version: '3.7.7',
+                    runtime_version: '3.7.8',
                     engine: 'Antigravity-Custom-Localization',
                     updated_at: new Date().toISOString()
                 }, null, 2), 'utf-8');
@@ -182,7 +182,7 @@ class AsarPatcher {
                 localized: true,
                 lang: metaLang,
                 version: detectedVersion,
-                runtime_version: '3.7.7',
+                runtime_version: '3.7.8',
                 engine: 'Antigravity-Custom-Localization',
                 updated_at: new Date().toISOString()
             }, null, 2), 'utf-8');

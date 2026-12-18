@@ -95,7 +95,7 @@ STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
 LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
-APP_VERSION = "3.7.7"
+APP_VERSION = "3.7.8"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -108,6 +108,7 @@ DEFAULT_CONFIG = {
     "notify_on_quota_exhausted": False,
     "customization": {
         "language": "zh-CN",            # "zh-CN" (简体), "zh-TW" (繁体), "en" (原版英文)
+        "auto_chinese_conv_titles": False, # 自动将侧边栏英文对话标题生成为中文（实时生效，不覆盖手动改名）
         "show_quota_badge": False,       # 是否在顶栏显示模型额度胶囊徽章
         "quota_refresh_interval": 60,    # 顶栏模型额度自动刷新间隔 (秒，保持兼容)
         "quota_refresh_active_interval": 60,    # 使用中活跃账号额度刷新间隔 (秒，默认 1 分钟)
@@ -141,6 +142,7 @@ DEFAULT_CONFIG = {
         "notify_on_quota_exhausted": False,  # 额度用尽告警 (发送"任务中断：额度已耗尽")
         "notify_on_max_retry_failed": False, # 重试超限告警 (达到最大重试次数发送"任务失败")
         "skip_notify_when_foreground": False, # 反重力窗口在前台活动时免打扰，不发送通知
+        "notify_only_when_minimized": False,  # 仅在反重力窗口最小化（或隐藏至托盘/未打开）时发送通知
         "notify_hide_content": False,        # 通知中隐藏对话正文内容（仅发送工程、状态、时间与远程链接）
         "notify_max_summary_chars": 300,     # 通知中截取对话内容的最大字符数 (默认 300)
         "tg_bot_commands_enabled": False,    # 允许通过 Telegram 机器人发送 /status /accounts /switch 远程指令

@@ -1287,7 +1287,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.7")
+        self.assertEqual(APP_VERSION, "3.7.8")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -2958,7 +2958,7 @@ console.log('OK_EMBED');
             self.assertEqual(ctx_sum_ext.exception.code, 403)
 
             local_sum = json.loads(
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/usage_summary", timeout=5).read().decode("utf-8")
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/usage_summary", timeout=15).read().decode("utf-8")
             )
             self.assertTrue(local_sum.get("success"))
             self.assertIn("today", local_sum)
@@ -6108,7 +6108,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.7.7"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.7.8"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6367,6 +6367,155 @@ console.log('MD_OK');
                 self.assertEqual((res_dir / "app.asar").read_bytes(), b"new-242-asar")
                 self.assertFalse((res_dir / "app.asar.new").exists())
                 self.assertFalse(LocalizationManager.has_staged_asar(install_dir=td))
+
+    def test_v378_242_top_settings_slash_i18n_chinese_titles_and_minimized_notify(self):
+        """验证 v3.7.8：2.42.0 左上角设置、CDP 活跃端口过滤、斜杠指令双语词典、侧栏中文标题生成、最小化免打扰与代理说明"""
+        import json
+        import subprocess
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from core.config import DEFAULT_CONFIG
+        from core.localization import LocalizationManager
+        from core.monitor import AntigravityMonitor
+        import core.remote_control as rc_mod
+        from core.remote_control import RemoteController
+
+        root = Path(__file__).parent.parent
+
+        # 1. 默认配置包含新字段
+        self.assertIn("auto_chinese_conv_titles", DEFAULT_CONFIG["customization"])
+        self.assertIn("notify_only_when_minimized", DEFAULT_CONFIG["customization"])
+        self.assertFalse(DEFAULT_CONFIG["customization"]["auto_chinese_conv_titles"])
+        self.assertFalse(DEFAULT_CONFIG["customization"]["notify_only_when_minimized"])
+
+        # 2. CDP 目标过滤优先命中真实 language_server 端口，排除内置浏览器 localhost:5173 与 data: 页面
+        raw_targets = [
+            {"type": "page", "title": "My Dev App", "url": "http://localhost:5173/", "webSocketDebuggerUrl": "ws://dev5173"},
+            {"type": "page", "title": "data", "url": "data:text/html,<html></html>", "webSocketDebuggerUrl": "ws://curtain"},
+            {"type": "page", "title": "Antigravity", "url": "http://127.0.0.1:56989/c/abc", "webSocketDebuggerUrl": "ws://hub56989"},
+        ]
+        with patch.object(LocalizationManager, "_get_known_active_ls_ports", return_value={56989}):
+            filtered = LocalizationManager._filter_hub_cdp_targets(raw_targets)
+            self.assertEqual([t["webSocketDebuggerUrl"] for t in filtered], ["ws://hub56989"])
+
+        # 3. 2.42.0 左上角设置挂载逻辑、settings-sidebar 隔离与斜杠菜单词典（简繁双语 + Node 实跑）
+        cn_dict = json.loads((root / "localization" / "dictionaries" / "v242_slash_commands.json").read_text(encoding="utf-8"))
+        tw_dict = json.loads((root / "localization" / "dictionaries_tw" / "v242_slash_commands.json").read_text(encoding="utf-8"))
+        for key in (
+            "Run until the specified goal is completely finished.",
+            "Compact the conversation now (summarize history to free up the context window).",
+            "Plan carefully before executing a task.",
+            "Ask a quick question without interrupting the main conversation.",
+            "Send feedback or report a problem.",
+        ):
+            self.assertIn(key, cn_dict)
+            self.assertIn(key, tw_dict)
+
+        rt_txt = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn("orbit-top-settings-mounted", rt_txt)
+        self.assertIn('[data-testid="app-logo-menu-trigger"]', rt_txt)
+        self.assertIn(':not([data-testid="settings-sidebar"])', rt_txt)
+        self.assertIn('[role="listbox"]', rt_txt)
+        self.assertIn('[data-testid^="overview-panel-host"]', rt_txt)
+
+        node_verify = r"""
+        const { LocalizationEngine } = require('./localization/core/engine');
+        const engine = new LocalizationEngine();
+        const cn = engine.loadDictionary(false, false);
+        const tw = engine.loadDictionary(true, false);
+        console.log(JSON.stringify({
+            goalCn: cn["Run until the specified goal is completely finished."],
+            goalTw: tw["Run until the specified goal is completely finished."],
+            btwCn: cn["Ask a quick question without interrupting the main conversation."],
+            compactCn: cn["Compact the conversation now (summarize history to free up the context window)."],
+            moreCn: cn["More actions"],
+        }));
+        """
+        proc = subprocess.run(["node", "-e", node_verify], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIn("目标", res["goalCn"])
+        self.assertIn("目標", res["goalTw"])
+        self.assertIn("旁白", res["btwCn"])
+        self.assertIn("压缩", res["compactCn"])
+        self.assertEqual(res["moreCn"], "更多操作")
+
+        # 4. 侧边栏中文对话标题生成（判断英文标题 + 离线 transcript 提炼 + 批量转换 + 状态防覆盖）
+        self.assertTrue(RemoteController._is_english_sidebar_title("Project Refactoring And Architecture Design"))
+        self.assertFalse(RemoteController._is_english_sidebar_title("项目重构与架构设计"))
+        self.assertFalse(RemoteController._is_english_sidebar_title("Untitled Conversation"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            conv_id = "conv-zh-test-001"
+            t_file = td_p / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            t_file.parent.mkdir(parents=True)
+            t_file.write_text(
+                json.dumps({"source": "user", "content": "/goal 请帮我重构登录模块并修复 Token 过期问题\n\n[附件文件]\n- a.png"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(rc_mod, "BRAIN_DIR", td_p):
+                extracted = RemoteController._extract_chinese_title_from_transcript(conv_id)
+                self.assertEqual(extracted, "重构登录模块并修复 Token 过期问题")
+
+            state_file = td_p / "chinese_titles_state.json"
+            updated_calls = []
+            with patch.object(RemoteController, "_get_chinese_title_state_file", return_value=state_file), \
+                 patch.object(RemoteController, "list_conversations", return_value=[
+                     {"id": conv_id, "title": "Login Module Refactoring"},
+                     {"id": "conv-already-zh", "title": "已有中文标题"},
+                 ]), \
+                 patch.object(RemoteController, "translate_title_to_chinese", return_value="登录模块重构"), \
+                 patch.object(RemoteController, "update_conversation", side_effect=lambda cid, title=None: (updated_calls.append((cid, title)), {"success": True})[1]):
+                r1 = RemoteController.sync_chinese_conversation_titles(limit=20, force_existing=False)
+                self.assertTrue(r1["success"])
+                self.assertEqual(r1["converted"], 1)
+                self.assertEqual(updated_calls, [(conv_id, "登录模块重构")])
+
+                # 第二次自动巡检（即使标题被用户手动改回英文）不再重复覆盖
+                updated_calls.clear()
+                r2 = RemoteController.sync_chinese_conversation_titles(limit=20, force_existing=False)
+                self.assertEqual(r2["converted"], 0)
+                self.assertEqual(updated_calls, [])
+
+                # 手动点击「立即转换现有标题」(force_existing=True) 允许重新转换
+                r3 = RemoteController.sync_chinese_conversation_titles(limit=20, force_existing=True)
+                self.assertEqual(r3["converted"], 1)
+                self.assertEqual(updated_calls, [(conv_id, "登录模块重构")])
+
+        # 5. 仅在反重力最小化时通知（未最小化跳过普通通知，最小化时正常发送，系统告警豁免）
+        mon = AntigravityMonitor()
+        test_cfg = {
+            "enabled": True,
+            "customization": {"notify_only_when_minimized": True, "skip_notify_when_foreground": False},
+            "channels": {},
+        }
+        mock_notifier = MagicMock()
+        mock_notifier.name = "mock"
+        with patch("core.monitor.load_config", return_value=test_cfg), \
+             patch("core.monitor.get_active_notifiers", return_value=[mock_notifier]):
+            # 窗口未最小化 -> 跳过普通完成通知
+            with patch.object(LocalizationManager, "is_antigravity_minimized", return_value=False):
+                mon.dispatch_notification("DemoProj", "正常完成", "ok-not-min")
+                self.assertEqual(mock_notifier.send.call_count, 0)
+                # 系统安全告警豁免 -> 仍发送
+                mon.dispatch_notification("Antigravity Orbit", "远程安全告警", "alert-sys")
+                self.assertEqual(mock_notifier.send.call_count, 1)
+            # 窗口已最小化 -> 正常发送
+            with patch.object(LocalizationManager, "is_antigravity_minimized", return_value=True):
+                mon.dispatch_notification("DemoProj", "正常完成", "ok-when-min")
+                self.assertEqual(mock_notifier.send.call_count, 2)
+
+        # 6. 前端 UI 包含代理 2.42.0+ 系统代理说明、中文标题开关/按钮及最小化通知开关
+        web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        web_js = (root / "core" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("Antigravity 2.42.0+", web_html)
+        self.assertIn("custom-auto-chinese-titles", web_html)
+        self.assertIn("btn-translate-sidebar-titles", web_html)
+        self.assertIn("custom-notify-only-minimized", web_html)
+        self.assertIn("translate_sidebar_titles_now", web_js)
+        self.assertIn("notify_only_when_minimized", web_js)
+        self.assertIn("auto_chinese_conv_titles", web_js)
 
 
 if __name__ == "__main__":

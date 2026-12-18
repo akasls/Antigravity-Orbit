@@ -847,6 +847,7 @@ function renderConfigForm() {
   setCheckbox('custom-opt-telemetry', Boolean(custom.opt_telemetry || custom.disable_telemetry));
   setCheckbox('custom-disable-auto-update', custom.disable_auto_update !== false);
   setSelect('custom-lang', custom.language || 'zh-CN');
+  setCheckbox('custom-auto-chinese-titles', Boolean(custom.auto_chinese_conv_titles));
   setCheckbox('custom-quota-badge', Boolean(custom.show_quota_badge));
   setCheckbox('custom-clean-ui', Boolean(custom.clean_ui || custom.hide_ide_buttons));
   setCheckbox('custom-clean-sidebar', custom.clean_sidebar_and_menu !== false);
@@ -867,6 +868,7 @@ function renderConfigForm() {
   setInput('custom-max-retries', custom.max_retry_count || cfg.max_retry_count || 3);
   setCheckbox('custom-notify-quota', Boolean(cfg.notify_on_quota_exhausted || custom.notify_on_quota_exhausted));
   setCheckbox('custom-skip-notify-foreground', Boolean(custom.skip_notify_when_foreground));
+  setCheckbox('custom-notify-only-minimized', Boolean(custom.notify_only_when_minimized));
   setCheckbox('custom-notify-hide-content', Boolean(custom.notify_hide_content));
   setInput('custom-notify-max-chars', custom.notify_max_summary_chars !== undefined ? custom.notify_max_summary_chars : 300);
   const rowMaxChars = document.getElementById('row-notify-max-chars');
@@ -1374,6 +1376,12 @@ function gatherCurrentConfig(isExplicitPerf = false) {
     cfg.customization.start_maximized = getCheckbox('custom-start-maximized');
   }
 
+  // 侧边栏对话标题自动中文化开关（实时生效，不依赖性能页重启保存）
+  const autoZhTitleEl = document.getElementById('custom-auto-chinese-titles');
+  if (autoZhTitleEl) {
+    cfg.customization.auto_chinese_conv_titles = autoZhTitleEl.checked;
+  }
+
   // Skills 裁剪开关
   const pruneEl = document.getElementById('custom-prune-skills');
   if (pruneEl) {
@@ -1408,6 +1416,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
       cfg.notify_on_quota_exhausted = notifyQuota;
       cfg.customization.notify_on_quota_exhausted = notifyQuota;
       cfg.customization.skip_notify_when_foreground = getCheckbox('custom-skip-notify-foreground');
+      cfg.customization.notify_only_when_minimized = getCheckbox('custom-notify-only-minimized');
       cfg.customization.notify_hide_content = getCheckbox('custom-notify-hide-content');
       const rawMaxChars = parseInt(getInput('custom-notify-max-chars'));
       cfg.customization.notify_max_summary_chars = isNaN(rawMaxChars) ? 300 : Math.max(0, rawMaxChars);
@@ -1550,9 +1559,9 @@ function setupEvents() {
   eventsBound = true;
   // 1. 仅对代理服务、自愈推送、系统设置、Skills裁剪等项绑定实时自动保存 (性能汉化页面明确不实时生效！)
   const autoSaveChecks = [
-    'custom-prune-skills',
+    'custom-prune-skills', 'custom-auto-chinese-titles',
     'custom-proxy-enabled', 'custom-proxy-type',
-    'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground', 'custom-notify-hide-content',
+    'custom-auto-retry', 'custom-notify-quota', 'custom-skip-notify-foreground', 'custom-notify-only-minimized', 'custom-notify-hide-content',
     'custom-auto-switch-quota', 'custom-auto-switch-threshold',
     'tg-enabled', 'tg-commands-enabled', 'feishu-enabled', 'wecom-enabled', 'bark-enabled', 'dingtalk-enabled', 'webhook-enabled',
     'custom-close-tray', 'custom-orbit-auto-update', 'custom-quota-refresh-active', 'custom-quota-refresh-idle',
@@ -1598,6 +1607,29 @@ function setupEvents() {
       el.addEventListener('input', () => triggerAutoSave(600));
     }
   });
+
+  const btnTranslateTitles = document.getElementById('btn-translate-sidebar-titles');
+  if (btnTranslateTitles) {
+    btnTranslateTitles.addEventListener('click', async () => {
+      if (btnTranslateTitles.disabled) return;
+      const origText = btnTranslateTitles.textContent;
+      btnTranslateTitles.disabled = true;
+      btnTranslateTitles.textContent = '转换中...';
+      try {
+        const res = await window.pywebview.api.translate_sidebar_titles_now();
+        if (res && res.success) {
+          showToast(res.message || '侧边栏标题转换完成', 'success');
+        } else {
+          showToast((res && res.message) || '转换失败，请确认 Antigravity 客户端正在运行', 'error');
+        }
+      } catch (e) {
+        showToast('转换标题异常: ' + e, 'error');
+      } finally {
+        btnTranslateTitles.disabled = false;
+        btnTranslateTitles.textContent = origText;
+      }
+    });
+  }
 
   // 2. 性能汉化页面专属操作按钮 (初始化、还原、保存并重启)
   const btnPerfSaveRestart = document.getElementById('btn-perf-save-restart');

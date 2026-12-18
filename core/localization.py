@@ -1208,12 +1208,42 @@ class LocalizationManager:
         except Exception:
             return None
 
-    @staticmethod
-    def _filter_hub_cdp_targets(targets: list) -> list:
-        """从 CDP 目标中筛出真正的 Antigravity Hub 页面，排除 2.42+ curtainView/catcherView (data:) 及 Orbit 自身 iframe"""
+    @classmethod
+    def _get_known_active_ls_ports(cls) -> set:
+        """快速获取当前活跃 language_server 监听端口集合（用于 CDP 目标精准匹配，避免命中内置浏览器 localhost 页面）"""
+        ports = set()
+        try:
+            rt = cls._read_orbit_ls_runtime_state()
+            if rt and rt.get("port"):
+                ports.add(int(rt["port"]))
+        except Exception:
+            pass
+        try:
+            import psutil
+            alive_ls_pids = {
+                int(p.info["pid"])
+                for p in psutil.process_iter(["pid", "name"])
+                if "language_server" in (p.info.get("name") or "").lower()
+            }
+            if alive_ls_pids:
+                for pid_val, info in cls._read_daemon_hub_states().items():
+                    if pid_val in alive_ls_pids:
+                        if int(info.get("http_port") or 0) > 0:
+                            ports.add(int(info["http_port"]))
+                        if int(info.get("https_port") or 0) > 0:
+                            ports.add(int(info["https_port"]))
+        except Exception:
+            pass
+        return ports
+
+    @classmethod
+    def _filter_hub_cdp_targets(cls, targets: list) -> list:
+        """从 CDP 目标中筛出真正的 Antigravity Hub 页面，排除 2.42+ curtainView/catcherView (data:)、Orbit iframe 及内置浏览器标签页"""
         if not isinstance(targets, list):
             return []
-        hub_primary = []
+        ls_ports = cls._get_known_active_ls_ports()
+        hub_exact = []
+        hub_loopback = []
         hub_secondary = []
         for t in targets:
             if not isinstance(t, dict):
@@ -1231,11 +1261,34 @@ class LocalizationManager:
                 or "127.0.0.1:49222" in ul
             ):
                 continue
-            if ul.startswith("http://127.0.0.1:") or ul.startswith("https://127.0.0.1:") or ul.startswith("http://localhost:") or ul.startswith("https://localhost:"):
-                hub_primary.append(t)
+            is_exact_ls = False
+            if ls_ports:
+                for lp in ls_ports:
+                    if ul.startswith(f"http://127.0.0.1:{lp}/") or ul.startswith(f"https://127.0.0.1:{lp}/") or ul in (f"http://127.0.0.1:{lp}", f"https://127.0.0.1:{lp}"):
+                        is_exact_ls = True
+                        break
+            if is_exact_ls:
+                hub_exact.append(t)
+            elif ul.startswith("http://127.0.0.1:") or ul.startswith("https://127.0.0.1:"):
+                # 优先将路径为 /c/ 或标题含 Antigravity 的回环页排在前列，避免误命中内置浏览器开的 localhost:5173 等开发页
+                title_l = str(t.get("title") or "").lower()
+                if "/c/" in ul or "antigravity" in title_l:
+                    hub_loopback.insert(0, t)
+                else:
+                    hub_loopback.append(t)
+            elif ul.startswith("http://localhost:") or ul.startswith("https://localhost:"):
+                title_l = str(t.get("title") or "").lower()
+                if "/c/" in ul or "antigravity" in title_l:
+                    hub_loopback.append(t)
+                else:
+                    hub_secondary.append(t)
             else:
                 hub_secondary.append(t)
-        return hub_primary + hub_secondary
+        if hub_exact:
+            return hub_exact
+        if hub_loopback:
+            return hub_loopback
+        return hub_secondary
 
     @classmethod
     def _get_cdp_targets(cls) -> list:
@@ -1339,7 +1392,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.7.7"
+    ORBIT_RUNTIME_VERSION = "3.7.8"
 
     _auto_heal_lock = None
 
@@ -1684,6 +1737,56 @@ class LocalizationManager:
                 buf = ctypes.create_unicode_buffer(256)
                 user32.GetWindowTextW(hwnd, buf, 256)
                 return "antigravity" in (buf.value or "").lower()
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def is_antigravity_minimized(cls) -> bool:
+        """
+        检测 Antigravity 客户端主窗口是否已最小化（或隐藏至托盘/未显示）。
+        若存在任意可见且未最小化的 Antigravity 主窗口，返回 False；否则返回 True。
+        """
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                import psutil
+
+                ag_pids = {
+                    int(p.info["pid"])
+                    for p in psutil.process_iter(["pid", "name"])
+                    if (p.info.get("name") or "").lower() == "antigravity.exe"
+                }
+                if not ag_pids:
+                    return True
+
+                user32 = ctypes.windll.user32
+                has_unminimized_visible = False
+
+                @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+                def _enum_cb(hwnd, _lparam):
+                    nonlocal has_unminimized_visible
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    pid = ctypes.c_ulong(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if int(pid.value) not in ag_pids:
+                        return True
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                    cls_name = cls_buf.value or ""
+                    # 仅检查真实的 Electron 主窗口 (Chrome_WidgetWin_1) 或带标题的顶层窗口，排除隐藏工具/IME 窗口
+                    title_len = user32.GetWindowTextLengthW(hwnd)
+                    if cls_name != "Chrome_WidgetWin_1" and title_len <= 0:
+                        return True
+                    if not user32.IsIconic(hwnd):
+                        has_unminimized_visible = True
+                        return False
+                    return True
+
+                user32.EnumWindows(_enum_cb, 0)
+                return not has_unminimized_visible
         except Exception:
             pass
         return False

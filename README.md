@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.7-10B981?style=for-the-badge" alt="Version v3.7.7" />
+  <img src="https://img.shields.io/badge/Version-v3.7.8-10B981?style=for-the-badge" alt="Version v3.7.8" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -199,6 +199,18 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.8 (2026-12-19) — Antigravity 2.42.0 顶栏设置修复、斜杠指令菜单汉化、中文标题生成与最小化免打扰
+- 🛠️ **Antigravity 2.42.0 左上角「设置」与前端全面兼容修复**：
+  - 适配 2.42.0 移除 `[data-testid="title-menu-bar"]` 并引入 `[data-testid="app-logo-menu-trigger"]` 的新顶栏结构，将左上角「设置」按钮精准挂载至 Antigravity Logo 右侧并引入 `orbit-top-settings-mounted` 防护守卫（仅挂载成功后才隐藏左下角原设置入口）；
+  - 精简侧栏 CSS 严格排除设置弹窗侧栏 `[data-testid="settings-sidebar"]` 与概览哨兵 `overview-panel-settled-sentinel`，同时适配小窗概览浮层 `role="dialog"` 与 CDP 活跃 `language_server` 端口精准过滤（避免误命中内置浏览器 `localhost` 标签页）。
+- 🌐 **`/` 斜杠指令菜单深度简繁双语汉化**：
+  - 新增 `v242_slash_commands.json`（简繁双语），完整汉化 2.42.0 输入 `/` 弹出的全部系统指令（`/goal`、`/compact`、`/schedule`、`/browser`、`/plan`、`/grill-me`、`/teamwork`、`/learn`、`/boost`、`/btw`、`/feedback`）与内置技能说明及新 UI 文案，并放行对话视图内 `listbox`/`option` 弹层翻译。
+- ✍️ **侧边栏对话标题自动生成中文（实时生效）**：
+  - 新增「**侧边栏对话标题自动生成中文**」实时开关与「**立即转换现有标题**」一键按钮，零模型额度消耗自动将英文侧边栏对话标题转为简洁中文（支持 Orbit HTTP/SOCKS5 代理、离线自动从首条中文用户消息提炼，持久化状态绝不覆盖手动改名）。
+- 🔔 **新增「仅在反重力最小化时通知」免打扰选项 & 代理原生支持说明**：
+  - 在「任务重试/通知」新增「**仅在反重力最小化时通知**」开关（只要反重力窗口在桌面可见未最小化即跳过普通任务通知）；
+  - 在「代理服务」页新增 2.42.0+ 原生读取系统代理（`Internet Settings`）说明，明确系统代理 / TUN 模式下无需重复开启专属代理。
 
 ### v3.7.7 (2026-12-19) — Antigravity 2.42.0 深度架构兼容升级
 - 🔌 **Antigravity 2.42.0 纯 HTTP Language Server 与 `daemon/hub_*.json` 原生探测适配**：

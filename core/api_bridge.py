@@ -1217,6 +1217,20 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "message": f"保存配置失败: {e}"}
 
+    def translate_sidebar_titles_now(self) -> dict:
+        """立即将侧边栏中现有英文对话标题批量转为中文"""
+        try:
+            cfg = load_config()
+            lang = str(cfg.get("customization", {}).get("language") or "zh-CN")
+            from core.remote_control import RemoteController
+            return RemoteController.sync_chinese_conversation_titles(
+                limit=40,
+                force_existing=True,
+                traditional=(lang == "zh-TW"),
+            )
+        except Exception as e:
+            return {"success": False, "converted": 0, "message": f"转换标题失败: {e}"}
+
     def refresh_account_quota(self, account_id: str) -> dict:
         """刷新指定账号额度"""
         try:

@@ -646,6 +646,11 @@ class RemoteController:
     _transcript_cache_lock = threading.Lock()
     _transcript_cache: Dict[str, Dict[str, Any]] = {}
     _TRANSCRIPT_CACHE_MAX = 16
+    _title_state_lock = threading.Lock()
+    _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+    _TITLE_PLACEHOLDER_SET = {
+        "new conversation", "untitled conversation", "untitled", "new chat", "conversation",
+    }
 
     @staticmethod
     def _get_antigravity_app_storage_path() -> Optional[Path]:
@@ -2033,19 +2038,10 @@ class RemoteController:
             with opener.open(f"http://127.0.0.1:{cdp_port}/json", timeout=2.0) as resp:
                 targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
-            # 优先选择可见的主应用页面 (排除 2.42+ curtainView/catcherView 的 data: 页面、devtools 与 Orbit 嵌入 iframe)
-            for t in targets:
-                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                    url = str(t.get("url") or "").strip().lower()
-                    if (
-                        url
-                        and not url.startswith("data:")
-                        and not url.startswith("about:")
-                        and "devtools://" not in url
-                        and "chrome-extension://" not in url
-                        and "127.0.0.1:49222" not in url
-                    ):
-                        return t["webSocketDebuggerUrl"]
+            from core.localization import LocalizationManager
+            hub_targets = LocalizationManager._filter_hub_cdp_targets(targets)
+            if hub_targets:
+                return hub_targets[0]["webSocketDebuggerUrl"]
             for t in targets:
                 url = str(t.get("url") or "").strip().lower()
                 if t.get("webSocketDebuggerUrl") and not url.startswith("data:") and not url.startswith("about:"):
@@ -2629,6 +2625,209 @@ class RemoteController:
                 return {"success": True, "message": "已恢复归档对话"}
             return {"success": True, "message": "对话已更新"}
         return {"success": False, "message": "更新对话失败：未能连接到本机 Antigravity 服务"}
+
+    @staticmethod
+    def _get_chinese_title_state_file() -> Path:
+        return get_canonical_config_file().parent / "chinese_titles_state.json"
+
+    @classmethod
+    def _load_chinese_title_state(cls) -> Dict[str, Dict[str, Any]]:
+        fp = cls._get_chinese_title_state_file()
+        try:
+            if fp.exists():
+                data = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    @classmethod
+    def _save_chinese_title_state(cls, state: Dict[str, Dict[str, Any]]) -> None:
+        fp = cls._get_chinese_title_state_file()
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            # 最多保留最近 400 条记录，防止状态文件无限增长
+            if len(state) > 400:
+                items = sorted(state.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0), reverse=True)[:400]
+                state = dict(items)
+            tmp = fp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(fp))
+        except Exception:
+            pass
+
+    @classmethod
+    def _is_english_sidebar_title(cls, title: str) -> bool:
+        t = str(title or "").strip()
+        if not t or len(t) < 2:
+            return False
+        if t.lower() in cls._TITLE_PLACEHOLDER_SET:
+            return False
+        if cls._CJK_RE.search(t):
+            return False
+        return bool(re.search(r"[A-Za-z]{2,}", t))
+
+    @classmethod
+    def _extract_chinese_title_from_transcript(cls, conv_id: str) -> str:
+        """离线兜底：从会话首条含中文的用户消息中提炼简洁中文标题"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return ""
+        t_path = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not t_path.exists():
+            return ""
+        try:
+            with open(t_path, "r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f):
+                    if idx >= 40:
+                        break
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("source") != "user":
+                        continue
+                    txt = str(obj.get("content") or obj.get("text") or "").strip()
+                    if not txt or not cls._CJK_RE.search(txt):
+                        continue
+                    # 剥离斜杠指令、附件区块、URL、Markdown 标记与多余空白
+                    txt = re.split(r"\[附件文件\]|\n\n", txt)[0]
+                    txt = re.sub(r"https?://\S+", "", txt)
+                    txt = re.sub(r"(?:^|\s)/[a-zA-Z0-9_-]+\b", " ", txt)
+                    txt = re.sub(r"[#*`>_\[\](){}]", " ", txt)
+                    txt = re.sub(r"\s+", " ", txt).strip(" ，。！？：；、,.:;!?-\"'\n\r\t")
+                    # 去掉常见寒暄前缀
+                    txt = re.sub(r"^(?:请帮我|帮我|麻烦帮我|请|我想让你|我想|能不能帮我|可以帮我)", "", txt).strip(" ，。！？：；、")
+                    if txt and cls._CJK_RE.search(txt):
+                        first_clause = re.split(r"[。！？\n]", txt)[0].strip()
+                        cand = first_clause if len(first_clause) >= 4 else txt
+                        return cand[:24].rstrip(" ，、：；-")
+        except Exception:
+            pass
+        return ""
+
+    @classmethod
+    def translate_title_to_chinese(cls, raw_title: str, conv_id: str = "", traditional: bool = False) -> str:
+        """将英文对话标题生成为简洁自然的中文标题（零配额消耗：优先免密翻译接口，离线自动回退首条中文用户消息提炼）"""
+        src = str(raw_title or "").strip()
+        if not cls._is_english_sidebar_title(src):
+            return ""
+
+        tl = "zh-TW" if traditional else "zh-CN"
+        zh_title = ""
+
+        # 1. 优先通过免费翻译接口将官方英文摘要标题精准转为简洁中文（零模型配额消耗，自动遵循 Orbit HTTP/SOCKS5 代理或系统代理）
+        try:
+            q = urllib.parse.quote(src)
+            url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={q}"
+            raw = ""
+            p_url = ""
+            p_type = ""
+            try:
+                cfg = load_config()
+                custom = cfg.get("customization", {})
+                if custom.get("proxy_enabled"):
+                    p_type = str(custom.get("proxy_type") or "socks5").strip().lower()
+                    p_host = str(custom.get("proxy_host") or "127.0.0.1").strip()
+                    p_port = int(custom.get("proxy_port") or 10808)
+                    if p_host and p_port > 0:
+                        if p_type in ("socks5", "socks5h", "socks"):
+                            p_url = f"socks5h://{p_host}:{p_port}"
+                        elif p_type in ("http", "https"):
+                            p_url = f"{p_type}://{p_host}:{p_port}"
+            except Exception:
+                p_url = ""
+
+            if p_url and p_url.startswith("socks"):
+                try:
+                    import requests as _req
+                    r = _req.get(url, headers={"User-Agent": "Mozilla/5.0"}, proxies={"http": p_url, "https": p_url}, timeout=3.5)
+                    if r.status_code == 200:
+                        raw = r.text
+                except Exception:
+                    raw = ""
+
+            if not raw:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+                if p_url and p_url.startswith(("http://", "https://")):
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": p_url, "https": p_url}))
+                    resp_ctx = opener.open(req, timeout=3.5)
+                else:
+                    resp_ctx = urllib.request.urlopen(req, timeout=3.5)
+                with resp_ctx as resp:
+                    raw = resp.read().decode("utf-8", errors="ignore")
+
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], list):
+                    segs = [str(seg[0]) for seg in parsed[0] if isinstance(seg, list) and seg and seg[0]]
+                    cand = "".join(segs).strip()
+                    cand = re.sub(r"\s+", " ", cand).strip(" \"'“”‘’。！!.?;；，,")
+                    if cand and cls._CJK_RE.search(cand):
+                        zh_title = cand[:28].rstrip(" ，、：；-")
+        except Exception:
+            zh_title = ""
+
+        # 2. 离线兜底：从该对话首条中文用户消息提炼简洁标题
+        if not zh_title and conv_id:
+            zh_title = cls._extract_chinese_title_from_transcript(conv_id)
+
+        return zh_title
+
+    @classmethod
+    def sync_chinese_conversation_titles(
+        cls,
+        limit: int = 30,
+        force_existing: bool = False,
+        traditional: bool = False,
+    ) -> Dict[str, Any]:
+        """扫描侧边栏英文对话标题并自动更新为中文标题（force_existing=False 时不重复覆盖手动改名会话）"""
+        with cls._title_state_lock:
+            convs = cls.list_conversations(limit=max(10, min(60, int(limit))), only_archived=False)
+            if not convs:
+                return {"success": True, "converted": 0, "skipped": 0, "items": [], "message": "当前暂无需要转换的对话标题"}
+
+            state = cls._load_chinese_title_state()
+            converted_items: List[Dict[str, str]] = []
+            skipped = 0
+            dirty = False
+
+            for c in convs:
+                cid = str(c.get("id") or "").strip()
+                raw_title = str(c.get("title") or "").strip()
+                if not cid or not cls._is_english_sidebar_title(raw_title):
+                    skipped += 1
+                    continue
+
+                prev = state.get(cid)
+                if not force_existing and isinstance(prev, dict):
+                    # 若该会话已被处理过（无论原英文相同还是用户后续手动改回英文），自动巡检阶段不再反复覆盖
+                    skipped += 1
+                    continue
+
+                zh_title = cls.translate_title_to_chinese(raw_title, conv_id=cid, traditional=traditional)
+                if not zh_title or zh_title == raw_title:
+                    skipped += 1
+                    continue
+
+                upd = cls.update_conversation(cid, title=zh_title)
+                if upd.get("success"):
+                    state[cid] = {"src": raw_title, "zh": zh_title, "ts": time.time()}
+                    dirty = True
+                    converted_items.append({"id": cid, "from": raw_title, "to": zh_title})
+                else:
+                    skipped += 1
+
+            if dirty:
+                cls._save_chinese_title_state(state)
+
+            cnt = len(converted_items)
+            msg = f"已将 {cnt} 个英文对话标题转为中文" if cnt > 0 else "所有侧边栏对话标题均已是中文或无需转换"
+            return {"success": True, "converted": cnt, "skipped": skipped, "items": converted_items, "message": msg}
 
     @classmethod
     def delete_conversation(cls, conv_id: str) -> Dict[str, Any]:

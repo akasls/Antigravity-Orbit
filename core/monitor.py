@@ -903,8 +903,18 @@ class AntigravityMonitor:
             except Exception:
                 pass
 
-        # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过普通对话类推送（系统安全/账号预警/远程地址变更豁免）
+        # 若开启“仅在反重力最小化时通知”且当前 Antigravity 处于桌面可见（未最小化）状态，则免打扰跳过推送
         custom_cfg = self.config.get("customization", {})
+        if (not is_system_notice) and custom_cfg.get("notify_only_when_minimized", False):
+            try:
+                from core.localization import LocalizationManager
+                if not LocalizationManager.is_antigravity_minimized():
+                    Logger.log(f"反重力窗口当前未最小化，已免打扰跳过推送 (工程={proj_display}, 状态={status})", echo=False)
+                    return
+            except Exception:
+                pass
+
+        # 若开启“反重力在前台时免打扰”且当前 Antigravity 处于活动前台窗口，则跳过普通对话类推送（系统安全/账号预警/远程地址变更豁免）
         if (not is_system_notice) and custom_cfg.get("skip_notify_when_foreground", False):
             try:
                 from core.localization import LocalizationManager
@@ -1544,6 +1554,23 @@ class AntigravityMonitor:
                             cnt_rm, _ = StorageManager.cleanup_expired_remote_uploads(max_age_days=7.0)
                             if cnt_rm > 0:
                                 Logger.log(f"[Storage] 已自动清理 {cnt_rm} 个过期远程上传附件", echo=False)
+                        except Exception:
+                            pass
+
+                    # 1d. 侧边栏英文对话标题自动生成中文（每 12 秒轻量化巡检，实时生效）
+                    custom_title_cfg = self.config.get("customization", {})
+                    if custom_title_cfg.get("auto_chinese_conv_titles", False) and (now_ts - getattr(self, "_last_zh_title_sync_ts", 0) >= 12.0):
+                        self._last_zh_title_sync_ts = now_ts
+                        try:
+                            from core.remote_control import RemoteController
+                            lang_pref = str(custom_title_cfg.get("language") or "zh-CN")
+                            t_res = RemoteController.sync_chinese_conversation_titles(
+                                limit=25,
+                                force_existing=False,
+                                traditional=(lang_pref == "zh-TW"),
+                            )
+                            if t_res.get("converted", 0) > 0:
+                                Logger.log(f"【中文标题】{t_res.get('message')}", echo=False)
                         except Exception:
                             pass
 
