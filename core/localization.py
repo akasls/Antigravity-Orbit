@@ -252,6 +252,27 @@ class LocalizationManager:
         return False, f"替换 app.asar 失败: {last_err}"
 
     @classmethod
+    def commit_staged_asar_if_idle(cls, install_dir: Optional[str] = None) -> Tuple[bool, str]:
+        """快速检测是否存在暂存补丁包 app.asar.new；仅在存在且客户端已退出时毫秒级原子替换（无暂存包时零子进程开销）"""
+        try:
+            target_dir = cls._fallback_detect_dir(install_dir)
+            if not target_dir:
+                return False, ""
+            res_dir = Path(target_dir) / "resources"
+            if not res_dir.exists():
+                res_dir = Path(target_dir) / "Contents" / "Resources"
+            if not res_dir.exists():
+                res_dir = Path(target_dir)
+            staged = res_dir / "app.asar.new"
+            if not staged.exists():
+                return False, ""
+            if cls.is_running():
+                return False, ""
+            return cls.commit_staged_asar(str(target_dir))
+        except Exception:
+            return False, ""
+
+    @classmethod
     def restore(
         cls,
         install_dir: Optional[str] = None,
@@ -615,9 +636,44 @@ class LocalizationManager:
             pass
         return None
 
+    @staticmethod
+    def _read_daemon_hub_states() -> Dict[int, Dict[str, Any]]:
+        """读取 Antigravity 原生守护注册文件 (~/.gemini/antigravity/daemon/hub_*.json)，兼容 2.42.0+ 纯 HTTP 端口与环境变量 CSRF"""
+        result: Dict[int, Dict[str, Any]] = {}
+        try:
+            daemon_dir = Path.home() / ".gemini" / "antigravity" / "daemon"
+            if not daemon_dir.exists() or not daemon_dir.is_dir():
+                return result
+            hub_files = sorted(
+                daemon_dir.glob("hub_*.json"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                reverse=True,
+            )
+            for hf in hub_files[:30]:
+                try:
+                    data = json.loads(hf.read_text(encoding="utf-8", errors="ignore"))
+                    if not isinstance(data, dict):
+                        continue
+                    pid_val = int(data.get("pid") or 0)
+                    csrf_val = str(data.get("csrfToken") or "").strip()
+                    if pid_val <= 0 or not csrf_val or pid_val in result:
+                        continue
+                    result[pid_val] = {
+                        "pid": pid_val,
+                        "csrf": csrf_val,
+                        "http_port": int(data.get("httpPort") or 0),
+                        "https_port": int(data.get("httpsPort") or 0),
+                        "ls_version": str(data.get("lsVersion") or ""),
+                    }
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return result
+
     @classmethod
     def get_live_language_server_info(cls) -> Optional[Dict[str, Any]]:
-        """获取正在运行的 language_server.exe 的 PID、路径、HTTPS 端口与 CSRF Token (兼容 2.x 与 2.36+)"""
+        """获取正在运行的 language_server.exe 的 PID、路径、端口、协议(http/https)与 CSRF Token (兼容 2.x / 2.36+ / 2.42+)"""
         if sys.platform != "win32":
             return None
         try:
@@ -625,6 +681,7 @@ class LocalizationManager:
             import urllib.request
             import psutil
 
+            daemon_states = cls._read_daemon_hub_states()
             ls_candidates = []
             for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
                 name = (p.info.get("name") or "").lower()
@@ -633,6 +690,7 @@ class LocalizationManager:
                     exe = p.info.get("exe")
                     cmd = p.info.get("cmdline") or []
                     csrf = None
+                    preferred_endpoints = []
                     # 1. 旧版 2.x：从命令行参数 --csrf_token 提取
                     for i, arg in enumerate(cmd):
                         if arg == "--csrf_token" and i + 1 < len(cmd):
@@ -648,24 +706,42 @@ class LocalizationManager:
                             csrf = env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN") or None
                         except Exception:
                             pass
-                    ls_candidates.append({"pid": pid, "exe": exe, "csrf": csrf, "preferred_port": None})
+                    # 3. Antigravity 2.36+ / 2.42+ 原生 daemon/hub_*.json 注册表（支持纯 HTTP 端口且免补丁生效）
+                    ds = daemon_states.get(int(pid))
+                    if ds:
+                        if not csrf and ds.get("csrf"):
+                            csrf = ds["csrf"]
+                        if ds.get("https_port", 0) > 0:
+                            preferred_endpoints.append(("https", int(ds["https_port"])))
+                        if ds.get("http_port", 0) > 0:
+                            preferred_endpoints.append(("http", int(ds["http_port"])))
+                    ls_candidates.append({
+                        "pid": pid,
+                        "exe": exe,
+                        "csrf": csrf,
+                        "preferred_endpoints": preferred_endpoints,
+                    })
 
             if not ls_candidates:
                 return None
 
-            # 3. 新版 2.36+：结合 Orbit 运行时桥接状态 (.ls_runtime.json) 精准匹配对应 language_server.exe
+            # 4. 结合 Orbit 运行时桥接状态 (.ls_runtime.json) 精准匹配对应 language_server.exe
             rt = cls._read_orbit_ls_runtime_state()
             if rt and rt.get("csrf"):
                 rt_pid = rt.get("pid")
                 rt_port = int(rt["port"]) if rt.get("port") else None
-                # 优先将 PID 匹配的进程排到最前
+                rt_scheme = str(rt.get("scheme") or "").strip().lower()
                 if rt_pid:
                     ls_candidates.sort(key=lambda c: 0 if int(c["pid"]) == int(rt_pid) else 1)
                 for c in ls_candidates:
                     if not c["csrf"]:
                         c["csrf"] = rt.get("csrf")
                     if rt_port and (not rt_pid or int(c["pid"]) == int(rt_pid)):
-                        c["preferred_port"] = rt_port
+                        rt_schemes = (rt_scheme,) if rt_scheme in ("http", "https") else ("https", "http")
+                        for sc in rt_schemes:
+                            ep = (sc, rt_port)
+                            if ep not in c["preferred_endpoints"]:
+                                c["preferred_endpoints"].append(ep)
 
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
@@ -684,18 +760,25 @@ class LocalizationManager:
                 ls_csrf = cand["csrf"]
                 if not ls_csrf:
                     continue
-                candidate_ports = []
-                if cand["preferred_port"]:
-                    candidate_ports.append(cand["preferred_port"])
+                endpoints = list(cand["preferred_endpoints"])
                 for conn in all_conns:
-                    if conn.pid == ls_pid and conn.laddr.port not in candidate_ports:
-                        candidate_ports.append(conn.laddr.port)
+                    if conn.pid == ls_pid:
+                        for sc in ("https", "http"):
+                            ep = (sc, int(conn.laddr.port))
+                            if ep not in endpoints:
+                                endpoints.append(ep)
 
-                for port in candidate_ports:
+                headers = {
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": ls_csrf,
+                    "x-codeium-csrf-token": ls_csrf,
+                }
+                for scheme, port in endpoints:
                     req = urllib.request.Request(
-                        f"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                        f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
                         data=b"{}",
-                        headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
+                        headers=headers,
                         method="POST",
                     )
                     try:
@@ -706,6 +789,7 @@ class LocalizationManager:
                                     "pid": ls_pid,
                                     "exe": Path(ls_exe) if ls_exe else None,
                                     "port": port,
+                                    "scheme": scheme,
                                     "csrf": ls_csrf,
                                     "user_status": body["userStatus"],
                                 }
@@ -908,7 +992,7 @@ class LocalizationManager:
         if not text:
             return False
         try:
-            targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
             if not targets:
                 return False
             msg_json = json.dumps(text, ensure_ascii=False)
@@ -1088,14 +1172,42 @@ class LocalizationManager:
             })()
             """
             synced_email = None
-            for t in targets:
-                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                    res = cls._cdp_eval_js(t["webSocketDebuggerUrl"], js_sync, timeout=4.0)
-                    if res:
-                        synced_email = res
+            for t in cls._filter_hub_cdp_targets(targets):
+                res = cls._cdp_eval_js(t["webSocketDebuggerUrl"], js_sync, timeout=4.0)
+                if res:
+                    synced_email = res
             return synced_email
         except Exception:
             return None
+
+    @staticmethod
+    def _filter_hub_cdp_targets(targets: list) -> list:
+        """从 CDP 目标中筛出真正的 Antigravity Hub 页面，排除 2.42+ curtainView/catcherView (data:) 及 Orbit 自身 iframe"""
+        if not isinstance(targets, list):
+            return []
+        hub_primary = []
+        hub_secondary = []
+        for t in targets:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") != "page" or not t.get("webSocketDebuggerUrl"):
+                continue
+            url = str(t.get("url") or "").strip()
+            ul = url.lower()
+            if (
+                not ul
+                or ul.startswith("data:")
+                or ul.startswith("about:")
+                or ul.startswith("devtools://")
+                or ul.startswith("chrome-extension://")
+                or "127.0.0.1:49222" in ul
+            ):
+                continue
+            if ul.startswith("http://127.0.0.1:") or ul.startswith("https://127.0.0.1:") or ul.startswith("http://localhost:") or ul.startswith("https://localhost:"):
+                hub_primary.append(t)
+            else:
+                hub_secondary.append(t)
+        return hub_primary + hub_secondary
 
     @classmethod
     def _get_cdp_targets(cls) -> list:
@@ -1128,8 +1240,7 @@ class LocalizationManager:
     @classmethod
     def is_cdp_alive(cls) -> bool:
         """检测当前运行中的 Antigravity 是否存在活跃的 CDP 渲染窗口连接"""
-        targets = cls._get_cdp_targets()
-        return any(t.get("type") == "page" and t.get("webSocketDebuggerUrl") for t in targets)
+        return bool(cls._filter_hub_cdp_targets(cls._get_cdp_targets()))
 
     @classmethod
     def sync_electron_session_proxy_via_cdp(cls) -> bool:
@@ -1138,7 +1249,7 @@ class LocalizationManager:
         实现秒级零重启代理热生效。
         """
         try:
-            targets = cls._get_cdp_targets()
+            targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
             if not targets:
                 return False
 
@@ -1152,8 +1263,7 @@ class LocalizationManager:
             })()
             """
             for t in targets:
-                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                    cls._cdp_eval_js(t["webSocketDebuggerUrl"], js_proxy, timeout=3.0)
+                cls._cdp_eval_js(t["webSocketDebuggerUrl"], js_proxy, timeout=3.0)
             return True
         except Exception:
             return False
@@ -1166,7 +1276,7 @@ class LocalizationManager:
         直接通过 CDP 向当前运行中的渲染进程注入最新编译的 runtime.js，立刻恢复汉化、极简侧栏、左上角设置与额度胶囊！
         """
         try:
-            targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
             if not targets:
                 return False
 
@@ -1201,7 +1311,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.7.6"
+    ORBIT_RUNTIME_VERSION = "3.7.7"
 
     _auto_heal_lock = None
 
@@ -1267,13 +1377,13 @@ class LocalizationManager:
                 if not cls.is_running():
                     ok, _ = cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
                     repatched_asar = ok
-                elif not staged_asar.exists():
-                    # 反重力运行中时只后台打包暂存，不打断当前任务；等客户端退出或重启时立即替换生效
+                elif (not staged_asar.exists()) or (installed_rt_ver != cls.ORBIT_RUNTIME_VERSION):
+                    # 反重力运行中时只后台打包暂存，不打断当前任务；若暂存版本已过旧也自动重建，等客户端退出或重启时立即替换生效
                     cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
 
             # 若反重力正在运行，检查渲染进程是否已挂载最新 Orbit Runtime，若未挂载或版本落后则立即通过 CDP 热注入
             if cls.is_running():
-                targets = [t for t in cls._get_cdp_targets() if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
                 need_cdp_inject = repatched_asar
                 if not need_cdp_inject and targets:
                     active_flag = cls._cdp_eval_js(
@@ -1321,6 +1431,9 @@ class LocalizationManager:
 
                 ls_pid = ls_info["pid"]
                 ls_port = ls_info["port"]
+                ls_scheme = str(ls_info.get("scheme") or "https").strip().lower()
+                if ls_scheme not in ("http", "https"):
+                    ls_scheme = "https"
                 ls_csrf = ls_info["csrf"]
                 ls_exe = ls_info.get("exe")
                 if not ls_exe or not ls_exe.exists():
@@ -1334,7 +1447,30 @@ class LocalizationManager:
                 if not patch_spec:
                     return False, "未能解析 language_server.exe 符号表偏移"
 
-                # Antigravity 2.38.0+ 内置 (*AuthClient).syncWithStoredToken：直接调用原生 RPC 同步凭据，零内存写入、零杀软误报
+                ls_headers = {
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": ls_csrf,
+                    "x-codeium-csrf-token": ls_csrf,
+                }
+                ls_schemes = ("http", "https") if ls_scheme == "http" else ("https", "http")
+
+                def _call_local_ls(opener_obj, rpc_name: str, req_timeout: float = 5.0) -> Optional[bytes]:
+                    for sc in ls_schemes:
+                        req_obj = urllib.request.Request(
+                            f"{sc}://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/{rpc_name}",
+                            data=b"{}",
+                            headers=ls_headers,
+                            method="POST",
+                        )
+                        try:
+                            with opener_obj.open(req_obj, timeout=req_timeout) as r_obj:
+                                return r_obj.read()
+                        except Exception:
+                            continue
+                    return None
+
+                # Antigravity 2.38.0+ / 2.42.0+ 内置 (*AuthClient).syncWithStoredToken：直接调用原生 RPC 同步凭据，零内存写入、零杀软误报
                 if patch_spec.get("mode") == "native_sync":
                     ctx_n = ssl.create_default_context()
                     ctx_n.check_hostname = False
@@ -1344,33 +1480,18 @@ class LocalizationManager:
                         urllib.request.HTTPSHandler(context=ctx_n),
                     )
                     for rpc_name in ("GetAuthStatus", "HasAuthToken"):
-                        try:
-                            req_n = urllib.request.Request(
-                                f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/{rpc_name}",
-                                data=b"{}",
-                                headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
-                                method="POST",
-                            )
-                            with opener_n.open(req_n, timeout=5.0) as resp_n:
-                                resp_n.read()
-                        except Exception:
-                            pass
-                    req_st = urllib.request.Request(
-                        f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
-                        data=b"{}",
-                        headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
-                        method="POST",
-                    )
+                        _call_local_ls(opener_n, rpc_name, req_timeout=5.0)
                     active_email = ""
                     for _ in range(8):
-                        try:
-                            with opener_n.open(req_st, timeout=2.0) as resp_st:
-                                st_body = json.loads(resp_st.read().decode("utf-8", errors="ignore"))
+                        raw_st = _call_local_ls(opener_n, "GetUserStatus", req_timeout=2.0)
+                        if raw_st:
+                            try:
+                                st_body = json.loads(raw_st.decode("utf-8", errors="ignore"))
                                 active_email = st_body.get("userStatus", {}).get("email", "")
                                 if not expected_email or (active_email and active_email.lower() == expected_email.lower()):
                                     break
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
                         import time
                         time.sleep(0.25)
                     cls.sync_renderer_user_status_via_cdp()
@@ -1443,14 +1564,7 @@ class LocalizationManager:
                         ctx.check_hostname = False
                         ctx.verify_mode = ssl.CERT_NONE
                         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-                        req = urllib.request.Request(
-                            f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/AuthLogout",
-                            data=b"{}",
-                            headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
-                            method="POST",
-                        )
-                        with opener.open(req, timeout=8.0) as resp:
-                            resp.read()
+                        _call_local_ls(opener, "AuthLogout", req_timeout=8.0)
                     finally:
                         # 无论如何立即还原原始指令字节与内存页属性
                         for (addr, orig_b, _), (_, sz, old_prot) in zip(runtime_patches, old_prots):
@@ -1462,28 +1576,22 @@ class LocalizationManager:
                 finally:
                     k32.CloseHandle(h_proc)
 
-                # 验证新账号在 language_server.exe 中已实际生效，并同步前端 UI 状态
+                # 验证新账号在 language_server.exe 中已实际生效，并同步前端 UI 状态 (轮询最多 2 秒等待异步凭据加载)
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-                req_status = urllib.request.Request(
-                    f"https://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
-                    data=b"{}",
-                    headers={"Content-Type": "application/json", "x-codeium-csrf-token": ls_csrf},
-                    method="POST",
-                )
-                # 验证新账号在 language_server.exe 中已实际生效，并同步前端 UI 状态 (轮询最多 2 秒等待异步凭据加载)
                 active_email = ""
                 for _ in range(8):
-                    try:
-                        with opener.open(req_status, timeout=2.0) as resp:
-                            status_body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    raw_status = _call_local_ls(opener, "GetUserStatus", req_timeout=2.0)
+                    if raw_status:
+                        try:
+                            status_body = json.loads(raw_status.decode("utf-8", errors="ignore"))
                             active_email = status_body.get("userStatus", {}).get("email", "")
                             if not expected_email or (active_email and active_email.lower() == expected_email.lower()):
                                 break
-                    except Exception:
-                        pass
+                        except Exception:
+                            pass
                     import time
                     time.sleep(0.25)
 
@@ -1651,7 +1759,7 @@ class LocalizationManager:
                     if cls.is_running():
                         if cls.focus_antigravity():
                             return True, "已唤醒并聚焦 Antigravity 客户端窗口"
-                        elif not cls.is_cdp_alive() and not cls.is_any_task_running():
+                        elif not cls.is_cdp_alive() and not cls.get_live_language_server_info() and not cls.is_any_task_running():
                             # 仅当既无可见窗口、又无存活 CDP 渲染目标且无运行中任务时，才判定为休眠后假死的孤儿僵尸进程
                             # 清理无窗口无响应的僵尸进程 (不加 /T，绝对不误杀后台活跃的语言服务)，释放单实例锁后重新拉起
                             try:

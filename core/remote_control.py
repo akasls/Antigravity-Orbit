@@ -981,7 +981,9 @@ class RemoteController:
                 }
                 attempt_code = 0
                 attempt_err = ""
-                for scheme in ("https", "http"):
+                pref_scheme = str(ls_info.get("scheme") or "").strip().lower()
+                schemes = ("http", "https") if pref_scheme == "http" else ("https", "http")
+                for scheme in schemes:
                     url = f"{scheme}://127.0.0.1:{port}/{service_method}"
                     try:
                         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -2031,14 +2033,22 @@ class RemoteController:
             with opener.open(f"http://127.0.0.1:{cdp_port}/json", timeout=2.0) as resp:
                 targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
-            # 优先选择可见的主应用页面 (非 devtools / 非嵌入 iframe)
+            # 优先选择可见的主应用页面 (排除 2.42+ curtainView/catcherView 的 data: 页面、devtools 与 Orbit 嵌入 iframe)
             for t in targets:
                 if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                    url = str(t.get("url") or "")
-                    if "devtools://" not in url and "127.0.0.1:49222" not in url:
+                    url = str(t.get("url") or "").strip().lower()
+                    if (
+                        url
+                        and not url.startswith("data:")
+                        and not url.startswith("about:")
+                        and "devtools://" not in url
+                        and "chrome-extension://" not in url
+                        and "127.0.0.1:49222" not in url
+                    ):
                         return t["webSocketDebuggerUrl"]
             for t in targets:
-                if t.get("webSocketDebuggerUrl"):
+                url = str(t.get("url") or "").strip().lower()
+                if t.get("webSocketDebuggerUrl") and not url.startswith("data:") and not url.startswith("about:"):
                     return t["webSocketDebuggerUrl"]
         except Exception:
             pass

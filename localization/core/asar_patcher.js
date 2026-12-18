@@ -126,8 +126,8 @@ class AsarPatcher {
                 this._patchMenu();
                 this._patchTray();
                 this._patchLoadingOverlay();
-                this._patchUpdater();
             }
+            this._patchUpdater();
             this._patchPerformanceAndTelemetry();
             this._handleAppUpdateYml();
         } catch (e) {
@@ -159,7 +159,7 @@ class AsarPatcher {
                     localized: true,
                     lang: metaLang,
                     version: detectedVersion,
-                    runtime_version: '3.7.6',
+                    runtime_version: '3.7.7',
                     engine: 'Antigravity-Custom-Localization',
                     updated_at: new Date().toISOString()
                 }, null, 2), 'utf-8');
@@ -182,7 +182,7 @@ class AsarPatcher {
                 localized: true,
                 lang: metaLang,
                 version: detectedVersion,
-                runtime_version: '3.7.6',
+                runtime_version: '3.7.7',
                 engine: 'Antigravity-Custom-Localization',
                 updated_at: new Date().toISOString()
             }, null, 2), 'utf-8');
@@ -281,10 +281,12 @@ class AsarPatcher {
 
         const orbitPreloadBridge = `/* === ORBIT_IPC_PRELOAD_BRIDGE === */
 try {
+    const _isOrbitRemoteWin = typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv.includes('--agy-backend=ssh');
     const _eb = (typeof electron_1 !== 'undefined' && electron_1) ? electron_1 : (typeof require === 'function' ? require('electron') : null);
-    if (_eb && _eb.ipcRenderer && typeof _eb.ipcRenderer.invoke === 'function') {
+    if (!_isOrbitRemoteWin && _eb && _eb.ipcRenderer && typeof _eb.ipcRenderer.invoke === 'function') {
         const _orbitBridgeObj = {
-            ensureDaemon: () => _eb.ipcRenderer.invoke('orbit:ensure-daemon')
+            ensureDaemon: () => _eb.ipcRenderer.invoke('orbit:ensure-daemon'),
+            getLsCsrf: () => _eb.ipcRenderer.invoke('orbit:get-ls-csrf')
         };
         try { globalThis.__orbitPreloadBridge = _orbitBridgeObj; } catch (e) {}
         if (_eb.contextBridge && typeof _eb.contextBridge.exposeInMainWorld === 'function') {
@@ -336,22 +338,30 @@ try {
         console.log('[注入] 正在向 menu.js 注入系统原生菜单汉化...');
         let content = fs.readFileSync(menuPath, 'utf-8');
 
-        // 简繁菜单映射表 (兼容 Antigravity 2.36+ 新增的 WSL 与缩放菜单项)
+        // 简繁菜单映射表 (兼容 Antigravity 2.36+ / 2.42+ 新增的 WSL、页面编辑与缩放菜单项)
         const menuTranslations = this.isTraditional ? {
             'File': '檔案', 'Edit': '編輯', 'View': '檢視', 'Window': '視窗', 'Help': '說明',
             'New Window': '開新視窗', 'Create Project': '建立專案', 'Command Palette': '命令面板',
-            'Docs': '說明文件', 'Check for Updates': '檢查更新', 'Toggle Developer Tools': '切換開發者工具',
+            'Docs': '說明文件', 'Check for Updates': '檢查更新', 'Checking for Updates...': '正在檢查更新...',
+            'Downloading Update...': '正在下載更新...', 'Restart to Update': '重新啟動以更新',
+            'Toggle Developer Tools': '切換開發者工具',
             'Undo': '復原', 'Redo': '重做', 'Cut': '剪下', 'Copy': '複製', 'Paste': '貼上',
+            'Paste and Match Style': '貼上並符合樣式', 'Delete': '刪除', 'Reload': '重新載入', 'Force Reload': '強制重新載入',
             'Select All': '全選', 'Minimize': '最小化', 'Maximize': '最大化', 'Close': '關閉',
+            'Quit': '結束', 'Quit Antigravity': '結束 Antigravity',
             'Zoom': '縮放', 'Reset Zoom': '重設縮放', 'Actual Size': '實際大小', 'Zoom In': '放大', 'Zoom Out': '縮小',
             'Toggle Full Screen': '切換全螢幕', 'Version': '版本',
             'Connect to WSL': '連線至 WSL', 'Reopen Locally': '在本機重新開啟'
         } : {
             'File': '文件', 'Edit': '编辑', 'View': '视图', 'Window': '窗口', 'Help': '帮助',
             'New Window': '新建窗口', 'Create Project': '创建项目', 'Command Palette': '命令面板',
-            'Docs': '文档', 'Check for Updates': '检查更新', 'Toggle Developer Tools': '切换开发者工具',
+            'Docs': '文档', 'Check for Updates': '检查更新', 'Checking for Updates...': '正在检查更新...',
+            'Downloading Update...': '正在下载更新...', 'Restart to Update': '重启以更新',
+            'Toggle Developer Tools': '切换开发者工具',
             'Undo': '撤销', 'Redo': '重做', 'Cut': '剪切', 'Copy': '复制', 'Paste': '粘贴',
+            'Paste and Match Style': '粘贴并匹配样式', 'Delete': '删除', 'Reload': '重新加载', 'Force Reload': '强制重新加载',
             'Select All': '全选', 'Minimize': '最小化', 'Maximize': '最大化', 'Close': '关闭',
+            'Quit': '退出', 'Quit Antigravity': '退出 Antigravity',
             'Zoom': '缩放', 'Reset Zoom': '重置缩放', 'Actual Size': '实际大小', 'Zoom In': '放大', 'Zoom Out': '缩小',
             'Toggle Full Screen': '切换全屏', 'Version': '版本',
             'Connect to WSL': '连接到 WSL', 'Reopen Locally': '在本地重新打开'
@@ -360,6 +370,15 @@ try {
         const patchCode = `
     /* === NATIVE_MENU_I18N === */
     const _menuTrans = ${JSON.stringify(menuTranslations, null, 2)};
+    try {
+        if (typeof updater_1 !== 'undefined' && updater_1 && updater_1.updateActions) {
+            for (const [_enKey, _zhVal] of Object.entries(_menuTrans)) {
+                if (Object.prototype.hasOwnProperty.call(updater_1.updateActions, _enKey) && !Object.prototype.hasOwnProperty.call(updater_1.updateActions, _zhVal)) {
+                    updater_1.updateActions[_zhVal] = updater_1.updateActions[_enKey];
+                }
+            }
+        }
+    } catch (e) {}
     function _translateNativeMenu(items) {
         if (!items || !Array.isArray(items)) return;
         for (const item of items) {
@@ -382,9 +401,18 @@ try {
     _translateNativeMenu(menu.items);
     `;
 
-        const target = "electron_1.Menu.setApplicationMenu(menu);";
+            const target = "electron_1.Menu.setApplicationMenu(menu);";
         if (content.includes(target) && !content.includes('/* === NATIVE_MENU_I18N === */')) {
             content = content.split(target).join(patchCode + "\n    " + target);
+            // 兼容 2.36+ / 2.42+ 异步 addWslConnectMenu：File 已被翻译为「文件/檔案」时仍能正确定位子菜单
+            const fileSubmenuLabel = this.isTraditional ? '檔案' : '文件';
+            const addSubmenuTarget = "const submenuItem = appMenu.items.find((item) => item.label === submenuLabel);";
+            if (content.includes(addSubmenuTarget)) {
+                content = content.replace(
+                    addSubmenuTarget,
+                    `const submenuItem = appMenu.items.find((item) => item.label === submenuLabel || (submenuLabel === 'File' && String(item.label || '').startsWith('${fileSubmenuLabel}')));`
+                );
+            }
             fs.writeFileSync(menuPath, content, 'utf-8');
             console.log('[注入] menu.js 系统菜单注入成功。');
         }
@@ -441,6 +469,56 @@ try {
             : "countItem.label = count > 0 ? `${count} 个智能体运行中` : '无运行中的智能体';";
         content = content.replace(countRegex, replacementCount);
 
+        // 兼容 Antigravity 2.42.0+ 独立提取的 formatRunningAgentsLabel(count)
+        const formatLabelRegex = /function\s+formatRunningAgentsLabel\s*\(\s*count\s*\)\s*\{[\s\S]*?' running'\s*\)\s*;\s*\}/;
+        const formatLabelReplacement = this.isTraditional
+            ? "function formatRunningAgentsLabel(count) {\n    return count > 0 ? `${count} 個智能體執行中` : '無執行中的智能體';\n}"
+            : "function formatRunningAgentsLabel(count) {\n    return count > 0 ? `${count} 个智能体运行中` : '无运行中的智能体';\n}";
+        content = content.replace(formatLabelRegex, formatLabelReplacement);
+
+        // 兼容 Antigravity 2.42.0+ Computer-Use 托盘分区菜单汉化 (setTrayComputerSection)
+        const computerTrayTrans = this.isTraditional ? {
+            'Stop all desktop agents': '停止所有桌面智能體',
+            'Review in Hub': '在 Hub 中檢視',
+            'Deny && Stop': '拒絕並停止',
+            'Stop': '停止',
+            'Needs confirmation': '需要確認',
+            'Needs permission': '需要權限',
+            "You're in control": '由您控制中',
+            'Working': '執行中'
+        } : {
+            'Stop all desktop agents': '停止所有桌面智能体',
+            'Review in Hub': '在 Hub 中查看',
+            'Deny && Stop': '拒绝并停止',
+            'Stop': '停止',
+            'Needs confirmation': '需要确认',
+            'Needs permission': '需要权限',
+            "You're in control": '由您控制中',
+            'Working': '执行中'
+        };
+        const compSecRegex = /function\s+setTrayComputerSection\s*\(\s*section\s*\)\s*\{/;
+        if (compSecRegex.test(content) && !content.includes('/* === TRAY_COMPUTER_I18N === */')) {
+            content = content.replace(compSecRegex, (match) => `${match}
+    /* === TRAY_COMPUTER_I18N === */
+    const _compTrans = ${JSON.stringify(computerTrayTrans)};
+    const _trCompItems = (items) => Array.isArray(items) ? items.map((it) => {
+        if (!it || typeof it !== 'object') return it;
+        const next = { ...it };
+        if (typeof next.label === 'string') {
+            if (_compTrans[next.label]) {
+                next.label = _compTrans[next.label];
+            } else {
+                for (const [_k, _v] of Object.entries(_compTrans)) {
+                    if (next.label.includes(_k)) next.label = next.label.split(_k).join(_v);
+                }
+            }
+        }
+        if (Array.isArray(next.submenu)) next.submenu = _trCompItems(next.submenu);
+        return next;
+    }) : items;
+    section = _trCompItems(section);`);
+        }
+
         fs.writeFileSync(trayPath, content, 'utf-8');
         console.log('[注入] tray.js 托盘菜单注入成功。');
     }
@@ -479,7 +557,7 @@ try {
                 message: '当前已是最新版本，暂无可用更新。',
                 buttons: ['确定'],`;
 
-        if (content.includes(target)) {
+        if (!this.isEnglish && content.includes(target)) {
             content = content.replace(target, replacement);
         }
 
@@ -830,6 +908,11 @@ if (_initProxy.custom && _initProxy.custom.start_maximized) {
 if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('native-window-controls')) {
     electron_1.app.commandLine.appendSwitch('custom-window-controls');
 }
+// 兼容 Antigravity 2.42.0+：默认启用仅限 127.0.0.1 的本地动态 CDP 调试端口，保障 Orbit 免重启热注入、零中断切号前端同步与代理实时生效
+if (!electron_1.app.commandLine.hasSwitch('remote-debugging-port')) {
+    electron_1.app.commandLine.appendSwitch('remote-debugging-port', '0');
+    electron_1.app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+}
 /* === ANTIGRAVITY_DYNAMIC_PROXY_END === */
 `;
             switchLines.push(dynamicProxyHeader);
@@ -882,6 +965,15 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                     `        try {\n` +
                     `            electron_1.app.on('session-created', (sess) => {\n` +
                     `                try {\n` +
+                    `                    // 兼容 Antigravity 2.42+：绝不覆盖 SSH 远程隧道、scriptJail 零出网沙箱、浏览器流或 MCP App 隔离会话的代理\n` +
+                    `                    if (\n` +
+                    `                        (typeof scriptJail_1 !== 'undefined' && typeof scriptJail_1.isScriptJailSession === 'function' && scriptJail_1.isScriptJailSession(sess)) ||\n` +
+                    `                        (typeof remoteWindowSecurity_1 !== 'undefined' && typeof remoteWindowSecurity_1.isRemoteSession === 'function' && remoteWindowSecurity_1.isRemoteSession(sess)) ||\n` +
+                    `                        (typeof captureWindow_1 !== 'undefined' && typeof captureWindow_1.isBrowserStreamSession === 'function' && captureWindow_1.isBrowserStreamSession(sess)) ||\n` +
+                    `                        (typeof mcpAppViews_1 !== 'undefined' && typeof mcpAppViews_1.isMcpAppViewSession === 'function' && mcpAppViews_1.isMcpAppViewSession(sess))\n` +
+                    `                    ) {\n` +
+                    `                        return;\n` +
+                    `                    }\n` +
                     `                    _orbitManagedSessions.add(sess);\n` +
                     `                    const curP = typeof _getOrbitProxyConfig === 'function' ? _getOrbitProxyConfig() : { enabled: false };\n` +
                     `                    if (curP.enabled && curP.electronProxyUrl) _applyProxyToSingleSession(sess, curP);\n` +
@@ -1028,6 +1120,21 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                     `                electron_1.ipcMain.handle('orbit:ensure-daemon', async () => {\n` +
                     `                    return await globalThis.__ensureOrbitHeadlessDaemon({ forceLaunch: true, waitForReady: true, clearManualStop: true });\n` +
                     `                });\n` +
+                    `                electron_1.ipcMain.handle('orbit:get-ls-csrf', (event) => {\n` +
+                    `                    try {\n` +
+                    `                        if (typeof utils_1 !== 'undefined' && typeof utils_1.isLocalHubTopFrame === 'function' && !utils_1.isLocalHubTopFrame(event)) {\n` +
+                    `                            return '';\n` +
+                    `                        }\n` +
+                    `                        if (typeof authBootstrap_1 !== 'undefined' && typeof authBootstrap_1.getActiveLsCsrfToken === 'function') {\n` +
+                    `                            const tok = authBootstrap_1.getActiveLsCsrfToken();\n` +
+                    `                            if (tok) return tok;\n` +
+                    `                        }\n` +
+                    `                        if (typeof languageServer_1 !== 'undefined' && typeof languageServer_1.getLsCsrfToken === 'function') {\n` +
+                    `                            return languageServer_1.getLsCsrfToken() || '';\n` +
+                    `                        }\n` +
+                    `                    } catch (e) {}\n` +
+                    `                    return '';\n` +
+                    `                });\n` +
                     `            }\n` +
                     `        } catch (e) {}\n` +
                     `        globalThis.__ensureOrbitHeadlessDaemon({ forceLaunch: false, waitForReady: false });\n` +
@@ -1170,35 +1277,40 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
                 console.log('[代理] languageServer.js 已注入动态运行时代理环境侦测与挂载。');
             }
 
-            // 兼容 2.36+：CSRF Token 改由环境变量传入且 Go 启动后清空环境，记录当前运行中 LS 的端口与本地会话凭据至用户私有目录供 Orbit 零中断热切换与实时配额读取
+            // 兼容 2.36+ / 2.42+：CSRF Token 改由环境变量传入且 Go 启动后清空环境，记录当前运行中 LS 的端口、协议(http/https)与本地会话凭据至用户私有目录供 Orbit 零中断热切换与实时配额读取
             const lsRuntimeRegex = /\/\* === ORBIT_LS_RUNTIME_EXPORT_START === \*\/[\s\S]*?\/\* === ORBIT_LS_RUNTIME_EXPORT_END === \*\/\n?/;
             if (lsRuntimeRegex.test(lsContent)) {
                 lsContent = lsContent.replace(lsRuntimeRegex, "");
             }
-            const portResolveAnchor = "const actualPort = parseInt(m[1], 10);";
-            const lsRuntimeExportCode = `${portResolveAnchor}\n` +
-                `                    /* === ORBIT_LS_RUNTIME_EXPORT_START === */\n` +
-                `                    try {\n` +
-                `                        const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
-                `                        let _orbitDir = process.env.ORBIT_CONFIG_DIR || '';\n` +
-                `                        if (!_orbitDir) {\n` +
-                `                            if (process.platform === 'win32') {\n` +
-                `                                const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
-                `                                _orbitDir = _appdata ? path_1.default.join(_appdata, 'Antigravity-Orbit') : (_home ? path_1.default.join(_home, '.antigravity-orbit') : '');\n` +
-                `                            } else {\n` +
-                `                                _orbitDir = _home ? path_1.default.join(_home, '.antigravity-orbit') : '';\n` +
-                `                            }\n` +
-                `                        }\n` +
-                `                        if (_orbitDir) {\n` +
-                `                            fs.mkdirSync(_orbitDir, { recursive: true });\n` +
-                `                            const _rtFile = path_1.default.join(_orbitDir, '.ls_runtime.json');\n` +
-                `                            fs.writeFileSync(_rtFile, JSON.stringify({ pid: _lsProcess ? _lsProcess.pid : 0, port: actualPort, csrf: csrf || '', updated_at: Date.now() }), { encoding: 'utf8', mode: 0o600 });\n` +
-                `                        }\n` +
-                `                    } catch (e) {}\n` +
-                `                    /* === ORBIT_LS_RUNTIME_EXPORT_END === */\n`;
-            if (lsContent.includes(portResolveAnchor)) {
-                lsContent = lsContent.replace(portResolveAnchor, lsRuntimeExportCode);
-                console.log('[桥接] languageServer.js 已注入 2.36+ 运行时端口与会话状态桥接。');
+            const portResolveRegex = /const\s+actualPort\s*=\s*parseInt\(\s*([A-Za-z0-9_$]+)\[1\]\s*,\s*10\s*\);/;
+            const portMatch = lsContent.match(portResolveRegex);
+            if (portMatch) {
+                const matchVar = portMatch[1] || '';
+                const detectedScheme = (matchVar.toLowerCase().includes('http') && !matchVar.toLowerCase().includes('https')) || lsContent.includes('httpsServerPort: 0')
+                    ? 'http'
+                    : 'https';
+                const lsRuntimeExportCode = `${portMatch[0]}\n` +
+                    `                    /* === ORBIT_LS_RUNTIME_EXPORT_START === */\n` +
+                    `                    try {\n` +
+                    `                        const _home = process.env.USERPROFILE || process.env.HOME || '';\n` +
+                    `                        let _orbitDir = process.env.ORBIT_CONFIG_DIR || '';\n` +
+                    `                        if (!_orbitDir) {\n` +
+                    `                            if (process.platform === 'win32') {\n` +
+                    `                                const _appdata = process.env.APPDATA || (_home ? path_1.default.join(_home, 'AppData', 'Roaming') : '');\n` +
+                    `                                _orbitDir = _appdata ? path_1.default.join(_appdata, 'Antigravity-Orbit') : (_home ? path_1.default.join(_home, '.antigravity-orbit') : '');\n` +
+                    `                            } else {\n` +
+                    `                                _orbitDir = _home ? path_1.default.join(_home, '.antigravity-orbit') : '';\n` +
+                    `                            }\n` +
+                    `                        }\n` +
+                    `                        if (_orbitDir) {\n` +
+                    `                            fs.mkdirSync(_orbitDir, { recursive: true });\n` +
+                    `                            const _rtFile = path_1.default.join(_orbitDir, '.ls_runtime.json');\n` +
+                    `                            fs.writeFileSync(_rtFile, JSON.stringify({ pid: _lsProcess ? _lsProcess.pid : 0, port: actualPort, scheme: '${detectedScheme}', csrf: csrf || '', updated_at: Date.now() }), { encoding: 'utf8', mode: 0o600 });\n` +
+                    `                        }\n` +
+                    `                    } catch (e) {}\n` +
+                    `                    /* === ORBIT_LS_RUNTIME_EXPORT_END === */\n`;
+                lsContent = lsContent.replace(portResolveRegex, lsRuntimeExportCode);
+                console.log(`[桥接] languageServer.js 已注入 2.36+/2.42+ 运行时端口与会话状态桥接 (scheme=${detectedScheme})。`);
             }
 
             // 解除 Language Server 默认最多重启 3/5 次的限制，确保极端降级重启场景下永不熔断
@@ -1208,16 +1320,29 @@ if (process.platform === 'win32' && !electron_1.app.commandLine.hasSwitch('nativ
             fs.writeFileSync(lsPath, lsContent, 'utf-8');
         }
 
-        // 2b. 兜底修复 dist/utils.js 中 titleBarOverlay 背景色为透明，防止原生标题栏按钮在弹窗遮罩下过亮
+        // 2b. 兜底修复 dist/utils.js 中 titleBarOverlay 背景色为透明 + 兼容 2.42.0 BaseWindow 最大化启动
         const utilsPath = path.join(this.tempDir, 'dist', 'utils.js');
         if (fs.existsSync(utilsPath)) {
             try {
                 let uContent = fs.readFileSync(utilsPath, 'utf-8');
+                let uChanged = false;
                 const tboRegex = /(titleBarOverlay:[\s\S]{0,140}?color:\s*)backgroundColor(,)/;
                 if (tboRegex.test(uContent)) {
                     uContent = uContent.replace(tboRegex, "$1'#00000000'$2");
-                    fs.writeFileSync(utilsPath, uContent, 'utf-8');
+                    uChanged = true;
                     console.log('[优化] utils.js 已将 titleBarOverlay 背景设为透明，修复设置弹窗右上角窗口按钮过亮问题。');
+                }
+                const maxTarget = 'else if (initialWindowState.isMaximized)';
+                if (uContent.includes(maxTarget) && !uContent.includes("hasSwitch('start-maximized')")) {
+                    uContent = uContent.replace(
+                        maxTarget,
+                        "else if (initialWindowState.isMaximized || electron_1.app.commandLine.hasSwitch('start-maximized'))"
+                    );
+                    uChanged = true;
+                    console.log('[优化] utils.js 已兼容 BaseWindow/WebContentsView 最大化启动选项。');
+                }
+                if (uChanged) {
+                    fs.writeFileSync(utilsPath, uContent, 'utf-8');
                 }
             } catch (e) {}
         }

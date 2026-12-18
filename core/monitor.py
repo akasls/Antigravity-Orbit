@@ -1495,6 +1495,15 @@ class AntigravityMonitor:
                     except Exception as p_err:
                         Logger.log(f"零中断待重载巡检异常: {p_err}", echo=False)
 
+                    # 1a. 若存在待提交的暂存补丁包 (app.asar.new)，在客户端退出后 1~2 秒内立即原子替换，消除 30 秒巡检空窗期
+                    try:
+                        from core.localization import LocalizationManager
+                        c_ok, c_msg = LocalizationManager.commit_staged_asar_if_idle()
+                        if c_ok:
+                            Logger.log(f"【补丁秒级生效】{c_msg}")
+                    except Exception:
+                        pass
+
                     # 1b. 自动更新后补丁丢失自愈巡检 + 公网隧道 30 秒掉线守护重连 + 插件自动更新检测
                     if now_ts - getattr(self, "_last_patch_heal_check", 0) >= 30.0:
                         self._last_patch_heal_check = now_ts

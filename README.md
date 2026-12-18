@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.6-10B981?style=for-the-badge" alt="Version v3.7.6" />
+  <img src="https://img.shields.io/badge/Version-v3.7.7-10B981?style=for-the-badge" alt="Version v3.7.7" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -199,6 +199,16 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.7 (2026-12-19) — Antigravity 2.42.0 深度架构兼容升级
+- 🔌 **Antigravity 2.42.0 纯 HTTP Language Server 与 `daemon/hub_*.json` 原生探测适配**：
+  - 适配 2.42.0 移除 HTTPS 监听（`httpsPort: 0`、纯 HTTP 回环端口）及移除 `--csrf_token` 命令行参数的变更，新增 `~/.gemini/antigravity/daemon/hub_*.json` 实时 PID 匹配与 `http/https` 双协议探测，免补丁即可恢复远程控制、实时额度嗅探与原生零中断热切号（`native_sync`）。
+  - 升级 `RemoteController._call_ls_rpc` 优先复用探测到的 `scheme`，彻底消除 2.42.0 下每次 RPC 的无效 TLS 握手开销。
+- 🧩 **2.42.0 Electron `BaseWindow` / `WebContentsView`、CSRF 鉴权与 ASAR 补丁全量适配**：
+  - 修复 2.42.0 前端 `window.__APP_CONFIG__.csrfToken` 置空导致顶栏额度轮询与模型异常自愈返回 HTTP 401 的问题：通过本地安全 IPC (`orbit:get-ls-csrf`，校验 `isLocalHubTopFrame`) 为前端提供活动 LS 凭据并自动 401 刷新重试；
+  - 修复 `languageServer.js` 端口变量名由 `m[1]` 改为 `httpMatch[1]` 导致的 `.ls_runtime.json` 桥接失效；修复 `session-created` 动态代理钩子避让 2.42.0 SSH 远程窗口、`scriptJail`、浏览器流与 MCP App 隔离会话；
+  - 适配 2.42.0 默认关闭 CDP 并清理 `DevToolsActivePort` 的变更，注入仅限 `127.0.0.1` 的动态调试端口，并在全部 CDP 目标选择逻辑中过滤 `curtainView` / `catcherView` (`data:text/html`) 避免误注入；
+  - 适配 `BaseWindow` 最大化启动（`utils.js`）、`tray.js` `formatRunningAgentsLabel` 与 Computer-Use 托盘汉化、`menu.js` 异步 WSL 子菜单定位与 macOS 更新动作映射、`preload.js` 隔离上下文 `storageAPI` 禁用更新，并确保英文模式下同样锁定自动更新及自动重建过旧暂存 `app.asar.new`。
 
 ### v3.7.6 (2026-12-05) — Antigravity 2.38.0 原生热切号、独立远程控制页、模型菜单精简与账号池进度体验升级
 - 🌐 **Antigravity 2.38.0 深度简繁汉化升级**：

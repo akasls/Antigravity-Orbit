@@ -1088,6 +1088,38 @@
         return '';
     }
 
+    let _cachedOrbitLsCsrf = '';
+    async function resolveCsrfToken(forceRefresh = false) {
+        const inlineCsrf = getCsrfToken();
+        if (inlineCsrf) {
+            _cachedOrbitLsCsrf = inlineCsrf;
+            return inlineCsrf;
+        }
+        if (!forceRefresh && _cachedOrbitLsCsrf) {
+            return _cachedOrbitLsCsrf;
+        }
+        // 兼容 Antigravity 2.42.0+：前端 __APP_CONFIG__.csrfToken 置空，通过本地安全 IPC 向主进程获取活动 LS CSRF Token
+        try {
+            if (typeof globalThis !== 'undefined' && globalThis.__orbitPreloadBridge && typeof globalThis.__orbitPreloadBridge.getLsCsrf === 'function') {
+                const tok = await globalThis.__orbitPreloadBridge.getLsCsrf();
+                if (tok) {
+                    _cachedOrbitLsCsrf = String(tok);
+                    return _cachedOrbitLsCsrf;
+                }
+            }
+        } catch (e) {}
+        try {
+            if (window.orbitBridge && typeof window.orbitBridge.getLsCsrf === 'function') {
+                const tok = await window.orbitBridge.getLsCsrf();
+                if (tok) {
+                    _cachedOrbitLsCsrf = String(tok);
+                    return _cachedOrbitLsCsrf;
+                }
+            }
+        } catch (e) {}
+        return _cachedOrbitLsCsrf || '';
+    }
+
     /**
      * 健壮解析模型额度限额数据 (兼容 Connect-RPC 各种包装层级与命名规范)
      */
@@ -1553,15 +1585,35 @@
                     if (nowMs - healingState.lastModelRecoveryTs >= 5000 && healingState.modelRecoveryAttempts < 6) {
                         healingState.lastModelRecoveryTs = nowMs;
                         healingState.modelRecoveryAttempts++;
-                        const csrf = typeof getCsrfToken === 'function' ? getCsrfToken() : '';
-                        const headers = { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' };
-                        if (csrf) headers['x-codeium-csrf-token'] = csrf;
-                        fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
-                            method: 'POST',
-                            headers: headers,
-                            credentials: 'include',
-                            body: '{}'
-                        }).then(r => r.ok ? r.json() : null).then(data => {
+                        const runModelRecover = async () => {
+                            const csrf = await resolveCsrfToken();
+                            const headers = { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' };
+                            if (csrf) {
+                                headers['x-antigravity-csrf-token'] = csrf;
+                                headers['x-codeium-csrf-token'] = csrf;
+                            }
+                            let r = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                                method: 'POST',
+                                headers: headers,
+                                credentials: 'include',
+                                body: '{}'
+                            });
+                            if (r.status === 401 || r.status === 403) {
+                                const freshCsrf = await resolveCsrfToken(true);
+                                if (freshCsrf && freshCsrf !== csrf) {
+                                    headers['x-antigravity-csrf-token'] = freshCsrf;
+                                    headers['x-codeium-csrf-token'] = freshCsrf;
+                                    r = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                                        method: 'POST',
+                                        headers: headers,
+                                        credentials: 'include',
+                                        body: '{}'
+                                    });
+                                }
+                            }
+                            return r.ok ? r.json() : null;
+                        };
+                        runModelRecover().then(data => {
                             const cfgs = (data && data.userStatus && data.userStatus.cascadeModelConfigData && data.userStatus.cascadeModelConfigData.clientModelConfigs) || [];
                             if (cfgs.length > 0 && staleModelAlert && staleModelAlert.isConnected) {
                                 const closeBtn = staleModelAlert.querySelector('button[aria-label*="close" i], button[aria-label*="dismiss" i], button[title*="close" i], button');
@@ -1793,22 +1845,40 @@
         if (isFetchingQuota) return latestQuotaData;
         isFetchingQuota = true;
 
-        const csrf = getCsrfToken();
+        let csrf = await resolveCsrfToken();
         try {
-            const headers = {
-                'Content-Type': 'application/json',
-                'Connect-Protocol-Version': '1'
+            const buildHeaders = (tok) => {
+                const h = {
+                    'Content-Type': 'application/json',
+                    'Connect-Protocol-Version': '1'
+                };
+                if (tok) {
+                    h['x-antigravity-csrf-token'] = tok;
+                    h['x-codeium-csrf-token'] = tok;
+                }
+                return h;
             };
-            if (csrf) {
-                headers['x-codeium-csrf-token'] = csrf;
-            }
+            let headers = buildHeaders(csrf);
 
-            const res = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
+            let res = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
                 method: 'POST',
                 headers: headers,
                 credentials: 'include',
                 body: '{}'
             });
+            if (res.status === 401 || res.status === 403) {
+                const freshCsrf = await resolveCsrfToken(true);
+                if (freshCsrf && freshCsrf !== csrf) {
+                    csrf = freshCsrf;
+                    headers = buildHeaders(csrf);
+                    res = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
+                        method: 'POST',
+                        headers: headers,
+                        credentials: 'include',
+                        body: '{}'
+                    });
+                }
+            }
 
             if (res.ok) {
                 const data = await res.json();
@@ -1866,7 +1936,7 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.7.6';
+        window.__orbitRuntimeVersion = '3.7.7';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
@@ -2905,10 +2975,13 @@
 
         const cfg = (typeof CUSTOM_CONFIG !== 'undefined' ? CUSTOM_CONFIG : {}) || {};
 
-        // 同步通过 nativeStorage 禁用后台自动检查更新，实时阻断运行中实例的定时更新器
+        // 同步通过 nativeStorage 禁用后台自动检查更新，实时阻断运行中实例的定时更新器（兼容 preload 隔离上下文与主世界）
         try {
-            if (cfg.disable_auto_update !== false && window.nativeStorage && typeof window.nativeStorage.updateItems === 'function') {
-                window.nativeStorage.updateItems({ autoCheckForUpdates: 'false' });
+            const _ns = (typeof storageAPI !== 'undefined' && storageAPI && typeof storageAPI.updateItems === 'function')
+                ? storageAPI
+                : window.nativeStorage;
+            if (cfg.disable_auto_update !== false && _ns && typeof _ns.updateItems === 'function') {
+                _ns.updateItems({ autoCheckForUpdates: 'false' });
             }
         } catch (e) {}
 

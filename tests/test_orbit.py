@@ -1287,7 +1287,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.6")
+        self.assertEqual(APP_VERSION, "3.7.7")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -6108,7 +6108,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.7.6"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.7.7"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6137,6 +6137,234 @@ console.log('MD_OK');
         })
         self.assertIn("官方英文", en_report)
         self.assertNotIn("已汉化", en_report)
+
+    def test_v377_antigravity_242_compatibility(self):
+        """验证 Antigravity 2.42.0 纯 HTTP LS 探测、native_sync HTTP 切号、CDP 目标过滤与 ASAR 补丁全量兼容"""
+        import http.server
+        import io
+        import json
+        import subprocess
+        import tempfile
+        import threading
+        from unittest.mock import MagicMock, patch
+        from core.localization import LocalizationManager
+        from core.remote_control import RemoteController
+
+        # 1. 启动本地纯 HTTP mock Language Server（模拟 2.42.0 httpsPort=0, httpPort=port）
+        seen_paths = []
+        expected_csrf = "csrf-242-test-token"
+
+        class _MockLS242Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                seen_paths.append(self.path)
+                if self.headers.get("x-codeium-csrf-token") != expected_csrf:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if self.path.endswith("/GetUserStatus"):
+                    body = json.dumps({"userStatus": {"email": "v242@example.com"}}).encode("utf-8")
+                else:
+                    body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLS242Handler)
+        http_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1a. daemon/hub_*.json 读取 + PID 精准匹配 + 纯 HTTP 探测返回 scheme="http"
+            with tempfile.TemporaryDirectory() as td:
+                home_dir = Path(td)
+                daemon_dir = home_dir / ".gemini" / "antigravity" / "daemon"
+                daemon_dir.mkdir(parents=True)
+                # 写入一个过期旧 PID 文件与当前活跃 PID 文件
+                (daemon_dir / "hub_11111.json").write_text(
+                    json.dumps({"pid": 99999, "httpsPort": 11110, "httpPort": 11111, "csrfToken": "stale", "lsVersion": "2.38.0"}),
+                    encoding="utf-8",
+                )
+                (daemon_dir / f"hub_{http_port}.json").write_text(
+                    json.dumps({"pid": 4242, "httpsPort": 0, "httpPort": http_port, "csrfToken": expected_csrf, "lsVersion": "2.42.0"}),
+                    encoding="utf-8",
+                )
+                fake_proc = MagicMock()
+                fake_proc.info = {"pid": 4242, "name": "language_server.exe", "exe": str(home_dir / "language_server.exe"), "cmdline": ["--standalone", "--https_server_port", "0"]}
+                fake_proc.environ.return_value = {}
+
+                with patch.object(Path, "home", return_value=home_dir), \
+                     patch("sys.platform", "win32"), \
+                     patch("psutil.process_iter", return_value=[fake_proc]), \
+                     patch("psutil.net_connections", return_value=[]), \
+                     patch.object(LocalizationManager, "_read_orbit_ls_runtime_state", return_value=None):
+                    ls_info = LocalizationManager.get_live_language_server_info()
+                    self.assertIsNotNone(ls_info)
+                    self.assertEqual(ls_info["pid"], 4242)
+                    self.assertEqual(ls_info["port"], http_port)
+                    self.assertEqual(ls_info["scheme"], "http")
+                    self.assertEqual(ls_info["csrf"], expected_csrf)
+                    self.assertEqual(ls_info["user_status"]["email"], "v242@example.com")
+
+            # 1b. native_sync 零中断热切号在 scheme="http" 下走 http:// 成功
+            seen_paths.clear()
+            fake_exe = Path(__file__)
+            with patch("sys.platform", "win32"), \
+                 patch.object(LocalizationManager, "get_live_language_server_info", return_value={
+                     "pid": 4242, "exe": fake_exe, "port": http_port, "scheme": "http", "csrf": expected_csrf,
+                 }), \
+                 patch.object(LocalizationManager, "_resolve_ls_hotreload_patches", return_value={"mode": "native_sync", "text_rva": 4096, "patches": []}), \
+                 patch.object(LocalizationManager, "sync_renderer_user_status_via_cdp", return_value="v242@example.com"):
+                ok_reload, msg_reload = LocalizationManager.reload_language_server_in_memory(expected_email="v242@example.com")
+                self.assertTrue(ok_reload, msg_reload)
+                self.assertIn("v242@example.com", msg_reload)
+                self.assertTrue(any(p.endswith("/GetAuthStatus") for p in seen_paths))
+                self.assertTrue(any(p.endswith("/GetUserStatus") for p in seen_paths))
+
+            # 1c. RemoteController._call_ls_rpc 优先走 http:// 一次命中
+            RemoteController._invalidate_ls_cache()
+            with patch.object(LocalizationManager, "get_live_language_server_info", return_value={
+                "pid": 4242, "port": http_port, "scheme": "http", "csrf": expected_csrf,
+            }):
+                code, data, err = RemoteController._call_ls_rpc("exa.language_server_pb.LanguageServerService/GetUserStatus", {}, timeout=2.0)
+                self.assertEqual(code, 200, err)
+                self.assertEqual((data or {}).get("userStatus", {}).get("email"), "v242@example.com")
+            RemoteController._invalidate_ls_cache()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. CDP 目标过滤排除 2.42.0 curtainView/catcherView (data:) 及 Orbit iframe (127.0.0.1:49222)
+        raw_targets = [
+            {"type": "page", "url": "data:text/html,<style>body{background:#131313}</style>", "webSocketDebuggerUrl": "ws://curtain"},
+            {"type": "page", "url": "http://127.0.0.1:49222/?embedded=1", "webSocketDebuggerUrl": "ws://orbit"},
+            {"type": "page", "url": "devtools://devtools/bundled/inspector.html", "webSocketDebuggerUrl": "ws://dt"},
+            {"type": "page", "url": "http://127.0.0.1:50524/", "webSocketDebuggerUrl": "ws://hub"},
+        ]
+        filtered = LocalizationManager._filter_hub_cdp_targets(raw_targets)
+        self.assertEqual([x["webSocketDebuggerUrl"] for x in filtered], ["ws://hub"])
+
+        # 3. AsarPatcher 针对 2.42.0 新代码结构的补丁注入回归测试（Node 实跑）
+        root = Path(__file__).parent.parent
+        node_test = r"""
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const { AsarPatcher } = require('./localization/core/asar_patcher');
+
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-242-'));
+        const dist = path.join(tmp, 'dist');
+        fs.mkdirSync(dist, { recursive: true });
+        fs.writeFileSync(path.join(dist, 'main.js'), [
+            'const electron_1 = require("electron");',
+            'const ipcHandlers_1 = require("./ipcHandlers");',
+            'const gotTheLock = electron_1.app.requestSingleInstanceLock();',
+            'electron_1.app\n    .whenReady()\n    .then(async () => {\n});',
+        ].join('\n'));
+        fs.writeFileSync(path.join(dist, 'languageServer.js'), [
+            'const args = baseLsArgs({ httpsServerPort: 0, httpServerPort: port });',
+            'const env = { ...process.env, ...loginShellEnv };',
+            'const httpMatch = /http/.exec(line);',
+            'if (httpMatch) {',
+            '    const actualPort = parseInt(httpMatch[1], 10);',
+            '}',
+        ].join('\n'));
+        fs.writeFileSync(path.join(dist, 'preload.js'), 'const electron_1 = require("electron");\n');
+        fs.writeFileSync(path.join(dist, 'tray.js'), [
+            'function formatRunningAgentsLabel(count) {',
+            "    return ((count > 0 ? `${count}` : 'No') + ' agent' + (count === 1 ? '' : 's') + ' running');",
+            '}',
+            'function createTray(actions, onClick) {}',
+            'function setTrayComputerSection(section) { return section; }',
+        ].join('\n'));
+        fs.writeFileSync(path.join(dist, 'menu.js'), [
+            'function setupApplicationMenu(url) { electron_1.Menu.setApplicationMenu(menu); }',
+            'function addItemToSubmenu(appMenu, submenuLabel, position, item) {',
+            '    const submenuItem = appMenu.items.find((item) => item.label === submenuLabel);',
+            '}',
+        ].join('\n'));
+        fs.writeFileSync(path.join(dist, 'utils.js'), [
+            'if (initialWindowState.isFullScreen) {}',
+            'else if (initialWindowState.isMaximized) { win.maximize?.(); }',
+        ].join('\n'));
+        fs.writeFileSync(path.join(dist, 'updater.js'), [
+            'const electron_updater_1 = require("electron-updater");',
+            'function initAutoUpdater() { return 1; }',
+            'function quitAndInstall() { return 2; }',
+        ].join('\n'));
+
+        const patcher = new AsarPatcher(tmp, { customConfig: { disable_auto_update: true, start_maximized: true } });
+        patcher.tempDir = tmp;
+        patcher._patchPreload('/* runtime */');
+        patcher._patchMenu();
+        patcher._patchTray();
+        patcher._patchUpdater();
+        patcher._patchPerformanceAndTelemetry();
+
+        const mainJs = fs.readFileSync(path.join(dist, 'main.js'), 'utf8');
+        const preloadJs = fs.readFileSync(path.join(dist, 'preload.js'), 'utf8');
+        const lsJs = fs.readFileSync(path.join(dist, 'languageServer.js'), 'utf8');
+        const trayJs = fs.readFileSync(path.join(dist, 'tray.js'), 'utf8');
+        const menuJs = fs.readFileSync(path.join(dist, 'menu.js'), 'utf8');
+        const utilsJs = fs.readFileSync(path.join(dist, 'utils.js'), 'utf8');
+
+        // 英文模式下也要锁定自动更新
+        const tmpEn = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-242-en-'));
+        fs.mkdirSync(path.join(tmpEn, 'dist'), { recursive: true });
+        fs.writeFileSync(path.join(tmpEn, 'dist', 'updater.js'), [
+            'const electron_updater_1 = require("electron-updater");',
+            'function initAutoUpdater() { return 1; }',
+        ].join('\n'));
+        const patcherEn = new AsarPatcher(tmpEn, { en: true, customConfig: { language: 'en', disable_auto_update: true } });
+        patcherEn.tempDir = tmpEn;
+        patcherEn._patchUpdater();
+        const updEn = fs.readFileSync(path.join(tmpEn, 'dist', 'updater.js'), 'utf8');
+
+        console.log(JSON.stringify({
+            cdpInjected: mainJs.includes("appendSwitch('remote-debugging-port', '0')") && mainJs.includes("appendSwitch('remote-debugging-address', '127.0.0.1')"),
+            csrfIpcMainAndPreload: mainJs.includes("orbit:get-ls-csrf") && mainJs.includes("isLocalHubTopFrame") && preloadJs.includes("getLsCsrf") && preloadJs.includes("--agy-backend=ssh"),
+            sessionIsolationGuarded: mainJs.includes("isScriptJailSession") && mainJs.includes("isRemoteSession") && mainJs.includes("isBrowserStreamSession") && mainJs.includes("isMcpAppViewSession"),
+            lsBridgeHttp: lsJs.includes('ORBIT_LS_RUNTIME_EXPORT_START') && lsJs.includes("scheme: 'http'"),
+            trayTranslated: trayJs.includes('个智能体运行中') && trayJs.includes('无运行中的智能体') && trayJs.includes('TRAY_COMPUTER_I18N') && trayJs.includes('停止所有桌面智能体'),
+            menuWslAndUpdaterFixed: menuJs.includes("submenuLabel === 'File'") && menuJs.includes("startsWith('文件')") && menuJs.includes("updater_1.updateActions"),
+            utilsBaseWindowMax: utilsJs.includes("hasSwitch('start-maximized')"),
+            enUpdaterBlocked: updEn.includes('AUTO_UPDATE_DISABLED') && updEn.includes('ORBIT_SAFE_UPDATER'),
+        }));
+        fs.rmSync(tmp, { recursive: true, force: true });
+        fs.rmSync(tmpEn, { recursive: true, force: true });
+        """
+        proc = subprocess.run(["node", "-e", node_test], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res_line = [ln for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")][-1]
+        res = json.loads(res_line)
+        for k, v in res.items():
+            self.assertTrue(v, f"AsarPatcher 2.42.0 check failed: {k}")
+
+        # 4. runtime_template.js 兼容 2.42.0 空 __APP_CONFIG__.csrfToken (走 IPC 桥接) 与 preload storageAPI
+        rt_txt = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn("async function resolveCsrfToken(", rt_txt)
+        self.assertIn("__orbitPreloadBridge.getLsCsrf", rt_txt)
+        self.assertIn("typeof storageAPI !== 'undefined'", rt_txt)
+
+        # 5. commit_staged_asar_if_idle 在客户端未运行时原子提交 app.asar.new，运行中时跳过
+        with tempfile.TemporaryDirectory() as td:
+            res_dir = Path(td) / "resources"
+            res_dir.mkdir(parents=True)
+            (res_dir / "app.asar").write_bytes(b"old-asar")
+            (res_dir / "app.asar.new").write_bytes(b"new-242-asar")
+            with patch.object(LocalizationManager, "is_running", return_value=True):
+                ok_run, _ = LocalizationManager.commit_staged_asar_if_idle(install_dir=td)
+                self.assertFalse(ok_run)
+                self.assertEqual((res_dir / "app.asar").read_bytes(), b"old-asar")
+            with patch.object(LocalizationManager, "is_running", return_value=False):
+                ok_idle, _ = LocalizationManager.commit_staged_asar_if_idle(install_dir=td)
+                self.assertTrue(ok_idle)
+                self.assertEqual((res_dir / "app.asar").read_bytes(), b"new-242-asar")
+                self.assertFalse((res_dir / "app.asar.new").exists())
 
 
 if __name__ == "__main__":
