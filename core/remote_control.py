@@ -3318,7 +3318,13 @@ class RemoteController:
                     if f_info else None
                 ),
             })
-        return {"success": True, "accounts": items}
+        return {
+            "success": True,
+            "accounts": items,
+            "pending_reload": bool(summary.get("pending_reload")),
+            "pending_account_email": str(summary.get("pending_account_email") or ""),
+            "pending_account_id": str(summary.get("pending_account_id") or ""),
+        }
 
     @classmethod
     def launch_antigravity(cls) -> Dict[str, Any]:
@@ -3394,5 +3400,8 @@ class RemoteController:
             "total_accounts": len(accounts),
             "healthy_backups": healthy_backups,
             "active_account": active_info,
+            "pending_reload": bool(summary.get("pending_reload")),
+            "pending_account_email": str(summary.get("pending_account_email") or ""),
+            "pending_account_id": str(summary.get("pending_account_id") or ""),
             "tunnel": get_tunnel_manager().get_status(port=port),
         }

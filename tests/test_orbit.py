@@ -1290,7 +1290,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.0")
+        self.assertEqual(APP_VERSION, "3.8.1")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -4117,7 +4117,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v7", sw_txt)
+        self.assertIn("orbit-remote-v8", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5331,7 +5331,7 @@ process.stdout.write(JSON.stringify({
 
         # 2. PWA Service Worker 缓存版本为 orbit-remote-v7
         sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v7", sw_txt)
+        self.assertIn("orbit-remote-v8", sw_txt)
 
         # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
         with tempfile.TemporaryDirectory() as td:
@@ -5640,7 +5640,7 @@ process.stdout.write(JSON.stringify({
         self.assertIn("document.body.style.backgroundColor", js_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", html_txt)
         self.assertIn("/remote/app.js?v=3.7.6.3", html_txt)
-        self.assertIn("orbit-remote-v7", sw_txt)
+        self.assertIn("orbit-remote-v8", sw_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", sw_txt)
 
     def test_remote_project_pid_fallback_and_account_alert_anti_risk(self):
@@ -6111,7 +6111,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.0"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.1"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6762,11 +6762,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.0"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.1"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.0")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.1")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -6797,6 +6797,61 @@ console.log('MD_OK');
         self.assertIn("custom-auto-resume-after-switch", web_html)
         self.assertIn("handleCancelPendingSwitch", web_js)
         self.assertIn("handleForcePendingSwitch", web_js)
+
+    def test_v381_remote_telegram_pending_switch_and_overview_refresh(self):
+        """验证 v3.8.1：远程/Telegram 预约切号联动与控制、切号秒刷概览双环与共享单例收口"""
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager, get_shared_account_pool_manager
+        from core.api_bridge import OrbitApi
+        from core.remote_control import RemoteController
+        from notifiers.telegram import TelegramCommandPoller
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. OrbitApi 复用全局共享 AccountPoolManager 单例
+        api = OrbitApi()
+        self.assertIs(api._account_mgr, get_shared_account_pool_manager())
+
+        # 2. RemoteController.list_accounts 透出预约切号字段
+        fake_mgr = MagicMock()
+        fake_mgr.get_accounts_summary.return_value = {
+            "accounts": [{"id": "a1", "email": "a1@test.com", "is_active": True, "quota": {"status": "HEALTHY", "claude_5h_percent": 50, "gemini_5h_percent": 60}}],
+            "pending_reload": True,
+            "pending_account_email": "queued@test.com",
+            "pending_account_id": "a2",
+        }
+        with patch("core.account_pool.get_shared_account_pool_manager", return_value=fake_mgr):
+            res_acc = RemoteController.list_accounts()
+        self.assertTrue(res_acc["pending_reload"])
+        self.assertEqual(res_acc["pending_account_email"], "queued@test.com")
+        self.assertEqual(res_acc["pending_account_id"], "a2")
+
+        # 3. Telegram /accounts、/status 展示预约切号，/switch cancel 与 /switch force 正常处理
+        poller = TelegramCommandPoller("tok", "123")
+        with patch("core.account_pool.AccountPoolManager", return_value=fake_mgr):
+            acc_txt = poller._format_accounts()
+            self.assertIn("已预约切号：queued@test.com", acc_txt)
+            fake_mgr.has_pending_reload.return_value = True
+            cancel_txt = poller._handle_switch("cancel")
+            self.assertIn("已取消预约", cancel_txt)
+            fake_mgr.set_pending_reload.assert_called_with(False)
+
+            fake_mgr.get_pending_account_id.return_value = "a2"
+            fake_mgr.get_pending_account_email.return_value = "queued@test.com"
+            fake_mgr.switch_account.return_value = (True, "ok-forced")
+            force_txt = poller._handle_switch("force")
+            self.assertIn("已强制切号", force_txt)
+            fake_mgr.switch_account.assert_called_with("a2", reload_session=True, force_reload=True)
+
+        # 4. 前端运行时暴露 __orbitRefreshOverview 且 localization.py 切号同步时立即触发刷新；远程前端包含预约控制
+        rt_js = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        loc_py = (root / "core" / "localization.py").read_text(encoding="utf-8")
+        rem_js = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
+        utils_py = (root / "core" / "utils.py").read_text(encoding="utf-8")
+        self.assertIn("window.__orbitRefreshOverview", rt_js)
+        self.assertIn("window.__orbitRefreshOverview()", loc_py)
+        self.assertIn("/api/remote/pending_switch", rem_js)
+        self.assertIn("/api/remote/pending_switch", utils_py)
 
 
 if __name__ == "__main__":

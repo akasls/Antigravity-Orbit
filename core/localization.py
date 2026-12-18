@@ -1265,6 +1265,13 @@ class LocalizationManager:
                     } catch (e) {}
                 }
 
+                // 切号同步后立即刷新右上角概览双环配额，避免等待 10s 轮询周期
+                try {
+                    if (typeof window.__orbitRefreshOverview === 'function') {
+                        window.__orbitRefreshOverview();
+                    }
+                } catch (e) {}
+
                 // 切号后 10 秒内自动静默处理反重力客户端可能弹出的引导/账号变更确认弹窗及右下角推广卡片，避免打断任务
                 try {
                     if (typeof window.__orbitDismissPopups === 'function') {
@@ -1513,7 +1520,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.8.0"
+    ORBIT_RUNTIME_VERSION = "3.8.1"
 
     _auto_heal_lock = threading.Lock()
 

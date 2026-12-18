@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.0-10B981?style=for-the-badge" alt="Version v3.8.0" />
+  <img src="https://img.shields.io/badge/Version-v3.8.1-10B981?style=for-the-badge" alt="Version v3.8.1" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -199,6 +199,15 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.1 (2026-12-19) — 远程/Telegram 预约切号联动、概览双环秒级刷新与单例一致性收口
+- 📱 **移动端 `/remote` 与 Telegram 全面联动预约切号状态与控制**：
+  - `/api/remote/accounts`、`/api/remote/overview`、`/api/remote/switch_account` 同步透出 `pending_reload` / `pending_account_email`，新增 `/api/remote/pending_switch`（支持手机端一键取消预约或立即强切），并在远程账号弹窗顶部展示预约切号横幅（PWA 缓存升级至 `orbit-remote-v8`）；
+  - Telegram `/status`、`/accounts` 同步显示预约切号目标账号，新增 `/switch cancel`（取消预约）与 `/switch force`（立即强切）。
+- ⚡ **热切号后秒级刷新右上角概览双环**：
+  - 前端运行时暴露 `window.__orbitRefreshOverview`，`sync_renderer_user_status_via_cdp` 完成切号同步后立即刷新概览双环配额，无需等待 10 秒轮询周期。
+- 🔧 **后端单例与 0% 强切策略一致性收口**：
+  - `OrbitApi` 与 `execute_pending_reload_if_idle` 统一复用进程级共享单例 `get_shared_account_pool_manager()`；账号池 45 秒后台自巡检在 `0%` 耗尽时透传 `force=True`，与 `monitor.py` 策略完全一致。
 
 ### v3.8.0 (2026-12-19) — 强制切号自动续跑、预约切号状态横幅、用量索引落盘与前端精简瘦身
 - 🔁 **0% / 429 强制切号后「自动续跑被中断任务」**：

@@ -582,22 +582,59 @@ class SingleInstanceLock:
                                         from core.account_pool import get_shared_account_pool_manager
                                         mgr = get_shared_account_pool_manager()
                                     target_id = str(req_json.get("account_id") or "").strip()
+                                    force_sw = bool(req_json.get("force", False))
                                     if target_id:
-                                        ok_sw, desc = mgr.switch_account(target_id)
+                                        ok_sw, desc = mgr.switch_account(target_id, force_reload=force_sw)
                                         summary = mgr.get_accounts_summary()
                                         picked = next((a for a in summary.get("accounts", []) if a.get("id") == target_id), None)
                                         self._send_json(200, {
                                             "success": ok_sw,
                                             "email": (picked or {}).get("email", ""),
                                             "message": desc,
+                                            "pending_reload": bool(summary.get("pending_reload")),
+                                            "pending_account_email": str(summary.get("pending_account_email") or ""),
+                                            "pending_account_id": str(summary.get("pending_account_id") or ""),
                                         })
                                     else:
                                         ok_sw, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+                                        summary = mgr.get_accounts_summary()
                                         self._send_json(200, {
                                             "success": ok_sw,
                                             "email": (new_acc or {}).get("email", ""),
                                             "message": desc,
+                                            "pending_reload": bool(summary.get("pending_reload")),
+                                            "pending_account_email": str(summary.get("pending_account_email") or ""),
+                                            "pending_account_id": str(summary.get("pending_account_id") or ""),
                                         })
+                                    return
+                                if req_path == "/api/remote/pending_switch":
+                                    if api_obj is not None and hasattr(api_obj, "_account_mgr"):
+                                        mgr = api_obj._account_mgr
+                                    else:
+                                        from core.account_pool import get_shared_account_pool_manager
+                                        mgr = get_shared_account_pool_manager()
+                                    p_act = str(req_json.get("action") or "").strip().lower()
+                                    if p_act == "cancel":
+                                        mgr.set_pending_reload(False)
+                                        self._send_json(200, {"success": True, "message": "已取消预约切号", "pending_reload": False})
+                                        return
+                                    if p_act == "force":
+                                        p_aid = mgr.get_pending_account_id()
+                                        p_email = mgr.get_pending_account_email()
+                                        if p_aid:
+                                            mgr.set_pending_reload(False)
+                                            ok_f, desc_f = mgr.switch_account(p_aid, reload_session=True, force_reload=True)
+                                            self._send_json(200, {"success": ok_f, "email": p_email, "message": desc_f, "pending_reload": False})
+                                            return
+                                        if mgr.has_pending_reload():
+                                            from core.localization import LocalizationManager
+                                            ok_f, desc_f = LocalizationManager.reload_language_server(force=True, expected_email=p_email)
+                                            mgr.set_pending_reload(False)
+                                            self._send_json(200, {"success": ok_f, "email": p_email, "message": desc_f, "pending_reload": False})
+                                            return
+                                        self._send_json(200, {"success": False, "message": "当前没有等待中的预约切号", "pending_reload": False})
+                                        return
+                                    self._send_json(400, {"success": False, "message": "未知预约操作"})
                                     return
                                 if req_path == "/api/remote/update_conversation":
                                     res = RemoteController.update_conversation(

@@ -2147,7 +2147,20 @@
     const listEl = $('remote-account-picker-list');
     if (!listEl) return;
     const autoSelected = !state.selectedSwitchAccountId;
-    const parts = [
+    const parts = [];
+    if (state.pendingSwitch && state.pendingSwitch.pending) {
+      const pEmail = state.pendingSwitch.email || '新账号';
+      parts.push(`
+        <div class="picker-pending-banner" style="padding:10px 12px;margin-bottom:8px;border-radius:10px;border:1px solid rgba(245,158,11,0.42);background:rgba(245,158,11,0.1);font-size:12px;line-height:1.45;">
+          <div style="font-weight:600;margin-bottom:6px;">⏳ 已预约切换至 ${esc(pEmail)}（等待任务结束后自动生效）</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-secondary" data-pending-act="cancel" style="padding:4px 10px;font-size:11.5px;border-radius:7px;">取消预约</button>
+            <button type="button" class="btn-primary" data-pending-act="force" style="padding:4px 10px;font-size:11.5px;border-radius:7px;">立即强制切换</button>
+          </div>
+        </div>
+      `);
+    }
+    parts.push(
       `
         <button type="button" class="picker-item ${autoSelected ? 'selected' : ''}" data-pick-acc="">
           <div class="picker-main">
@@ -2159,7 +2172,7 @@
           <span class="picker-badge ok">推荐</span>
         </button>
       `
-    ];
+    );
     for (const acc of state.poolAccounts) {
       const st = getAccountStatusLabel(acc);
       const fInfo = acc.forbidden_info && typeof acc.forbidden_info === 'object' ? acc.forbidden_info : null;
@@ -2188,6 +2201,23 @@
       `);
     }
     listEl.innerHTML = parts.join('');
+    listEl.querySelectorAll('[data-pending-act]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const act = btn.getAttribute('data-pending-act') || '';
+        if (!act) return;
+        try {
+          const r = await api('/api/remote/pending_switch', { method: 'POST', body: JSON.stringify({ action: act }) });
+          toast((r && r.message) || (act === 'cancel' ? '已取消预约' : '已强制切换'), (r && r.success) ? 'ok' : 'err');
+          state.pendingSwitch = { pending: false, email: '', account_id: '' };
+          await refreshOverview();
+          const modal = $('modal-confirm-switch');
+          if (modal) modal.classList.remove('active');
+        } catch (err) {
+          toast('操作失败: ' + err.message, 'err');
+        }
+      });
+    });
     listEl.querySelectorAll('.picker-copy-link').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2216,8 +2246,14 @@
     try {
       const res = await api('/api/remote/accounts');
       state.poolAccounts = (res && res.success && Array.isArray(res.accounts)) ? res.accounts : [];
+      state.pendingSwitch = {
+        pending: Boolean(res && res.pending_reload),
+        email: (res && res.pending_account_email) || '',
+        account_id: (res && res.pending_account_id) || '',
+      };
     } catch (_) {
       state.poolAccounts = [];
+      state.pendingSwitch = { pending: false, email: '', account_id: '' };
     }
     renderAccountPicker();
   }
@@ -2231,7 +2267,17 @@
       const payload = targetAccountId ? { account_id: targetAccountId } : {};
       const res = await api('/api/remote/switch_account', { method: 'POST', body: JSON.stringify(payload) });
       if (res && res.success) {
-        toast(res.email ? `切换账号成功：${res.email}` : (res.message || '切换账号成功'), 'ok');
+        if (res.pending_reload) {
+          state.pendingSwitch = {
+            pending: true,
+            email: res.pending_account_email || res.email || '',
+            account_id: res.pending_account_id || targetAccountId || '',
+          };
+          toast(res.message || `已预约切换至 ${state.pendingSwitch.email}（任务完成后自动生效）`, 'ok');
+        } else {
+          state.pendingSwitch = { pending: false, email: '', account_id: '' };
+          toast(res.email ? `切换账号成功：${res.email}` : (res.message || '切换账号成功'), 'ok');
+        }
         await refreshOverview();
       } else {
         toast((res && res.message) || '切换账号失败：无可用健康备用账号', 'err');

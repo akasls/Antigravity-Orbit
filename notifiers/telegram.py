@@ -268,6 +268,9 @@ class TelegramCommandPoller:
             lines.append(f"• 5h 配额：Claude {c_str} / Gemini {g_str}")
         else:
             lines.append("• 当前账号：无活跃账号")
+        if summary.get("pending_reload"):
+            p_email = str(summary.get("pending_account_email") or "新账号").strip()
+            lines.append(f"• 预约切号：等待切换至 {p_email}（任务完成后自动生效，可用 /switch force 强切或 /switch cancel 取消）")
 
         return "\n".join(lines)
 
@@ -310,6 +313,9 @@ class TelegramCommandPoller:
             lines.append(f"{idx}. {marker}{email} [{st_label} | {tier}] {c_str} {g_str}")
         if len(accounts) > 25:
             lines.append(f"... 其余 {len(accounts) - 25} 个账号未展开")
+        if summary.get("pending_reload"):
+            p_email = str(summary.get("pending_account_email") or "新账号").strip()
+            lines.append(f"\n⏳ 已预约切号：{p_email}（任务空闲后自动生效；/switch force 强切，/switch cancel 取消）")
         return "\n".join(lines)
 
     def _handle_switch(self, target: str = "") -> str:
@@ -317,6 +323,24 @@ class TelegramCommandPoller:
 
         mgr = AccountPoolManager()
         arg = str(target or "").strip()
+        if arg.lower() == "cancel":
+            if not mgr.has_pending_reload():
+                return "【无需操作】当前没有排队中的预约切号。"
+            mgr.set_pending_reload(False)
+            return "【已取消预约】已取消排队中的预约切号。"
+        if arg.lower() == "force":
+            p_aid = mgr.get_pending_account_id()
+            p_email = mgr.get_pending_account_email()
+            if p_aid:
+                mgr.set_pending_reload(False)
+                ok_f, desc_f = mgr.switch_account(p_aid, reload_session=True, force_reload=True)
+                return (f"【已强制切号】{p_email}\n{desc_f}") if ok_f else f"【强制切号失败】{desc_f}"
+            if not mgr.has_pending_reload():
+                return "【无需操作】当前没有排队中的预约切号。"
+            from core.localization import LocalizationManager
+            ok_f, desc_f = LocalizationManager.reload_language_server(force=True, expected_email=p_email)
+            mgr.set_pending_reload(False)
+            return f"【已强制切号】{desc_f}" if ok_f else f"【强制切号失败】{desc_f}"
         if not arg:
             ok, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
             if ok and new_acc:

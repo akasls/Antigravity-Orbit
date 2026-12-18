@@ -34,7 +34,7 @@ from core.autostart import AutostartManager
 from core.storage import StorageManager
 from core.skills_optimizer import SkillsOptimizer
 from core.prompt_manager import PromptManager
-from core.account_pool import AccountPoolManager
+from core.account_pool import AccountPoolManager, get_shared_account_pool_manager
 
 
 class OrbitApi:
@@ -42,7 +42,7 @@ class OrbitApi:
 
     def __init__(self, window_holder=None):
         self._window_holder = window_holder
-        self._account_mgr = AccountPoolManager()
+        self._account_mgr = get_shared_account_pool_manager()
 
     def get_initial_data(self) -> dict:
         """获取所有初始配置、运行状态、提示词及模板数据 (秒级返回)"""

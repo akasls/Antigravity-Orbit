@@ -379,7 +379,7 @@ class AccountPoolManager:
                 return False, "任务仍在执行中"
             pending_aid = cls.get_pending_account_id()
             if pending_aid:
-                mgr = cls()
+                mgr = get_shared_account_pool_manager()
                 cls.set_pending_reload(False)
                 sw_ok, sw_msg = mgr.switch_account(
                     pending_aid,
@@ -575,8 +575,15 @@ class AccountPoolManager:
                         active_id = self.get_active_account_id()
                         if active_id:
                             curr_acc = next((a for a in self._pool_cache.get("accounts", []) if a.get("id") == active_id), None)
-                            if curr_acc and self.get_account_quota_pct(curr_acc) <= thresh:
-                                self.auto_switch_on_low_quota(threshold_pct=thresh, respect_cooldown=True, cooldown_sec=cooldown)
+                            if curr_acc:
+                                curr_pct = self.get_account_quota_pct(curr_acc)
+                                if curr_pct <= thresh:
+                                    self.auto_switch_on_low_quota(
+                                        threshold_pct=thresh,
+                                        force=(curr_pct <= 0.0),
+                                        respect_cooldown=True,
+                                        cooldown_sec=cooldown,
+                                    )
                 except Exception:
                     pass
                 time.sleep(45)
