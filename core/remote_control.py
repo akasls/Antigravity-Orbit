@@ -2173,6 +2173,8 @@ class RemoteController:
                 return ls_running, ls_queued, running_status_text
             st_str = str(summary.get("status") or "")
             ls_running = st_str in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_CANCELLING")
+            if not ls_running and not force_refresh:
+                return ls_running, ls_queued, running_status_text
             step_count = int(summary.get("stepCount") or 0)
             step_offset = max(0, step_count - 20)
             s_code, s_data, _ = cls._call_ls_rpc(
@@ -3288,8 +3290,8 @@ class RemoteController:
     @classmethod
     def list_accounts(cls) -> Dict[str, Any]:
         """列出账号池内全部账号摘要（供远程网页端指定切换任意账号）"""
-        from core.account_pool import AccountPoolManager
-        mgr = AccountPoolManager()
+        from core.account_pool import get_shared_account_pool_manager
+        mgr = get_shared_account_pool_manager()
         summary = mgr.get_accounts_summary()
         items = []
         for a in summary.get("accounts", []):
@@ -3357,12 +3359,12 @@ class RemoteController:
 
     @classmethod
     def get_overview(cls, port: int = 49222) -> Dict[str, Any]:
-        from core.account_pool import AccountPoolManager
+        from core.account_pool import get_shared_account_pool_manager
 
         ag_running = cls.is_antigravity_online(force_refresh=True)
         cdp_ready = cls._get_cdp_page_ws() is not None
 
-        mgr = AccountPoolManager()
+        mgr = get_shared_account_pool_manager()
         summary = mgr.get_accounts_summary()
         accounts = summary.get("accounts", [])
         active = next((a for a in accounts if a.get("is_active")), None)

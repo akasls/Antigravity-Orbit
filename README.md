@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.9-10B981?style=for-the-badge" alt="Version v3.7.9" />
+  <img src="https://img.shields.io/badge/Version-v3.8.0-10B981?style=for-the-badge" alt="Version v3.8.0" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -199,6 +199,18 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.0 (2026-12-19) — 强制切号自动续跑、预约切号状态横幅、用量索引落盘与前端精简瘦身
+- 🔁 **0% / 429 强制切号后「自动续跑被中断任务」**：
+  - 新增「**强制切号后自动续跑被中断任务**」（`auto_resume_after_switch`，默认开启）：当 `0%` / `429` 强制切号触发 Antigravity `2.42+` 取消当前回合时，切号前自动记录活跃主会话 ID，新账号验证就绪后自动向被中断会话发送续跑指令无缝接力。
+- 📌 **账号池顶部「预约切号」可视化状态横幅**：
+  - 账号池接口同步返回 `pending_account_email` 与 `pending_account_id`，在账号池顶部实时展示排队等待中的预约切号账号，并提供「**取消预约**」与「**立即强制切换**」一键操作按钮。
+- 🚀 **用量统计轻量索引落盘，冷启动 `2.4s → <20ms`**：
+  - 将本地 `transcript.jsonl` 按文件 `(mtime_ns, size)` 汇总后的轮次索引持久化至 `usage_index_cache.json`，守护进程重启后首次查询 `/usage_summary` 无需冷扫全盘，直接毫秒级响应。
+- 🛡️ **修复 `auto_heal_if_updated` 偶发重复热注入与暂存版本元数据串用**：
+  - `asar_patcher.js` 在 `--stage-only` 模式下独立写入 `staged_runtime_version`（不覆写已安装的 `runtime_version`），原子替换生效时自动晋升版本号；`auto_heal_if_updated` 升级为逐窗口探测 + 瞬时繁忙复测，仅对真实缺失运行时的窗口按需热注入。
+- 🧹 **共享账号池单例、跳过远程空闲 RPC 与前端瘦身**：
+  - 新增进程级共享单例 `get_shared_account_pool_manager()` 消除远程概览/账号列表/监控引擎反复实例化读盘；远程会话空闲时跳过冗余 `GetCascadeTrajectorySteps` RPC；移除 `runtime_template.js` 约 330 行已下线的顶部悬浮额度胶囊死代码。
 
 ### v3.7.9 (2026-12-19) — Antigravity 2.42.0 零中断切号防取消保护、全量深度汉化与前后端核心性能优化
 - 🛡️ **Antigravity 2.42.0+ 账号热切换「零中断防取消」核心修复**：

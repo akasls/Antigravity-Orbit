@@ -550,6 +550,22 @@ function renderAccountPool() {
   if (healthyEl) healthyEl.textContent = healthyCount;
   if (lowEl) lowEl.textContent = lowCount;
 
+  // 1b. 渲染 2.42+ 零中断预约切号状态横幅
+  const pendingBanner = document.getElementById('pool-pending-switch-banner');
+  if (pendingBanner) {
+    const isPending = Boolean(pool && pool.pending_reload);
+    if (isPending) {
+      const pEmail = (pool.pending_account_email || '').trim();
+      const titleEl = document.getElementById('pool-pending-switch-title');
+      const descEl = document.getElementById('pool-pending-switch-desc');
+      if (titleEl) titleEl.textContent = pEmail ? `已预约切换至 ${pEmail}` : '已预约切号';
+      if (descEl) descEl.textContent = '检测到有任务运行中，为防止 2.42+ 取消任务，将在空闲瞬间自动接力生效';
+      pendingBanner.style.display = 'flex';
+    } else {
+      pendingBanner.style.display = 'none';
+    }
+  }
+
   // 2. 渲染多账号卡片流 (支持搜索过滤 + 按 Claude 与 Gemini 5H/周限 双列矩阵展示)
   const container = document.getElementById('account-cards-container');
   if (!container) return;
@@ -876,6 +892,7 @@ function renderConfigForm() {
     rowMaxChars.style.display = custom.notify_hide_content ? 'none' : 'flex';
   }
   setCheckbox('custom-auto-switch-quota', custom.auto_switch_on_low_quota !== false);
+  setCheckbox('custom-auto-resume-after-switch', custom.auto_resume_after_switch !== false);
   setSelect('custom-auto-switch-threshold', String(custom.low_quota_threshold_pct !== undefined ? custom.low_quota_threshold_pct : 10));
   const rowThresh = document.getElementById('row-auto-switch-threshold');
   if (rowThresh) {
@@ -1421,6 +1438,7 @@ function gatherCurrentConfig(isExplicitPerf = false) {
       const rawMaxChars = parseInt(getInput('custom-notify-max-chars'));
       cfg.customization.notify_max_summary_chars = isNaN(rawMaxChars) ? 300 : Math.max(0, rawMaxChars);
       cfg.customization.auto_switch_on_low_quota = getCheckbox('custom-auto-switch-quota');
+      cfg.customization.auto_resume_after_switch = getCheckbox('custom-auto-resume-after-switch');
       const rawThresh = parseInt(getSelect('custom-auto-switch-threshold'), 10);
       cfg.customization.low_quota_threshold_pct = Number.isFinite(rawThresh)
         ? Math.max(0, rawThresh)
@@ -3033,10 +3051,14 @@ async function handleSwitchAccount(accountId) {
   if (!window.pywebview || !window.pywebview.api) return;
   showToast("正在无感热切换账号...", "info");
   const res = await window.pywebview.api.switch_account(accountId, false);
+  const isPending = Boolean(res && res.data && res.data.pending_reload);
   const activeEmail = res && res.data && Array.isArray(res.data.accounts)
     ? ((res.data.accounts.find(a => a.is_active) || {}).email || '')
     : '';
-  showToast(res && res.success && activeEmail ? `切换账号成功：${activeEmail}` : (res.message || "切换完成"), res.success ? "success" : "error");
+  showToast(
+    (res && res.success && !isPending && activeEmail) ? `切换账号成功：${activeEmail}` : (res.message || "切换完成"),
+    res.success ? (isPending ? "info" : "success") : "error"
+  );
   if (res.success) {
     if (res.data) {
       appState.account_pool = res.data;
@@ -3049,6 +3071,35 @@ async function handleSwitchAccount(accountId) {
       }
     }
     renderAccountPool();
+  }
+}
+
+async function handleCancelPendingSwitch() {
+  if (!window.pywebview || !window.pywebview.api) return;
+  try {
+    const res = await window.pywebview.api.cancel_pending_switch();
+    showToast((res && res.message) || "已取消预约切号", (res && res.success) ? "success" : "error");
+    if (res && res.data) {
+      appState.account_pool = res.data;
+      renderAccountPool();
+    }
+  } catch (e) {
+    showToast("取消预约失败: " + e, "error");
+  }
+}
+
+async function handleForcePendingSwitch() {
+  if (!window.pywebview || !window.pywebview.api) return;
+  showToast("正在立即强制切换至预约账号...", "info");
+  try {
+    const res = await window.pywebview.api.force_pending_switch();
+    showToast((res && res.message) || "切换完成", (res && res.success) ? "success" : "error");
+    if (res && res.data) {
+      appState.account_pool = res.data;
+      renderAccountPool();
+    }
+  } catch (e) {
+    showToast("强制切换失败: " + e, "error");
   }
 }
 

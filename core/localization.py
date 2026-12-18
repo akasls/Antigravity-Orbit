@@ -236,9 +236,22 @@ class LocalizationManager:
         if not staged.exists():
             return False, "未找到暂存补丁包 app.asar.new"
         last_err = ""
+        def _promote_staged_meta():
+            try:
+                meta_p = res_dir / ".localization_info.json"
+                if meta_p.exists():
+                    md = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if isinstance(md, dict) and md.get("staged_runtime_version"):
+                        md["runtime_version"] = md.pop("staged_runtime_version")
+                        md["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        meta_p.write_text(json.dumps(md, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
         for _ in range(15):
             try:
                 os.replace(str(staged), str(target))
+                _promote_staged_meta()
                 return True, "补丁包已原子替换生效"
             except Exception as e:
                 last_err = str(e)
@@ -248,6 +261,7 @@ class LocalizationManager:
                         staged.unlink()
                     except Exception:
                         pass
+                    _promote_staged_meta()
                     return True, "补丁包已写入生效"
                 except Exception as e2:
                     last_err = str(e2)
@@ -394,6 +408,30 @@ class LocalizationManager:
                 return bool(row)
         except Exception:
             return False
+
+    @classmethod
+    def get_running_main_conversation_ids(cls, limit: int = 5) -> list[str]:
+        """获取当前正在活跃运行中的顶层主会话 ID 列表（用于 2.42+ 强制切号后自动续跑被取消的任务）"""
+        try:
+            from core.config import DB_PATH
+            if not DB_PATH.exists():
+                return []
+            import sqlite3
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
+                parent_clause = "AND COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else ""
+                order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in cols else ""
+                rows = cur.execute(
+                    f"SELECT conversation_id FROM conversation_summaries "
+                    f"WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} {parent_clause} "
+                    f"{order_clause} LIMIT ?;",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [str(r[0]).strip() for r in rows if r and r[0]]
+        except Exception:
+            return []
 
     @classmethod
     def is_task_running_for_conv(cls, conv_id: str) -> bool:
@@ -1433,14 +1471,14 @@ class LocalizationManager:
             return False
 
     @classmethod
-    def hot_inject_runtime_via_cdp(cls, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    def hot_inject_runtime_via_cdp(cls, cfg: Optional[Dict[str, Any]] = None, targets: Optional[list] = None) -> bool:
         """
         【核心能力】免重启、零断连 CDP 实时热注入汉化与界面优化引擎：
         当反重力自动更新导致 preload.js 补丁被重置，或用户在 Orbit 中修改了界面/汉化/额度胶囊开关时，
         直接通过 CDP 向当前运行中的渲染进程注入最新编译的 runtime.js，立刻恢复汉化、极简侧栏、左上角设置与额度胶囊！
         """
         try:
-            targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
+            targets = list(targets) if targets is not None else cls._filter_hub_cdp_targets(cls._get_cdp_targets())
             if not targets:
                 return False
 
@@ -1475,7 +1513,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.7.9"
+    ORBIT_RUNTIME_VERSION = "3.8.0"
 
     _auto_heal_lock = threading.Lock()
 
@@ -1520,9 +1558,12 @@ class LocalizationManager:
             staged_asar = res_dir / "app.asar.new"
             meta_file = res_dir / ".localization_info.json"
             installed_rt_ver = ""
+            staged_rt_ver = ""
             if meta_file.exists():
                 try:
-                    installed_rt_ver = str(json.loads(meta_file.read_text(encoding="utf-8")).get("runtime_version") or "")
+                    meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                    installed_rt_ver = str(meta_obj.get("runtime_version") or "")
+                    staged_rt_ver = str(meta_obj.get("staged_runtime_version") or "")
                 except Exception:
                     pass
 
@@ -1538,24 +1579,34 @@ class LocalizationManager:
                 if not cls.is_running():
                     ok, _ = cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
                     repatched_asar = ok
-                elif (not staged_asar.exists()) or (installed_rt_ver != cls.ORBIT_RUNTIME_VERSION):
-                    # 反重力运行中时只后台打包暂存，不打断当前任务；若暂存版本已过旧也自动重建，等客户端退出或重启时立即替换生效
+                elif (not staged_asar.exists()) or ((staged_rt_ver or installed_rt_ver) != cls.ORBIT_RUNTIME_VERSION):
+                    # 反重力运行中时只后台打包暂存，不打断当前任务；区分 staged_runtime_version 避免误判与重复打包
                     cls.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
 
-            # 若反重力正在运行，检查渲染进程是否已挂载最新 Orbit Runtime，若未挂载或版本落后则立即通过 CDP 热注入
+            # 若反重力正在运行，逐窗口探测 Hub 渲染进程是否已挂载最新 Orbit Runtime（二次确认防瞬时繁忙误触发），仅对缺失窗口精准热注入
             if cls.is_running():
                 targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
-                need_cdp_inject = repatched_asar
-                if not need_cdp_inject and targets:
-                    active_flag = cls._cdp_eval_js(
-                        targets[0]["webSocketDebuggerUrl"],
-                        f"Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '{cls.ORBIT_RUNTIME_VERSION}')",
-                        timeout=2.0,
-                    )
-                    if not active_flag:
-                        need_cdp_inject = True
-                if need_cdp_inject and targets:
-                    cls.hot_inject_runtime_via_cdp(cfg)
+                stale_targets = []
+                if repatched_asar:
+                    stale_targets = list(targets)
+                else:
+                    probe_expr = f"Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '{cls.ORBIT_RUNTIME_VERSION}')"
+                    for t in targets:
+                        ws_url = t.get("webSocketDebuggerUrl")
+                        if not ws_url:
+                            continue
+                        probe_res = cls._cdp_eval_js(ws_url, probe_expr, timeout=2.5)
+                        if probe_res is True:
+                            continue
+                        # 瞬时繁忙返回 None 时短延迟复测一次，避免误判触发重复热注入
+                        if probe_res is None:
+                            time.sleep(0.25)
+                            probe_res = cls._cdp_eval_js(ws_url, probe_expr, timeout=2.5)
+                            if probe_res is True or probe_res is None:
+                                continue
+                        stale_targets.append(t)
+                if stale_targets:
+                    cls.hot_inject_runtime_via_cdp(cfg, targets=stale_targets)
                     cls.sync_electron_session_proxy_via_cdp()
                     return True, "已通过零中断热修复恢复反重力汉化、弹窗清理、代理与界面优化配置"
 

@@ -101,7 +101,7 @@ STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
 LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
-APP_VERSION = "3.7.9"
+APP_VERSION = "3.8.0"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -158,6 +158,7 @@ DEFAULT_CONFIG = {
         "remote_tunnel_enabled": False,      # 记住公网隧道开启状态，服务重启后自动恢复公网链接
         "remote_custom_public_url": "",      # 可选：自定义固定公网访问地址（如自有域名反代 / Tailscale Funnel）
         "auto_switch_on_low_quota": True,    # 低额度自动热切换账号 (额度低于阈值时自动免重启切换至健康账号)
+        "auto_resume_after_switch": True,    # 0%/429 强制切号打断任务后，自动向被中断会话发送续跑指令继续工作
         "low_quota_threshold_pct": 10,       # 触发自动切号的 5h 剩余额度百分比阈值 (默认 10%)
         "auto_switch_cooldown_sec": 60,      # 自动切号保护冷却 (秒，默认 60 秒，防止死循环切换)
         "start_maximized": False             # 启动时自动最大化反重力客户端窗口

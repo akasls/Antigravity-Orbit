@@ -579,8 +579,8 @@ class SingleInstanceLock:
                                     if api_obj is not None and hasattr(api_obj, "_account_mgr"):
                                         mgr = api_obj._account_mgr
                                     else:
-                                        from core.account_pool import AccountPoolManager
-                                        mgr = AccountPoolManager()
+                                        from core.account_pool import get_shared_account_pool_manager
+                                        mgr = get_shared_account_pool_manager()
                                     target_id = str(req_json.get("account_id") or "").strip()
                                     if target_id:
                                         ok_sw, desc = mgr.switch_account(target_id)

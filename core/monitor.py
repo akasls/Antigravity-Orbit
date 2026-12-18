@@ -26,6 +26,69 @@ class AntigravityMonitor:
     _usage_cache: dict[int, tuple[float, str, dict]] = {}
     _transcript_turns_cache_lock = threading.Lock()
     _transcript_turns_cache: dict[str, tuple[int, int, list[tuple[float, float, int, int, int, str]]]] = {}
+    _usage_disk_loaded: bool = False
+    _usage_disk_dirty: bool = False
+
+    @classmethod
+    def _get_usage_index_cache_path(cls) -> Path:
+        from .config import get_canonical_config_file
+        return get_canonical_config_file().parent / "usage_index_cache.json"
+
+    @classmethod
+    def _ensure_usage_disk_cache_loaded(cls):
+        """首次调用时从 usage_index_cache.json 载入已解析的 transcript 轮次摘要，实现守护进程重启后毫秒级冷启动"""
+        with cls._transcript_turns_cache_lock:
+            if cls._usage_disk_loaded:
+                return
+            cls._usage_disk_loaded = True
+            try:
+                cache_path = cls._get_usage_index_cache_path()
+                if not cache_path.exists():
+                    return
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                files = raw.get("files") if isinstance(raw, dict) else None
+                if not isinstance(files, dict):
+                    return
+                for fpath, item in files.items():
+                    if not isinstance(item, dict):
+                        continue
+                    mtime_ns = int(item.get("mtime_ns") or 0)
+                    size = int(item.get("size") or 0)
+                    raw_turns = item.get("turns")
+                    if not isinstance(raw_turns, list):
+                        continue
+                    parsed_turns = []
+                    for t in raw_turns:
+                        if isinstance(t, list) and len(t) == 6:
+                            parsed_turns.append((float(t[0]), float(t[1]), int(t[2]), int(t[3]), int(t[4]), str(t[5])))
+                    cls._transcript_turns_cache[str(fpath)] = (mtime_ns, size, parsed_turns)
+            except Exception:
+                pass
+
+    @classmethod
+    def _flush_usage_disk_cache_if_dirty(cls):
+        """将新增或变更的文件轮次索引原子持久化至磁盘（仅在有新解析时写入，控制最多保留 200 个最近文件）"""
+        with cls._transcript_turns_cache_lock:
+            if not cls._usage_disk_dirty:
+                return
+            cls._usage_disk_dirty = False
+            items = sorted(cls._transcript_turns_cache.items(), key=lambda kv: kv[1][0], reverse=True)[:200]
+            payload = {
+                "version": 1,
+                "files": {
+                    fp: {
+                        "mtime_ns": m_ns,
+                        "size": sz,
+                        "turns": [list(t) for t in turns],
+                    }
+                    for fp, (m_ns, sz, turns) in items
+                },
+            }
+        try:
+            from .config import _atomic_write_json
+            _atomic_write_json(cls._get_usage_index_cache_path(), payload)
+        except Exception:
+            pass
 
     def __init__(self):
         self.config = load_config()
@@ -458,8 +521,9 @@ class AntigravityMonitor:
         """
         按 (path, mtime_ns, size) 缓存单个 transcript.jsonl 的轮次汇总元组：
         [(end_ts, duration_sec, new_input, cache_read, output, model), ...]
-        历史未变更会话 O(1) 命中内存缓存，大幅消除冷启动/高频轮询全盘重解析开销。
+        历史未变更会话 O(1) 命中内存/磁盘缓存，大幅消除冷启动/高频轮询全盘重解析开销。
         """
+        cls._ensure_usage_disk_cache_loaded()
         with cls._transcript_turns_cache_lock:
             hit = cls._transcript_turns_cache.get(file_path)
             if hit is not None and hit[0] == mtime_ns and hit[1] == size:
@@ -532,6 +596,7 @@ class AntigravityMonitor:
             if len(cls._transcript_turns_cache) >= 256:
                 cls._transcript_turns_cache.clear()
             cls._transcript_turns_cache[file_path] = (mtime_ns, size, turns_summary)
+            cls._usage_disk_dirty = True
         return turns_summary
 
     @classmethod
@@ -667,6 +732,7 @@ class AntigravityMonitor:
             }
             with cls._usage_cache_lock:
                 cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))
+            cls._flush_usage_disk_cache_if_dirty()
             return result
 
     @classmethod
@@ -878,7 +944,7 @@ class AntigravityMonitor:
                     self._last_auto_switch_time = now_ts
                     try:
                         from .account_pool import AccountPoolManager
-                        mgr = AccountPoolManager()
+                        mgr = getattr(self, "_account_mgr", None) or AccountPoolManager()
                         sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
                         if sw_ok and new_acc:
                             summary += f"\n【已自动热切换】已免重启热切换至健康账号 {new_acc.get('email')} 接力！"
@@ -1463,9 +1529,9 @@ class AntigravityMonitor:
 
         # 记录初始账号状态基线（仅对运行期间新发生的 403 / 失效进行主动推送）
         try:
-            from .account_pool import AccountPoolManager
+            from .account_pool import get_shared_account_pool_manager
             if not hasattr(self, "_account_mgr") or not self._account_mgr:
-                self._account_mgr = AccountPoolManager()
+                self._account_mgr = get_shared_account_pool_manager()
             self._check_account_abnormal_alerts(self._account_mgr)
         except Exception:
             pass

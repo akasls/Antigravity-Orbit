@@ -1290,7 +1290,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.9")
+        self.assertEqual(APP_VERSION, "3.8.0")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -1311,7 +1311,7 @@ console.log('ALL_OK');
         if (!runtime.includes('div.absolute.left-0.top-0')) {
             throw new Error('Floating toolbar container selector missing');
         }
-        if (!runtime.includes('padding-top: 8px')) throw new Error('Compact padding-top missing');
+        if (!runtime.includes('orbit-top-settings-mounted')) throw new Error('Top settings guard missing');
         if (!runtime.includes('sidebar-search-button')) throw new Error('sidebar-search-button selector missing');
         
         // 验证关键词清单
@@ -6111,7 +6111,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.7.9"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.0"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6661,6 +6661,142 @@ console.log('MD_OK');
             self.assertEqual(cu["cache_hit_pct"], 80)
             self.assertEqual(cu["output_tokens"], 500)
         self.assertGreaterEqual(_ThreadingHTTPServer.request_queue_size, 64)
+
+    def test_v380_auto_resume_pending_banner_usage_disk_cache_auto_heal_and_singleton(self):
+        """验证 v3.8.0：强制切号自动续跑、预约切号横幅与 API、用量磁盘索引缓存、auto_heal 区分暂存版本与防抖、共享单例与死代码清理"""
+        import json
+        import time
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager, get_shared_account_pool_manager
+        from core.api_bridge import OrbitApi
+        from core.localization import LocalizationManager
+        from core.monitor import AntigravityMonitor
+        from core.remote_control import RemoteController
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. 强制切号自动续跑：force_reload=True 且 2.42+ 会取消任务时，记录运行中主会话并调度自动续跑
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-1",
+                "accounts": [
+                    {"id": "acc-1", "email": "old@test.com", "token": {"access_token": "t1", "refresh_token": "r1"}},
+                    {"id": "acc-2", "email": "new@test.com", "token": {"access_token": "t2", "refresh_token": "r2"}},
+                ],
+            }
+            AccountPoolManager.set_pending_reload(False)
+            with patch.object(mgr, "write_system_credential", return_value=(True, "OK")), \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "nt", "id_token": "jwt", "expires_in": 3599}, "")), \
+                 patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                 patch("core.localization.LocalizationManager.get_running_main_conversation_ids", return_value=["conv-interrupted-1"]), \
+                 patch("core.localization.LocalizationManager.reload_language_server", return_value=(True, "native_sync OK")), \
+                 patch("core.localization.LocalizationManager.show_desktop_floating_toast"), \
+                 patch("core.config.load_config", return_value={"customization": {"auto_resume_after_switch": True}}), \
+                 patch.object(AccountPoolManager, "_schedule_resume_interrupted_conversations") as mock_resume:
+                ok, msg = mgr.switch_account("acc-2", reload_session=True, force_reload=True)
+                self.assertTrue(ok)
+                self.assertIn("自动续跑", msg)
+                mock_resume.assert_called_once_with(["conv-interrupted-1"], "new@test.com")
+
+            # 2. 预约切号摘要字段 + OrbitApi.cancel_pending_switch / force_pending_switch
+            AccountPoolManager.set_pending_reload(True, email="new@test.com", account_id="acc-2")
+            summ = mgr.get_accounts_summary()
+            self.assertTrue(summ["pending_reload"])
+            self.assertEqual(summ["pending_account_email"], "new@test.com")
+            self.assertEqual(summ["pending_account_id"], "acc-2")
+
+            api = OrbitApi()
+            api._account_mgr = mgr
+            res_cancel = api.cancel_pending_switch()
+            self.assertTrue(res_cancel["success"])
+            self.assertFalse(AccountPoolManager.has_pending_reload())
+
+            AccountPoolManager.set_pending_reload(True, email="new@test.com", account_id="acc-2")
+            with patch.object(mgr, "switch_account", return_value=(True, "forced-ok")) as mock_sw:
+                res_force = api.force_pending_switch()
+                self.assertTrue(res_force["success"])
+                mock_sw.assert_called_once_with("acc-2", reload_session=True, force_reload=True)
+
+        # 3. 用量统计磁盘索引落盘：重启后清空内存缓存可从 usage_index_cache.json 零读盘恢复
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_brain = td_path / "brain"
+            cid = "conv-disk-idx"
+            log_dir = fake_brain / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tfile = log_dir / "transcript.jsonl"
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            tfile.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER", "created_at": now_iso}) + "\n"
+                + json.dumps({"type": "MODEL", "model": "gemini-3.1-pro", "created_at": now_iso, "input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 150}) + "\n",
+                encoding="utf-8",
+            )
+            disk_cache_path = td_path / "usage_index_cache.json"
+            with patch("core.monitor.BRAIN_DIR", fake_brain), \
+                 patch.object(AntigravityMonitor, "_get_usage_index_cache_path", return_value=disk_cache_path):
+                AntigravityMonitor._usage_cache.clear()
+                AntigravityMonitor._transcript_turns_cache.clear()
+                AntigravityMonitor._usage_disk_loaded = False
+                AntigravityMonitor._usage_disk_dirty = False
+
+                st1 = AntigravityMonitor.compute_usage_stats(days=7, force_refresh=True)
+                self.assertEqual(st1["today"]["turns"], 1)
+                self.assertEqual(st1["today"]["input_tokens"], 1000)
+                self.assertTrue(disk_cache_path.exists())
+
+                # 模拟进程重启：清空内存缓存，验证二次加载直接命中磁盘索引无需重读 transcript.jsonl
+                AntigravityMonitor._usage_cache.clear()
+                AntigravityMonitor._transcript_turns_cache.clear()
+                AntigravityMonitor._usage_disk_loaded = False
+                st2 = AntigravityMonitor.compute_usage_stats(days=7, force_refresh=True)
+                self.assertEqual(st2["today"]["turns"], 1)
+                self.assertEqual(st2["today"]["input_tokens"], 1000)
+
+        # 4. auto_heal_if_updated 瞬时繁忙返回 None 复测不误触发重复热注入 + commit_staged_asar 晋升 staged_runtime_version
+        with tempfile.TemporaryDirectory() as td:
+            res_dir = Path(td) / "resources"
+            res_dir.mkdir(parents=True, exist_ok=True)
+            (res_dir / "app.asar").write_bytes(b"old-asar")
+            (res_dir / "app.asar.new").write_bytes(b"new-asar")
+            meta_p = res_dir / ".localization_info.json"
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.0"}), encoding="utf-8")
+            c_ok, _ = LocalizationManager.commit_staged_asar(td)
+            self.assertTrue(c_ok)
+            promoted = json.loads(meta_p.read_text(encoding="utf-8"))
+            self.assertEqual(promoted.get("runtime_version"), "3.8.0")
+            self.assertNotIn("staged_runtime_version", promoted)
+
+            with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
+                 patch.object(LocalizationManager, "is_running", return_value=True), \
+                 patch.object(LocalizationManager, "_get_cdp_targets", return_value=[{"url": "http://127.0.0.1:56989/", "webSocketDebuggerUrl": "ws://127.0.0.1/page/1"}]), \
+                 patch.object(LocalizationManager, "_filter_hub_cdp_targets", side_effect=lambda x: x), \
+                 patch.object(LocalizationManager, "_cdp_eval_js", return_value=None), \
+                 patch.object(LocalizationManager, "hot_inject_runtime_via_cdp") as mock_hot:
+                healed, _ = LocalizationManager.auto_heal_if_updated({"customization": {"language": "zh-CN", "disable_auto_update": False}})
+                self.assertFalse(healed)
+                mock_hot.assert_not_called()
+
+        # 5. 共享单例、远程空闲跳过 GetCascadeTrajectorySteps、前端 UI 控件与死代码清理
+        self.assertIs(get_shared_account_pool_manager(), get_shared_account_pool_manager())
+        with patch.object(RemoteController, "_get_cached_trajectory_summaries", return_value={"cid-idle": {"status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 10}}), \
+             patch.object(RemoteController, "_call_ls_rpc") as mock_rpc:
+            ls_run, ls_q, _ = RemoteController._get_ls_trajectory_state("cid-idle", force_refresh=False)
+            self.assertFalse(ls_run)
+            self.assertEqual(ls_q, [])
+            mock_rpc.assert_not_called()
+
+        rt_js = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertNotIn("function injectQuotaBadgeStyle", rt_js)
+        self.assertNotIn("function renderQuotaUi", rt_js)
+        web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
+        web_js = (root / "core" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("pool-pending-switch-banner", web_html)
+        self.assertIn("custom-auto-resume-after-switch", web_html)
+        self.assertIn("handleCancelPendingSwitch", web_js)
+        self.assertIn("handleForcePendingSwitch", web_js)
 
 
 if __name__ == "__main__":

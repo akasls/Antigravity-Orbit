@@ -153,15 +153,21 @@ class AsarPatcher {
             throw new Error(`打包失败: ${packRes.stderr}\n${packRes.stdout}`);
         }
 
-        // 若为 --stage-only 模式，保留 app.asar.new 与元数据等待调用方关闭客户端后毫秒级原子切换
+        // 若为 --stage-only 模式，保留 app.asar.new 与独立 staged_runtime_version 等待调用方关闭客户端后毫秒级原子切换（绝不篡改当前已安装的 runtime_version）
         const metaLang = this.isEnglish ? 'en' : (this.isTraditional ? 'zh-TW' : 'zh-CN');
         if (this.options && this.options.stageOnly) {
             try {
+                let prevMeta = {};
+                if (fs.existsSync(this.metaPath)) {
+                    try { prevMeta = JSON.parse(fs.readFileSync(this.metaPath, 'utf-8')) || {}; } catch (_) {}
+                }
                 fs.writeFileSync(this.metaPath, JSON.stringify({
+                    ...prevMeta,
                     localized: true,
                     lang: metaLang,
                     version: detectedVersion,
-                    runtime_version: '3.7.9',
+                    runtime_version: prevMeta.runtime_version || '3.8.0',
+                    staged_runtime_version: '3.8.0',
                     engine: 'Antigravity-Custom-Localization',
                     updated_at: new Date().toISOString()
                 }, null, 2), 'utf-8');
@@ -184,7 +190,7 @@ class AsarPatcher {
                 localized: true,
                 lang: metaLang,
                 version: detectedVersion,
-                runtime_version: '3.7.9',
+                runtime_version: '3.8.0',
                 engine: 'Antigravity-Custom-Localization',
                 updated_at: new Date().toISOString()
             }, null, 2), 'utf-8');

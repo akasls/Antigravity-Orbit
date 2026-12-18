@@ -899,7 +899,7 @@
 
     /**
      * =========================================================================
-     * 顶部标题栏实时模型额度胶囊组件 (Top-Right Live Model Quota Badge)
+     * 后台静默配额轮询与概览统计状态 (原顶栏悬浮胶囊已下线)
      * =========================================================================
      */
     let latestQuotaData = null;
@@ -911,218 +911,6 @@
     let lastOverviewFetchTs = 0;
     let lastOverviewConvKey = '';
     let overviewSwitchDebounceTimer = null;
-
-    function injectQuotaBadgeStyle(doc = document) {
-        if (!doc || !doc.head || doc.getElementById('antigravity-quota-style')) return;
-        try {
-            const style = doc.createElement('style');
-            style.id = 'antigravity-quota-style';
-            style.textContent = `
-                @keyframes ag-spin { 100% { transform: rotate(360deg); } }
-                @keyframes ag-popover-in {
-                    from { opacity: 0; transform: translateY(-4px) scale(0.98); }
-                    to { opacity: 1; transform: translateY(0) scale(1); }
-                }
-                #antigravity-quota-root {
-                    display: inline-flex;
-                    align-items: center;
-                    margin-left: auto;
-                    margin-right: 145px;
-                    height: 26px;
-                    z-index: 99999;
-                    -webkit-app-region: no-drag !important;
-                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
-                    position: relative;
-                    user-select: none;
-                }
-                .ag-quota-pill {
-                    display: inline-flex;
-                    align-items: center;
-                    gap: 7px;
-                    padding: 2px 12px;
-                    height: 24px;
-                    border-radius: 12px;
-                    background: rgba(0, 0, 0, 0.05) !important;
-                    border: 1px solid rgba(0, 0, 0, 0.12) !important;
-                    font-size: 11.5px;
-                    font-weight: 600;
-                    color: #0f172a !important;
-                    cursor: pointer;
-                    box-sizing: border-box;
-                    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-                    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-                    opacity: 1 !important;
-                }
-                .ag-quota-pill:hover {
-                    background: rgba(0, 0, 0, 0.09) !important;
-                    border-color: rgba(0, 0, 0, 0.22) !important;
-                    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-                    color: #0f172a !important;
-                    transform: translateY(-0.5px);
-                }
-                .ag-quota-dot {
-                    width: 7px;
-                    height: 7px;
-                    border-radius: 50%;
-                    display: inline-block;
-                    flex-shrink: 0;
-                }
-                .ag-dot-green { background: #10b981; box-shadow: 0 0 5px rgba(16, 185, 129, 0.5); }
-                .ag-dot-purple { background: #8b5cf6; box-shadow: 0 0 5px rgba(139, 92, 246, 0.5); }
-                .ag-dot-yellow { background: #f59e0b; box-shadow: 0 0 5px rgba(245, 158, 11, 0.5); }
-                .ag-dot-red { background: #ef4444; box-shadow: 0 0 5px rgba(239, 68, 68, 0.5); }
-                .ag-quota-divider {
-                    width: 1px;
-                    height: 12px;
-                    background: rgba(0, 0, 0, 0.15);
-                    margin: 0 3px;
-                }
-                .ag-quota-popover {
-                    position: absolute;
-                    top: calc(100% + 8px);
-                    right: 0;
-                    width: 320px;
-                    background: #ffffff !important;
-                    border: 1px solid #e2e8f0 !important;
-                    border-radius: 12px;
-                    padding: 14px 16px;
-                    box-shadow: 0 10px 30px -4px rgba(0, 0, 0, 0.15), 0 4px 12px -2px rgba(0, 0, 0, 0.08) !important;
-                    z-index: 100000;
-                    color: #0f172a !important;
-                    font-size: 12px;
-                    display: none;
-                    box-sizing: border-box;
-                }
-                .ag-quota-popover.open {
-                    display: block;
-                    animation: ag-popover-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
-                }
-                .ag-pop-head {
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                    padding-bottom: 10px;
-                    border-bottom: 1px solid #f1f5f9;
-                    margin-bottom: 12px;
-                }
-                .ag-pop-title {
-                    font-weight: 600;
-                    font-size: 13px;
-                    color: #0f172a;
-                    display: flex;
-                    align-items: center;
-                    gap: 6px;
-                }
-                .ag-pop-refresh-btn {
-                    background: #f8fafc;
-                    border: 1px solid #e2e8f0;
-                    color: #475569;
-                    border-radius: 6px;
-                    padding: 3px 9px;
-                    cursor: pointer;
-                    font-size: 11px;
-                    font-weight: 500;
-                    display: inline-flex;
-                    align-items: center;
-                    gap: 4px;
-                    transition: all 0.2s;
-                }
-                .ag-pop-refresh-btn:hover {
-                    background: #f1f5f9;
-                    color: #0f172a;
-                    border-color: #cbd5e1;
-                }
-                .ag-group {
-                    margin-bottom: 14px;
-                }
-                .ag-group:last-of-type {
-                    margin-bottom: 8px;
-                }
-                .ag-group-name {
-                    font-size: 12px;
-                    font-weight: 600;
-                    color: #334155;
-                    margin-bottom: 8px;
-                    display: flex;
-                    align-items: center;
-                    gap: 6px;
-                }
-                .ag-meter {
-                    margin-bottom: 8px;
-                }
-                .ag-meter:last-child {
-                    margin-bottom: 0;
-                }
-                .ag-meter-row {
-                    display: flex;
-                    justify-content: space-between;
-                    font-size: 11px;
-                    margin-bottom: 4px;
-                }
-                .ag-meter-label {
-                    color: #475569;
-                    font-weight: 500;
-                }
-                .ag-meter-pct {
-                    font-weight: 600;
-                }
-                .ag-track {
-                    height: 6px;
-                    background: #f1f5f9;
-                    border: 1px solid #e2e8f0;
-                    border-radius: 3px;
-                    overflow: hidden;
-                }
-                .ag-fill {
-                    height: 100%;
-                    border-radius: 3px;
-                    transition: width 0.3s ease;
-                }
-                .ag-meter-desc {
-                    font-size: 10.5px;
-                    color: #64748b;
-                    margin-top: 3px;
-                }
-                .ag-pop-foot {
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                    margin-top: 10px;
-                    padding-top: 8px;
-                    border-top: 1px solid #f1f5f9;
-                    font-size: 10.5px;
-                    color: #94a3b8;
-                }
-            `;
-            (doc.head || doc).appendChild(style);
-        } catch (e) {}
-    }
-
-    function formatCountdown(isoString) {
-        if (!isoString) return '';
-        try {
-            const target = new Date(isoString).getTime();
-            const now = Date.now();
-            const diff = target - now;
-            if (diff <= 0) return '即将刷新';
-            const totalHours = Math.floor(diff / 3600000);
-            const minutes = Math.floor((diff % 3600000) / 60000);
-            const days = Math.floor(totalHours / 24);
-            const hours = totalHours % 24;
-            if (days > 0) return `距离刷新还有 ${days} 天 ${hours} 小时`;
-            if (hours > 0) return `距离刷新还有 ${hours} 小时 ${minutes} 分钟`;
-            return `距离刷新还有 ${minutes} 分钟`;
-        } catch (e) {
-            return '';
-        }
-    }
-
-    function getModelColor(pct, isGemini = true) {
-        if (pct < 20) return { dot: 'ag-dot-red', color: '#ef4444' };
-        if (pct < 50) return { dot: 'ag-dot-yellow', color: '#d97706' };
-        if (isGemini) return { dot: 'ag-dot-green', color: '#059669' };
-        return { dot: 'ag-dot-purple', color: '#7c3aed' };
-    }
 
     /**
      * 动态提取 CSRF Token (穿透 Electron contextIsolation 独立沙箱隔离)
@@ -1255,123 +1043,6 @@
                 timeWeekly: cWeekly ? cWeekly.resetTime : null
             }
         };
-    }
-
-    /**
-     * 渲染模型额度顶部胶囊与详情弹窗
-     */
-    function renderQuotaUi() {
-        const root = document.getElementById('antigravity-quota-root');
-        if (!root) return;
-
-        const info = parseQuotaBuckets(latestQuotaData);
-        const g5h = info.gemini.pct5h;
-        const c5h = info.claude.pct5h;
-        const gColor = getModelColor(g5h, true);
-        const cColor = getModelColor(c5h, false);
-
-        const pill = root.querySelector('.ag-quota-pill');
-        if (pill) {
-            pill.title = `Gemini: 5H ${info.gemini.pct5h}% | 周限 ${info.gemini.pctWeekly}%\nClaude: 5H ${info.claude.pct5h}% | 周限 ${info.claude.pctWeekly}%\n点击展开详情`;
-            pill.innerHTML = `
-                <span class="ag-quota-dot ${gColor.dot}"></span>
-                <span>Gemini 5H ${g5h}%</span>
-                <span class="ag-quota-divider"></span>
-                <span class="ag-quota-dot ${cColor.dot}"></span>
-                <span>Claude 5H ${c5h}%</span>
-            `;
-        }
-
-        const popover = root.querySelector('.ag-quota-popover');
-        if (popover) {
-            const timeStr = lastFetchTime ? lastFetchTime.toTimeString().split(' ')[0] : '--:--:--';
-            const gWeekColor = getModelColor(info.gemini.pctWeekly, true);
-            const cWeekColor = getModelColor(info.claude.pctWeekly, false);
-
-            popover.innerHTML = `
-                <div class="ag-pop-head">
-                    <div class="ag-pop-title">
-                        <span>📊</span>
-                        <span>模型额度详情</span>
-                    </div>
-                    <button class="ag-pop-refresh-btn" type="button" title="点击立即刷新额度">
-                        <span class="ag-spin-icon">🔄</span>
-                        <span>刷新</span>
-                    </button>
-                </div>
-                
-                <div class="ag-group">
-                    <div class="ag-group-name">
-                        <span class="ag-quota-dot ${gColor.dot}"></span>
-                        <span>Gemini 模型</span>
-                    </div>
-                    <div class="ag-meter">
-                        <div class="ag-meter-row">
-                            <span class="ag-meter-label">5小时限制剩余</span>
-                            <span class="ag-meter-pct" style="color: ${gColor.color}">${info.gemini.pct5h}%</span>
-                        </div>
-                        <div class="ag-track">
-                            <div class="ag-fill" style="width: ${info.gemini.pct5h}%; background: ${gColor.color}"></div>
-                        </div>
-                        <div class="ag-meter-desc">${formatCountdown(info.gemini.time5h)}</div>
-                    </div>
-                    <div class="ag-meter" style="margin-top: 6px;">
-                        <div class="ag-meter-row">
-                            <span class="ag-meter-label">周限制剩余</span>
-                            <span class="ag-meter-pct" style="color: ${gWeekColor.color}">${info.gemini.pctWeekly}%</span>
-                        </div>
-                        <div class="ag-track">
-                            <div class="ag-fill" style="width: ${info.gemini.pctWeekly}%; background: ${gWeekColor.color}"></div>
-                        </div>
-                        <div class="ag-meter-desc">${formatCountdown(info.gemini.timeWeekly)}</div>
-                    </div>
-                </div>
-
-                <div class="ag-group">
-                    <div class="ag-group-name">
-                        <span class="ag-quota-dot ${cColor.dot}"></span>
-                        <span>Claude & GPT 模型</span>
-                    </div>
-                    <div class="ag-meter">
-                        <div class="ag-meter-row">
-                            <span class="ag-meter-label">5小时限制剩余</span>
-                            <span class="ag-meter-pct" style="color: ${cColor.color}">${info.claude.pct5h}%</span>
-                        </div>
-                        <div class="ag-track">
-                            <div class="ag-fill" style="width: ${info.claude.pct5h}%; background: ${cColor.color}"></div>
-                        </div>
-                        <div class="ag-meter-desc">${formatCountdown(info.claude.time5h)}</div>
-                    </div>
-                    <div class="ag-meter" style="margin-top: 6px;">
-                        <div class="ag-meter-row">
-                            <span class="ag-meter-label">周限制剩余</span>
-                            <span class="ag-meter-pct" style="color: ${cWeekColor.color}">${info.claude.pctWeekly}%</span>
-                        </div>
-                        <div class="ag-track">
-                            <div class="ag-fill" style="width: ${info.claude.pctWeekly}%; background: ${cWeekColor.color}"></div>
-                        </div>
-                        <div class="ag-meter-desc">${formatCountdown(info.claude.timeWeekly)}</div>
-                    </div>
-                </div>
-
-                <div class="ag-pop-foot">
-                    <span>更新于 ${timeStr}</span>
-                    <span>Antigravity Orbit</span>
-                </div>
-            `;
-
-            const refBtn = popover.querySelector('.ag-pop-refresh-btn');
-            if (refBtn) {
-                refBtn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    const icon = refBtn.querySelector('.ag-spin-icon');
-                    if (icon) icon.style.animation = 'ag-spin 0.6s linear infinite';
-                    fetchQuotaSummary().finally(() => {
-                        if (icon) icon.style.animation = 'none';
-                    });
-                });
-            }
-        }
     }
 
     /**
@@ -1950,7 +1621,6 @@
                 const data = await res.json();
                 latestQuotaData = data;
                 lastFetchTime = new Date();
-                renderQuotaUi();
                 checkQuotaLimits(data);
                 return data;
             }
@@ -1986,7 +1656,6 @@
                     };
                     latestQuotaData = synth;
                     lastFetchTime = new Date();
-                    renderQuotaUi();
                     checkQuotaLimits(synth);
                     return synth;
                 }
@@ -2002,7 +1671,7 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.7.9';
+        window.__orbitRuntimeVersion = '3.8.0';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}

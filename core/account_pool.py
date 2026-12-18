@@ -326,6 +326,17 @@ class AccountPoolManager:
             pass
 
     @classmethod
+    def get_pending_account_email(cls) -> str:
+        """获取预约切号的目标账号邮箱"""
+        if cls._pending_account_email:
+            return cls._pending_account_email
+        try:
+            from core.config import load_state
+            return str(load_state().get("pending_account_email") or "").strip()
+        except Exception:
+            return ""
+
+    @classmethod
     def get_pending_account_id(cls) -> str:
         """获取预约切号的目标账号 ID（用于 2.42+ 延迟写入凭据防中断）"""
         if cls._pending_account_id:
@@ -1690,6 +1701,8 @@ class AccountPoolManager:
             "low_or_exhausted": low_or_exhausted,
             "active_account_id": primary_active_id,
             "pending_reload": self.has_pending_reload(),
+            "pending_account_email": self.get_pending_account_email() if self.has_pending_reload() else "",
+            "pending_account_id": self.get_pending_account_id() if self.has_pending_reload() else "",
             "accounts": accounts_list
         }
 
@@ -2262,22 +2275,22 @@ class AccountPoolManager:
             # 2.42+ language_server 在检测到系统凭据切换为不同账号时，会触发 onAuthSessionReplacedWithScope -> cancelAuthSessionWork，
             # 强制取消所有正在运行的会话 (kill_background_tasks=true)。
             # 因此当存在活跃任务且非紧急强制切号 (force_reload=False) 时，严禁提前覆盖系统凭据，改为预约切号，待任务空闲后秒级自动接力！
-            if reload_session and not force_reload:
+            interrupted_conv_ids: List[str] = []
+            if reload_session:
                 try:
                     from core.localization import LocalizationManager
-                    if (
-                        LocalizationManager.is_running()
-                        and LocalizationManager.is_any_task_running()
-                        and LocalizationManager.does_native_sync_cancel_running_tasks()
-                    ):
-                        self.set_pending_reload(True, email=target_email, account_id=account_id)
-                        self._start_pending_reload_watcher()
-                        try:
-                            tip = toast_message or f"已预约切换账号：{target_email}"
-                            LocalizationManager.show_desktop_floating_toast(f"{tip}（任务执行中，完成后自动秒切不中断）")
-                        except Exception:
-                            pass
-                        return True, f"已预约切换至账号: {target_email}（检测到 Antigravity 2.42+ 有任务运行中，已启用零中断保护：暂不覆盖凭据以免取消当前任务，将在任务完成后自动热切换生效）"
+                    if LocalizationManager.is_running() and LocalizationManager.does_native_sync_cancel_running_tasks():
+                        if not force_reload and LocalizationManager.is_any_task_running():
+                            self.set_pending_reload(True, email=target_email, account_id=account_id)
+                            self._start_pending_reload_watcher()
+                            try:
+                                tip = toast_message or f"已预约切换账号：{target_email}"
+                                LocalizationManager.show_desktop_floating_toast(f"{tip}（任务执行中，完成后自动秒切不中断）")
+                            except Exception:
+                                pass
+                            return True, f"已预约切换至账号: {target_email}（检测到 Antigravity 2.42+ 有任务运行中，已启用零中断保护：暂不覆盖凭据以免取消当前任务，将在任务完成后自动热切换生效）"
+                        if force_reload:
+                            interrupted_conv_ids = LocalizationManager.get_running_main_conversation_ids(limit=4)
                 except Exception:
                     pass
 
@@ -2294,6 +2307,7 @@ class AccountPoolManager:
             )
 
             reload_msg = ""
+            resumed_note = ""
             if reload_session:
                 try:
                     from core.localization import LocalizationManager
@@ -2305,6 +2319,12 @@ class AccountPoolManager:
                         if r_ok:
                             self.set_pending_reload(False)
                             reload_msg = f"（已无感热重载生效，反重力窗口保持打开：{r_desc}）"
+                            if interrupted_conv_ids:
+                                from core.config import load_config
+                                auto_resume = bool((load_config().get("customization") or {}).get("auto_resume_after_switch", True))
+                                if auto_resume:
+                                    self._schedule_resume_interrupted_conversations(interrupted_conv_ids, target_email)
+                                    resumed_note = f"（已预约自动续跑 {len(interrupted_conv_ids)} 个被中断任务）"
                         elif not force_reload and LocalizationManager.is_any_task_running():
                             self.set_pending_reload(True, email=target_acc.get("email", ""))
                             self._start_pending_reload_watcher()
@@ -2323,11 +2343,45 @@ class AccountPoolManager:
                 tip = toast_message or f"切换账号成功：{target_acc.get('email', '')}"
                 if reload_session and self.has_pending_reload():
                     tip = f"{tip}（任务完成后自动生效）"
+                elif resumed_note:
+                    tip = f"{tip}{resumed_note}"
                 LocalizationManager.show_desktop_floating_toast(tip)
             except Exception:
                 pass
 
-            return True, f"已成功切换至账号: {target_acc.get('email')}{reload_msg}"
+            return True, f"已成功切换至账号: {target_acc.get('email')}{reload_msg}{resumed_note}"
+
+    @classmethod
+    def _schedule_resume_interrupted_conversations(cls, conv_ids: List[str], new_email: str = "", delay_sec: float = 2.6):
+        """在 2.42+ 强制切号完成且新账号认证就绪后，向此前被 cancelAuthSessionWork 中断的主会话自动发送轻量续跑指令"""
+        clean_ids = [str(c).strip() for c in (conv_ids or []) if str(c).strip()]
+        if not clean_ids:
+            return
+
+        def _worker():
+            try:
+                time.sleep(max(0.5, float(delay_sec)))
+                from core.localization import LocalizationManager
+                from core.remote_control import RemoteController
+                from core.utils import Logger
+                resume_prompt = "已自动切换至新账号，请继续完成刚才中断的任务。"
+                resumed_cnt = 0
+                for cid in clean_ids:
+                    try:
+                        # 若该会话已自行恢复运行则不重复发送
+                        if LocalizationManager.is_task_running_for_conv(cid):
+                            continue
+                        res = RemoteController.send_message(resume_prompt, conv_id=cid)
+                        if isinstance(res, dict) and res.get("success"):
+                            resumed_cnt += 1
+                    except Exception:
+                        continue
+                if resumed_cnt > 0:
+                    Logger.log(f"【切号自动续跑】已向 {resumed_cnt} 个被中断任务发送续跑指令 (当前账号: {new_email or '新账号'})")
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="OrbitAutoResumeAfterSwitch", daemon=True).start()
 
     def get_ranked_healthy_accounts(self, exclude_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """按综合健康得分从高到低返回所有可用的健康备用账号列表 (严格排除失效/受限/耗尽/异常账号)"""
@@ -2939,4 +2993,19 @@ class AccountPoolManager:
                 self._oauth_server = None
             if self._oauth_state == "waiting":
                 self._oauth_state = "idle"
+
+
+_SHARED_ACCOUNT_POOL_LOCK = threading.Lock()
+_SHARED_ACCOUNT_POOL_MGR: Optional[AccountPoolManager] = None
+
+
+def get_shared_account_pool_manager() -> AccountPoolManager:
+    """获取进程级共享 AccountPoolManager 单例，避免高频轮询反复实例化与重复读盘"""
+    global _SHARED_ACCOUNT_POOL_MGR
+    if _SHARED_ACCOUNT_POOL_MGR is None:
+        with _SHARED_ACCOUNT_POOL_LOCK:
+            if _SHARED_ACCOUNT_POOL_MGR is None:
+                _SHARED_ACCOUNT_POOL_MGR = AccountPoolManager()
+    return _SHARED_ACCOUNT_POOL_MGR
+
 

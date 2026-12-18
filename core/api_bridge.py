@@ -1176,6 +1176,38 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "message": f"切换账号异常: {e}"}
 
+    def cancel_pending_switch(self) -> dict:
+        """取消当前排队等待的预约切号"""
+        try:
+            self._account_mgr.set_pending_reload(False)
+            pool = self._account_mgr.get_accounts_summary()
+            return {"success": True, "message": "已取消预约切号", "data": pool}
+        except Exception as e:
+            return {"success": False, "message": f"取消预约失败: {e}"}
+
+    def force_pending_switch(self) -> dict:
+        """立即强制执行当前预约的切号（不等待任务结束）"""
+        try:
+            pending_aid = self._account_mgr.get_pending_account_id()
+            pending_email = self._account_mgr.get_pending_account_email()
+            if pending_aid:
+                self._account_mgr.set_pending_reload(False)
+                ok, msg = self._account_mgr.switch_account(
+                    pending_aid,
+                    reload_session=True,
+                    force_reload=True,
+                )
+                pool = self._account_mgr.get_accounts_summary()
+                return {"success": ok, "message": msg, "data": pool}
+            if self._account_mgr.has_pending_reload():
+                ok, msg = LocalizationManager.reload_language_server(force=True, expected_email=pending_email)
+                self._account_mgr.set_pending_reload(False)
+                pool = self._account_mgr.get_accounts_summary()
+                return {"success": ok, "message": msg, "data": pool}
+            return {"success": False, "message": "当前没有等待中的预约切号"}
+        except Exception as e:
+            return {"success": False, "message": f"强制切换异常: {e}"}
+
     def auto_switch_account(self, threshold_pct: float = 10.0, force: bool = False) -> dict:
         """根据当前额度自动挑选最优账号进行热切换"""
         try:
