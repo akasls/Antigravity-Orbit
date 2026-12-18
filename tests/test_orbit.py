@@ -6356,15 +6356,17 @@ console.log('MD_OK');
             res_dir.mkdir(parents=True)
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-242-asar")
-            with patch.object(LocalizationManager, "is_running", return_value=True):
+            self.assertTrue(LocalizationManager.has_staged_asar(install_dir=td))
+            with patch.object(LocalizationManager, "_is_antigravity_running_fast", return_value=True):
                 ok_run, _ = LocalizationManager.commit_staged_asar_if_idle(install_dir=td)
                 self.assertFalse(ok_run)
                 self.assertEqual((res_dir / "app.asar").read_bytes(), b"old-asar")
-            with patch.object(LocalizationManager, "is_running", return_value=False):
+            with patch.object(LocalizationManager, "_is_antigravity_running_fast", return_value=False):
                 ok_idle, _ = LocalizationManager.commit_staged_asar_if_idle(install_dir=td)
                 self.assertTrue(ok_idle)
                 self.assertEqual((res_dir / "app.asar").read_bytes(), b"new-242-asar")
                 self.assertFalse((res_dir / "app.asar.new").exists())
+                self.assertFalse(LocalizationManager.has_staged_asar(install_dir=td))
 
 
 if __name__ == "__main__":

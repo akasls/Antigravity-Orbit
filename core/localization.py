@@ -252,6 +252,34 @@ class LocalizationManager:
         return False, f"替换 app.asar 失败: {last_err}"
 
     @classmethod
+    def has_staged_asar(cls, install_dir: Optional[str] = None) -> bool:
+        """极速检测是否存在待提交的 app.asar.new 暂存补丁包"""
+        try:
+            target_dir = cls._fallback_detect_dir(install_dir)
+            if not target_dir:
+                return False
+            for res_dir in (Path(target_dir) / "resources", Path(target_dir) / "Contents" / "Resources", Path(target_dir)):
+                if (res_dir / "app.asar.new").exists():
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def _is_antigravity_running_fast(cls) -> bool:
+        """免子进程极速检测 Antigravity 是否正在运行（优先 psutil，兜底 is_running）"""
+        if sys.platform == "win32":
+            try:
+                import psutil
+                for p in psutil.process_iter(["name"]):
+                    if (p.info.get("name") or "").lower() == "antigravity.exe":
+                        return True
+                return False
+            except Exception:
+                pass
+        return cls.is_running()
+
+    @classmethod
     def commit_staged_asar_if_idle(cls, install_dir: Optional[str] = None) -> Tuple[bool, str]:
         """快速检测是否存在暂存补丁包 app.asar.new；仅在存在且客户端已退出时毫秒级原子替换（无暂存包时零子进程开销）"""
         try:
@@ -266,7 +294,7 @@ class LocalizationManager:
             staged = res_dir / "app.asar.new"
             if not staged.exists():
                 return False, ""
-            if cls.is_running():
+            if cls._is_antigravity_running_fast():
                 return False, ""
             return cls.commit_staged_asar(str(target_dir))
         except Exception:

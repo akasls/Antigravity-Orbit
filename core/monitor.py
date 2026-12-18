@@ -1473,6 +1473,23 @@ class AntigravityMonitor:
         pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
         self.initialize_state_if_needed(pattern)
 
+        def _sleep_and_watch_staged(sec: float):
+            sleep_sec = float(sec or 3.0)
+            try:
+                from core.localization import LocalizationManager
+                if LocalizationManager.has_staged_asar():
+                    deadline = time.time() + max(0.25, sleep_sec)
+                    while self._running and time.time() < deadline:
+                        c_ok, c_msg = LocalizationManager.commit_staged_asar_if_idle()
+                        if c_ok:
+                            Logger.log(f"【补丁秒级生效】{c_msg}")
+                            break
+                        time.sleep(min(0.25, max(0.05, deadline - time.time())))
+                    return
+            except Exception:
+                pass
+            time.sleep(sleep_sec)
+
         try:
             while self._running:
                 try:
@@ -1480,7 +1497,7 @@ class AntigravityMonitor:
                     self.config = load_config()
                     self._sync_telegram_poller()
                     if not self.config.get("enabled", True):
-                        time.sleep(self.config.get("scan_interval", 3.0))
+                        _sleep_and_watch_staged(self.config.get("scan_interval", 3.0))
                         continue
 
                     now_ts = time.time()
@@ -1602,7 +1619,7 @@ class AntigravityMonitor:
 
                     active_notifiers = get_active_notifiers(self.config)
                     if not active_notifiers and not auto_switch_enabled:
-                        time.sleep(self.config.get("scan_interval", 3.0))
+                        _sleep_and_watch_staged(self.config.get("scan_interval", 3.0))
                         continue
 
                     now = time.time()
@@ -1628,7 +1645,7 @@ class AntigravityMonitor:
                 except Exception as loop_err:
                     Logger.log(f"主循环保护捕获异常: {loop_err}", echo=False)
 
-                time.sleep(self.config.get("scan_interval", 3.0))
+                _sleep_and_watch_staged(self.config.get("scan_interval", 3.0))
         finally:
             if self._tg_poller is not None:
                 try:
