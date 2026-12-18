@@ -65,9 +65,13 @@ def is_orbit_daemon_running(port: int = 49222) -> bool:
     return False
 
 
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+
+
 class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = not sys.platform.startswith("win")
     daemon_threads = True
+    request_queue_size = 64
 
     def server_bind(self):
         if sys.platform.startswith("win"):
@@ -78,6 +82,14 @@ class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
                 except Exception:
                     pass
         super().server_bind()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            return
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054, 10058):
+            return
+        super().handle_error(request, client_address)
 
 
 class SingleInstanceLock:
@@ -177,18 +189,36 @@ class SingleInstanceLock:
                             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                             self.send_header("Access-Control-Allow-Headers", "Content-Type, x-codeium-csrf-token, Authorization")
 
+                    def _safe_write(self, data: bytes) -> bool:
+                        try:
+                            self.wfile.write(data)
+                            return True
+                        except _CLIENT_DISCONNECT_ERRORS:
+                            return False
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) in (10053, 10054, 10058):
+                                return False
+                            raise
+
                     def _send_json(self, status_code: int, payload: dict, extra_headers: dict | None = None):
                         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-                        self.send_response(status_code)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Cache-Control", "no-store")
-                        self._send_cors_headers()
-                        if extra_headers:
-                            for hk, hv in extra_headers.items():
-                                self.send_header(hk, hv)
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
+                        try:
+                            self.send_response(status_code)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self._send_cors_headers()
+                            if extra_headers:
+                                for hk, hv in extra_headers.items():
+                                    self.send_header(hk, hv)
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self._safe_write(body)
+                        except _CLIENT_DISCONNECT_ERRORS:
+                            return
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) in (10053, 10054, 10058):
+                                return
+                            raise
 
                     def _serve_static_file(self, base_dir: Path, rel_path: str):
                         target = (base_dir / rel_path).resolve()
@@ -205,13 +235,20 @@ class SingleInstanceLock:
                                 ctype = "application/octet-stream"
                             if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                                 ctype += "; charset=utf-8"
-                            self.send_response(200)
-                            self.send_header("Content-Type", ctype)
-                            self.send_header("Cache-Control", "no-store")
-                            self._send_cors_headers()
-                            self.send_header("Content-Length", str(len(content)))
-                            self.end_headers()
-                            self.wfile.write(content)
+                            try:
+                                self.send_response(200)
+                                self.send_header("Content-Type", ctype)
+                                self.send_header("Cache-Control", "no-store")
+                                self._send_cors_headers()
+                                self.send_header("Content-Length", str(len(content)))
+                                self.end_headers()
+                                self._safe_write(content)
+                            except _CLIENT_DISCONNECT_ERRORS:
+                                return
+                            except OSError as exc:
+                                if getattr(exc, "winerror", None) in (10053, 10054, 10058):
+                                    return
+                                raise
                             return
                         self.send_response(404)
                         self.end_headers()
@@ -326,7 +363,7 @@ class SingleInstanceLock:
                                 self.send_header("X-Content-Type-Options", "nosniff")
                                 self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
                                 self.end_headers()
-                                self.wfile.write(blob)
+                                self._safe_write(blob)
                                 return
                             if req_path == "/api/remote/messages":
                                 cid = (qs.get("conv_id") or [""])[0]
@@ -418,7 +455,7 @@ class SingleInstanceLock:
                                 self._send_cors_headers()
                                 self.send_header("Content-Length", str(len(zip_bytes)))
                                 self.end_headers()
-                                self.wfile.write(zip_bytes)
+                                self._safe_write(zip_bytes)
                             except Exception as err:
                                 self._send_json(500, {"success": False, "error": str(err)})
                             return
@@ -539,8 +576,11 @@ class SingleInstanceLock:
                                     self._send_json(200, res)
                                     return
                                 if req_path == "/api/remote/switch_account":
-                                    from core.account_pool import AccountPoolManager
-                                    mgr = AccountPoolManager()
+                                    if api_obj is not None and hasattr(api_obj, "_account_mgr"):
+                                        mgr = api_obj._account_mgr
+                                    else:
+                                        from core.account_pool import AccountPoolManager
+                                        mgr = AccountPoolManager()
                                     target_id = str(req_json.get("account_id") or "").strip()
                                     if target_id:
                                         ok_sw, desc = mgr.switch_account(target_id)
@@ -702,7 +742,10 @@ class SingleInstanceLock:
                 self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
                 self.server_thread.start()
                 return True
-            except Exception:
+            except OSError:
+                return False
+            except Exception as err:
+                Logger.log(f"[单实例服务] HTTP 服务初始化异常: {err}", echo=False)
                 return False
         else:
             try:
@@ -734,6 +777,7 @@ class SingleInstanceLock:
 class Logger:
     MAX_LOG_BYTES = 2 * 1024 * 1024   # 超过 2MB 时自动截断，防止长期运行无限膨胀
     KEEP_LOG_BYTES = 512 * 1024       # 截断后保留最新 512KB 日志
+    _io_lock = threading.Lock()
 
     @classmethod
     def _rotate_if_needed(cls, log_path: Path):
@@ -762,9 +806,10 @@ class Logger:
             print(formatted)
         try:
             log_path = Path(LOG_FILE)
-            Logger._rotate_if_needed(log_path)
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(formatted + "\n")
+            with Logger._io_lock:
+                Logger._rotate_if_needed(log_path)
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(formatted + "\n")
         except Exception:
             pass
 

@@ -199,7 +199,7 @@ class OrbitApi:
                 if st.get("installed") and not st.get("asar_patched"):
                     threading.Thread(
                         target=LocalizationManager.install,
-                        kwargs={"tw": is_tw, "en": is_en, "no_kill": True, "stream_output": False},
+                        kwargs={"tw": is_tw, "en": is_en, "no_kill": True, "stream_output": False, "stage_only": True},
                         daemon=True
                     ).start()
             else:
@@ -241,12 +241,12 @@ class OrbitApi:
             is_en = (lang == "en")
 
             if LocalizationManager.is_any_task_running():
-                LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
+                LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
                 LocalizationManager.hot_inject_runtime_via_cdp(cfg)
                 LocalizationManager.sync_electron_session_proxy_via_cdp()
                 return {
                     "success": True,
-                    "message": "检测到反重力正在执行任务，为防止掉线已自动转为【免重启热注入】并同步磁盘补丁！"
+                    "message": "检测到反重力正在执行任务，为防止掉线已自动转为【免重启热注入】并暂存磁盘补丁！"
                 }
 
             # 两阶段原子重启：
@@ -299,14 +299,14 @@ class OrbitApi:
             is_tw = (lang == "zh-TW")
             is_en = (lang == "en")
 
-            # 零中断保护：若反重力当前有对话任务正在运行，严禁强杀进程，直接免杀写盘 + CDP 实时热注入
+            # 零中断保护：若反重力当前有对话任务正在运行，严禁强杀进程，直接免杀暂存写盘 + CDP 实时热注入
             if LocalizationManager.is_any_task_running():
-                LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False)
+                LocalizationManager.install(tw=is_tw, en=is_en, no_kill=True, stream_output=False, stage_only=True)
                 LocalizationManager.hot_inject_runtime_via_cdp(cfg)
                 LocalizationManager.sync_electron_session_proxy_via_cdp()
                 return {
                     "success": True,
-                    "message": "配置已保存！检测到反重力正在执行任务，已免重启热注入汉化与代理（零掉线），底层补丁已同步写入磁盘！"
+                    "message": "配置已保存！检测到反重力正在执行任务，已免重启热注入汉化与代理（零掉线），底层补丁已暂存就绪！"
                 }
 
             # 两阶段原子重启：先在反重力运行期间把补丁完整打包到 app.asar.new，再毫秒级关停 -> 替换 -> 自动拉起

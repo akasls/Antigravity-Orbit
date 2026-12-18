@@ -110,7 +110,7 @@ class AsarPatcher {
         }
 
         // 3. 读取目标客户端版本号并执行补丁注入
-        let detectedVersion = '2.36.0';
+        let detectedVersion = '2.42.0';
         try {
             const pkgPath = path.join(this.tempDir, 'package.json');
             if (fs.existsSync(pkgPath)) {
@@ -126,6 +126,8 @@ class AsarPatcher {
                 this._patchMenu();
                 this._patchTray();
                 this._patchLoadingOverlay();
+                this._patchCustomWindowControls();
+                this._patchMainDialogs();
             }
             this._patchUpdater();
             this._patchPerformanceAndTelemetry();
@@ -159,7 +161,7 @@ class AsarPatcher {
                     localized: true,
                     lang: metaLang,
                     version: detectedVersion,
-                    runtime_version: '3.7.8',
+                    runtime_version: '3.7.9',
                     engine: 'Antigravity-Custom-Localization',
                     updated_at: new Date().toISOString()
                 }, null, 2), 'utf-8');
@@ -182,7 +184,7 @@ class AsarPatcher {
                 localized: true,
                 lang: metaLang,
                 version: detectedVersion,
-                runtime_version: '3.7.8',
+                runtime_version: '3.7.9',
                 engine: 'Antigravity-Custom-Localization',
                 updated_at: new Date().toISOString()
             }, null, 2), 'utf-8');
@@ -327,6 +329,18 @@ try {
                 ipcContent = ipcContent.replace(targetRegex, '$1 /* ORBIT_IDE_INSTALLED_PATCHED */ return true;');
                 fs.writeFileSync(ipcPath, ipcContent, 'utf-8');
                 console.log('[补丁] ipcHandlers.js 已设置 ide:is-installed 恒为 true (隐藏右上角安装 IDE 按钮)。');
+            }
+        }
+
+        // 3. 兼容 Antigravity 2.42.0+：抑制启动时弹出的 IDE 安装引导向导 (dist/ideInstall/constants.js)
+        const ideConstPath = path.join(this.tempDir, 'dist', 'ideInstall', 'constants.js');
+        if (fs.existsSync(ideConstPath)) {
+            let icContent = fs.readFileSync(ideConstPath, 'utf-8');
+            const wizardFnRegex = /(async\s+function\s+shouldShowIdeInstallWizard\s*\([^)]*\)\s*\{)/;
+            if (wizardFnRegex.test(icContent) && !icContent.includes('/* ORBIT_IDE_WIZARD_DISABLED */')) {
+                icContent = icContent.replace(wizardFnRegex, '$1 /* ORBIT_IDE_WIZARD_DISABLED */ return false;');
+                fs.writeFileSync(ideConstPath, icContent, 'utf-8');
+                console.log('[补丁] ideInstall/constants.js 已抑制 2.42.0+ 启动 IDE 安装推广向导。');
             }
         }
     }
@@ -537,6 +551,59 @@ try {
             content = content.replace(target, replacement);
             fs.writeFileSync(loadingPath, content, 'utf-8');
             console.log('[注入] loadingOverlay.js 启动页文字注入成功。');
+        }
+    }
+
+    _patchCustomWindowControls() {
+        const cwcPath = path.join(this.tempDir, 'dist', 'customWindowControls.js');
+        if (!fs.existsSync(cwcPath)) return;
+
+        let content = fs.readFileSync(cwcPath, 'utf-8');
+        const labelsRegex = /const\s+WINDOW_CONTROL_LABELS\s*=\s*\{[\s\S]*?minimize:\s*'Minimize'[\s\S]*?maximize:\s*'Maximize'[\s\S]*?close:\s*'Close'[\s\S]*?\};/;
+        if (labelsRegex.test(content) && !content.includes('/* === WINDOW_CONTROLS_I18N === */')) {
+            const labelsBlock = this.isTraditional
+                ? `/* === WINDOW_CONTROLS_I18N === */\nconst WINDOW_CONTROL_LABELS = {\n    minimize: '最小化',\n    maximize: '最大化',\n    close: '關閉',\n};`
+                : `/* === WINDOW_CONTROLS_I18N === */\nconst WINDOW_CONTROL_LABELS = {\n    minimize: '最小化',\n    maximize: '最大化',\n    close: '关闭',\n};`;
+            content = content.replace(labelsRegex, labelsBlock);
+            fs.writeFileSync(cwcPath, content, 'utf-8');
+            console.log('[注入] customWindowControls.js 2.42.0+ 窗口控制按钮提示汉化成功。');
+        }
+    }
+
+    _patchMainDialogs() {
+        const mainPath = path.join(this.tempDir, 'dist', 'main.js');
+        if (!fs.existsSync(mainPath)) return;
+
+        let content = fs.readFileSync(mainPath, 'utf-8');
+        let changed = false;
+
+        // 1. 兼容 Antigravity 2.42.0+ 退出确认原生对话框 (保留 defaultId: 1, cancelId: 0)
+        const quitDialogRegex = /buttons:\s*\[\s*'Cancel'\s*,\s*'Quit'\s*\]\s*,([\s\S]{0,120}?)title:\s*'Confirm Quit'\s*,\s*message:\s*'Are you sure you want to quit\?'\s*,\s*detail:\s*'There may be agents or background tasks running\.'\s*,/;
+        if (quitDialogRegex.test(content) && !content.includes('/* === MAIN_QUIT_DIALOG_I18N === */')) {
+            const quitRepl = this.isTraditional
+                ? `/* === MAIN_QUIT_DIALOG_I18N === */ buttons: ['取消', '結束'],$1title: '確認結束',\n        message: '確定要結束 Antigravity 嗎？',\n        detail: '目前可能仍有智能體或背景任務正在執行。',`
+                : `/* === MAIN_QUIT_DIALOG_I18N === */ buttons: ['取消', '退出'],$1title: '确认退出',\n        message: '确定要退出 Antigravity 吗？',\n        detail: '当前可能仍有智能体或后台任务正在运行。',`;
+            content = content.replace(quitDialogRegex, quitRepl);
+            changed = true;
+        }
+
+        // 2. 兼容 Antigravity 2.42.0+ WSL 发行版缺失提示框
+        const wslTitleTarget = "title: 'WSL distro not found',";
+        if (content.includes(wslTitleTarget)) {
+            content = content.replace(
+                wslTitleTarget,
+                this.isTraditional ? "title: '找不到 WSL 發行版'," : "title: '未找到 WSL 发行版',"
+            );
+            content = content.replace(
+                "detail: 'Antigravity opened on Windows instead.',",
+                this.isTraditional ? "detail: 'Antigravity 已改為在 Windows 本機開啟。'," : "detail: 'Antigravity 已改为在 Windows 本地打开。',"
+            );
+            changed = true;
+        }
+
+        if (changed) {
+            fs.writeFileSync(mainPath, content, 'utf-8');
+            console.log('[注入] main.js 2.42.0+ 原生对话框汉化成功。');
         }
     }
 

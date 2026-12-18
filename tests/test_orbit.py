@@ -1070,6 +1070,7 @@ console.log('ALL_OK');
                  patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "new_tok", "id_token": "id_tok", "expires_in": 3599}, "")), \
                  patch("core.localization.LocalizationManager.is_running", return_value=True), \
                  patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=False), \
                  patch("core.localization.LocalizationManager.reload_language_server", return_value=(False, "零中断保护")):
 
                 ok, msg = mgr.switch_account("acc-2", reload_session=True, force_reload=False)
@@ -1077,11 +1078,12 @@ console.log('ALL_OK');
                 self.assertIn("零中断保护", msg)
                 self.assertTrue(mgr.has_pending_reload())
 
-            # 2. 当内存零中断热重载成功时，即使任务运行中也无需杀进程直接实时生效
+            # 2. 当旧版内存零中断热重载不会取消任务且成功时，即使任务运行中也无需杀进程直接实时生效
             with patch.object(mgr, "write_system_credential", return_value=(True, "OK")), \
                  patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "new_tok", "id_token": "id_tok", "expires_in": 3599}, "")), \
                  patch("core.localization.LocalizationManager.is_running", return_value=True), \
                  patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=False), \
                  patch("core.localization.LocalizationManager.reload_language_server", return_value=(True, "已通过内存零中断热切换实时生效")) as mock_reload:
 
                 ok_mem, msg_mem = mgr.switch_account("acc-2", reload_session=True, force_reload=False)
@@ -1223,6 +1225,7 @@ console.log('ALL_OK');
                  patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "new", "id_token": "id_jwt", "expires_in": 3599}, "")), \
                  patch.object(LocalizationManager, "is_running", return_value=True), \
                  patch.object(LocalizationManager, "is_any_task_running", return_value=True), \
+                 patch.object(LocalizationManager, "does_native_sync_cancel_running_tasks", return_value=False), \
                  patch.object(LocalizationManager, "reload_language_server", return_value=(True, "已通过内存零中断热切换实时生效")) as mock_reload:
 
                 # 模拟任务（不管是 2 秒的短任务，还是 5 分钟的长任务）正在跑
@@ -1287,7 +1290,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.7.8")
+        self.assertEqual(APP_VERSION, "3.7.9")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -6108,7 +6111,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.7.8"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.7.9"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6516,6 +6519,148 @@ console.log('MD_OK');
         self.assertIn("translate_sidebar_titles_now", web_js)
         self.assertIn("notify_only_when_minimized", web_js)
         self.assertIn("auto_chinese_conv_titles", web_js)
+
+    def test_v379_deep_i18n_242_zero_interrupt_switch_and_perf(self):
+        """验证 v3.7.9：2.42.0 深度词库、ASAR 对话框/窗口按钮/向导补丁、2.42+ 零中断预约切号、离线标题提炼与性能缓存"""
+        import json
+        import subprocess
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+        from core.remote_control import RemoteController
+        from core.monitor import AntigravityMonitor
+        from core.utils import _ThreadingHTTPServer
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. 验证 v242_deep_i18n.json 简繁双语键 100% 对齐且覆盖 2.42.0 核心界面
+        cn_242 = json.loads((root / "localization" / "dictionaries" / "v242_deep_i18n.json").read_text(encoding="utf-8"))
+        tw_242 = json.loads((root / "localization" / "dictionaries_tw" / "v242_deep_i18n.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cn_242), 500)
+        self.assertEqual(set(cn_242.keys()), set(tw_242.keys()))
+        for key in ("Preferences", "Agent Access", "Computer Use", "Browser Use", "Native audio dictation", "Connect to SSH Host", "Add MCP Server", "GitHub Policies", "Context Window", "AI Credits Used to Generate Response", "Fork in New Git Worktree"):
+            self.assertIn(key, cn_242)
+            self.assertTrue(cn_242[key])
+            self.assertTrue(tw_242[key])
+
+        # 2. 验证 asar_patcher.js 对 2.42.0 main.js 退出确认弹窗、customWindowControls.js 与 ideInstall/constants.js 的精准补丁
+        with tempfile.TemporaryDirectory() as td:
+            res_dir = Path(td)
+            temp_dir = res_dir / "_temp_asar_build"
+            (temp_dir / "dist" / "ideInstall").mkdir(parents=True, exist_ok=True)
+            (temp_dir / "dist" / "main.js").write_text(
+                "const options = {\n"
+                "  buttons: ['Cancel', 'Quit'],\n"
+                "  defaultId: 1,\n"
+                "  cancelId: 0,\n"
+                "  title: 'Confirm Quit',\n"
+                "  message: 'Are you sure you want to quit?',\n"
+                "  detail: 'There may be agents or background tasks running.',\n"
+                "};\n"
+                "const w = { title: 'WSL distro not found', detail: 'Antigravity opened on Windows instead.' };\n",
+                encoding="utf-8",
+            )
+            (temp_dir / "dist" / "customWindowControls.js").write_text(
+                "const WINDOW_CONTROL_LABELS = {\n"
+                "    minimize: 'Minimize',\n"
+                "    maximize: 'Maximize',\n"
+                "    close: 'Close',\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (temp_dir / "dist" / "ideInstall" / "constants.js").write_text(
+                "async function shouldShowIdeInstallWizard(storageManager) {\n    return true;\n}\n",
+                encoding="utf-8",
+            )
+            node_check = (
+                "const { AsarPatcher } = require('./localization/core/asar_patcher');\n"
+                f"const p = new AsarPatcher({json.dumps(str(res_dir))}, {{ customConfig: {{ clean_ui: true, hide_ide_buttons: true, language: 'zh-CN' }} }});\n"
+                "p._patchMainDialogs();\n"
+                "p._patchCustomWindowControls();\n"
+                "p._patchIdeInstalled();\n"
+            )
+            proc = subprocess.run(["node", "-e", node_check], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            patched_main = (temp_dir / "dist" / "main.js").read_text(encoding="utf-8")
+            self.assertIn("确认退出", patched_main)
+            self.assertIn("buttons: ['取消', '退出']", patched_main)
+            self.assertIn("未找到 WSL 发行版", patched_main)
+            patched_cwc = (temp_dir / "dist" / "customWindowControls.js").read_text(encoding="utf-8")
+            self.assertIn("close: '关闭'", patched_cwc)
+            patched_ide = (temp_dir / "dist" / "ideInstall" / "constants.js").read_text(encoding="utf-8")
+            self.assertIn("ORBIT_IDE_WIZARD_DISABLED", patched_ide)
+            self.assertIn("return false;", patched_ide)
+
+        # 3. 验证 Antigravity 2.42+ 零中断预约切号：存在活跃任务且非强制切号时绝不提前写凭据，空闲后自动接力
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-1",
+                "accounts": [
+                    {"id": "acc-1", "email": "old@test.com", "token": {"access_token": "t1", "refresh_token": "r1"}},
+                    {"id": "acc-2", "email": "new@test.com", "token": {"access_token": "t2", "refresh_token": "r2"}},
+                ],
+            }
+            AccountPoolManager.set_pending_reload(False)
+            with patch.object(mgr, "write_system_credential", return_value=(True, "OK")) as mock_write, \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "new_t", "id_token": "jwt", "expires_in": 3599}, "")), \
+                 patch.object(mgr, "_start_pending_reload_watcher"), \
+                 patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                 patch("core.localization.LocalizationManager.show_desktop_floating_toast"), \
+                 patch("core.localization.LocalizationManager.reload_language_server") as mock_reload:
+                ok, msg = mgr.switch_account("acc-2", reload_session=True, force_reload=False)
+                self.assertTrue(ok)
+                self.assertIn("预约切换", msg)
+                mock_write.assert_not_called()
+                mock_reload.assert_not_called()
+                self.assertTrue(AccountPoolManager.has_pending_reload())
+                self.assertEqual(AccountPoolManager.get_pending_account_id(), "acc-2")
+
+                # 强制切号 (如 0% / 429) 必须立即写入凭据并同步
+                mock_reload.return_value = (True, "native_sync OK")
+                ok_f, msg_f = mgr.switch_account("acc-2", reload_session=True, force_reload=True)
+                self.assertTrue(ok_f)
+                mock_write.assert_called_once()
+                mock_reload.assert_called_once()
+                self.assertFalse(AccountPoolManager.has_pending_reload())
+
+        # 4. 验证离线中文标题提炼兼容大写 USER 与 <USER_REQUEST> 标签
+        with tempfile.TemporaryDirectory() as td:
+            fake_brain = Path(td)
+            cid = "conv-cn-test-1"
+            log_dir = fake_brain / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "transcript.jsonl").write_text(
+                json.dumps({"source": "USER", "type": "USER_INPUT", "content": "<USER_REQUEST>\n帮我优化多账号热切换逻辑\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            with patch("core.remote_control.BRAIN_DIR", fake_brain):
+                extracted = RemoteController._extract_chinese_title_from_transcript(cid)
+            self.assertEqual(extracted, "优化多账号热切换逻辑")
+
+        # 5. 验证按文件缓存的用量统计与 HTTP 服务器队列及断连静默处理
+        with tempfile.TemporaryDirectory() as td:
+            fake_brain = Path(td)
+            cid = "conv-usage-cache"
+            log_dir = fake_brain / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tfile = log_dir / "transcript.jsonl"
+            now_iso = "2026-12-19T03:00:00Z"
+            tfile.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER", "created_at": now_iso}) + "\n"
+                + json.dumps({"type": "MODEL", "model": "gemini-3.1-pro", "created_at": "2026-12-19T03:00:10Z", "input_tokens": 1000, "cache_read_tokens": 4000, "output_tokens": 500}) + "\n",
+                encoding="utf-8",
+            )
+            with patch("core.monitor.BRAIN_DIR", fake_brain):
+                cu = AntigravityMonitor.compute_conversation_usage(conv_id=cid, title_hint="Cache Test")
+            self.assertEqual(cu["turns"], 1)
+            self.assertEqual(cu["input_tokens"], 5000)
+            self.assertEqual(cu["cache_hit_pct"], 80)
+            self.assertEqual(cu["output_tokens"], 500)
+        self.assertGreaterEqual(_ThreadingHTTPServer.request_queue_size, 64)
 
 
 if __name__ == "__main__":

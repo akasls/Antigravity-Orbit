@@ -4,6 +4,9 @@ import json
 import shutil
 import platform
 import subprocess
+import threading
+import time
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional
 
@@ -380,16 +383,15 @@ class LocalizationManager:
             if not DB_PATH.exists():
                 return False
             import sqlite3
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
-            cur = con.cursor()
-            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-            killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
-            cur.execute(
-                f"SELECT 1 FROM conversation_summaries WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;"
-            )
-            row = cur.fetchone()
-            con.close()
-            return bool(row)
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
+                cur.execute(
+                    f"SELECT 1 FROM conversation_summaries WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;"
+                )
+                row = cur.fetchone()
+                return bool(row)
         except Exception:
             return False
 
@@ -401,44 +403,40 @@ class LocalizationManager:
             if not DB_PATH.exists():
                 return False
             import sqlite3
-            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)
-            cur = con.cursor()
-            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-            killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
-            cur.execute(
-                f"SELECT 1 FROM conversation_summaries WHERE conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
-                (conv_id,)
-            )
-            row = cur.fetchone()
-            if not row and "parent_conversation_id" in cols:
+            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                cur = con.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
                 cur.execute(
-                    f"SELECT 1 FROM conversation_summaries WHERE parent_conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
+                    f"SELECT 1 FROM conversation_summaries WHERE conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
                     (conv_id,)
                 )
                 row = cur.fetchone()
-            if not row:
-                try:
+                if not row and "parent_conversation_id" in cols:
                     cur.execute(
-                        f"SELECT 1 FROM conversation_parents p JOIN conversation_summaries s ON p.conversation_id = s.conversation_id "
-                        f"WHERE p.parent_id = ? AND (s.status != 'CASCADE_RUN_STATUS_IDLE' OR s.not_fully_idle = 1) {killed_clause} LIMIT 1;",
+                        f"SELECT 1 FROM conversation_summaries WHERE parent_conversation_id = ? AND (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;",
                         (conv_id,)
                     )
                     row = cur.fetchone()
-                except sqlite3.OperationalError:
-                    pass
-            con.close()
-            return bool(row)
+                if not row:
+                    try:
+                        cur.execute(
+                            f"SELECT 1 FROM conversation_parents p JOIN conversation_summaries s ON p.conversation_id = s.conversation_id "
+                            f"WHERE p.parent_id = ? AND (s.status != 'CASCADE_RUN_STATUS_IDLE' OR s.not_fully_idle = 1) {killed_clause} LIMIT 1;",
+                            (conv_id,)
+                        )
+                        row = cur.fetchone()
+                    except sqlite3.OperationalError:
+                        pass
+                return bool(row)
         except Exception:
             return False
 
     _ls_patch_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
-    _in_memory_reload_lock = None
+    _in_memory_reload_lock = threading.Lock()
 
     @classmethod
     def _get_reload_lock(cls):
-        if cls._in_memory_reload_lock is None:
-            import threading
-            cls._in_memory_reload_lock = threading.Lock()
         return cls._in_memory_reload_lock
 
     @classmethod
@@ -467,6 +465,25 @@ class LocalizationManager:
         except Exception:
             pass
         return ""
+
+    @classmethod
+    def does_native_sync_cancel_running_tasks(cls) -> bool:
+        """
+        检测当前已安装的 Antigravity language_server 是否会在原生切号同步时取消所有运行中的任务。
+        Antigravity 2.42.0+ 在 onAuthSessionReplacedWithScope 中调用 cancelAuthSessionWork，
+        一旦系统凭据变更为新账号，会立即 Cancel 所有活跃会话 (kill_background_tasks=true)。
+        """
+        try:
+            target_dir = cls._fallback_detect_dir()
+            if not target_dir:
+                return False
+            ls_exe = Path(target_dir) / "resources" / "bin" / ("language_server.exe" if sys.platform == "win32" else "language_server")
+            if not ls_exe.exists():
+                return False
+            spec = cls._resolve_ls_hotreload_patches(ls_exe)
+            return bool(spec and spec.get("mode") == "native_sync" and spec.get("cancels_running_tasks"))
+        except Exception:
+            return False
 
     @classmethod
     def _resolve_ls_hotreload_patches(cls, exe_path: Path) -> Optional[Dict[str, Any]]:
@@ -525,6 +542,7 @@ class LocalizationManager:
                 "language_server.(*Server).AuthLogout": "authlogout",
                 "language_server.(*Server).stopRemoteControlConnectionAfterLogout": "stopremote",
                 "language_server.(*Server).stopDesktopRemoteControlAsync": "stopdesktopremote",
+                "language_server.(*Server).cancelAuthSessionWork": "cancelauthwork",
             }
             found_funcs: Dict[str, Tuple[int, int]] = {}
 
@@ -543,11 +561,13 @@ class LocalizationManager:
                 if len(found_funcs) == len(target_suffixes):
                     break
 
-            # Antigravity 2.38.0+ 内置 (*AuthClient).syncWithStoredToken：
+            # Antigravity 2.38.0+ / 2.42.0+ 内置 (*AuthClient).syncWithStoredToken：
             # 调用原生 GetAuthStatus / HasAuthToken RPC 即可直接同步系统凭据库，彻底免除 OpenProcess / WriteProcessMemory！
+            # 注意：2.42.0+ 同时引入了 onAuthSessionReplacedWithScope -> cancelAuthSessionWork，切换不同账号时会取消运行中的任务。
             if "syncwithstoredtoken" in found_funcs:
                 result = {
                     "mode": "native_sync",
+                    "cancels_running_tasks": "cancelauthwork" in found_funcs,
                     "text_rva": text_rva,
                     "patches": [],
                 }
@@ -775,34 +795,21 @@ class LocalizationManager:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
 
-            all_conns = []
-            try:
-                all_conns = [cn for cn in psutil.net_connections(kind="inet") if cn.status == "LISTEN"]
-            except Exception:
-                pass
-
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-            for cand in ls_candidates:
+
+            def _probe_candidate(cand, endpoints_list):
                 ls_pid = cand["pid"]
                 ls_exe = cand["exe"]
                 ls_csrf = cand["csrf"]
                 if not ls_csrf:
-                    continue
-                endpoints = list(cand["preferred_endpoints"])
-                for conn in all_conns:
-                    if conn.pid == ls_pid:
-                        for sc in ("https", "http"):
-                            ep = (sc, int(conn.laddr.port))
-                            if ep not in endpoints:
-                                endpoints.append(ep)
-
+                    return None
                 headers = {
                     "Content-Type": "application/json",
                     "Connect-Protocol-Version": "1",
                     "x-antigravity-csrf-token": ls_csrf,
                     "x-codeium-csrf-token": ls_csrf,
                 }
-                for scheme, port in endpoints:
+                for scheme, port in endpoints_list:
                     req = urllib.request.Request(
                         f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
                         data=b"{}",
@@ -823,6 +830,40 @@ class LocalizationManager:
                                 }
                     except Exception:
                         continue
+                return None
+
+            # 1. 优先直接探测 daemon/hub_*.json 与 .ls_runtime.json 提供的已知端点，免去每 15s 全系统 net_connections 枚举
+            probed_by_pid: dict[int, set[tuple[str, int]]] = {}
+            for cand in ls_candidates:
+                pref = list(cand["preferred_endpoints"])
+                if not pref:
+                    continue
+                probed_by_pid[cand["pid"]] = set(pref)
+                hit = _probe_candidate(cand, pref)
+                if hit:
+                    return hit
+
+            # 2. 仅当首选端点未命中时才懒加载 psutil.net_connections 扫描监听端口
+            all_conns = []
+            try:
+                all_conns = [cn for cn in psutil.net_connections(kind="inet") if cn.status == "LISTEN"]
+            except Exception:
+                pass
+
+            for cand in ls_candidates:
+                ls_pid = cand["pid"]
+                seen = probed_by_pid.get(ls_pid, set())
+                fallback_eps = []
+                for conn in all_conns:
+                    if conn.pid == ls_pid:
+                        for sc in ("https", "http"):
+                            ep = (sc, int(conn.laddr.port))
+                            if ep not in seen and ep not in fallback_eps:
+                                fallback_eps.append(ep)
+                if fallback_eps:
+                    hit = _probe_candidate(cand, fallback_eps)
+                    if hit:
+                        return hit
         except Exception:
             pass
         return None
@@ -847,19 +888,26 @@ class LocalizationManager:
                 "returnByValue": True,
             },
         })
+        deadline = time.time() + max(0.5, float(timeout))
         try:
             import websocket
             ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
             try:
                 ws.send(payload)
-                resp = json.loads(ws.recv())
-                return resp.get("result", {}).get("result", {}).get("value")
+                while time.time() < deadline:
+                    raw_msg = ws.recv()
+                    if not raw_msg:
+                        break
+                    resp = json.loads(raw_msg)
+                    if isinstance(resp, dict) and resp.get("id") == 1:
+                        return resp.get("result", {}).get("result", {}).get("value")
+                return None
             finally:
                 ws.close()
         except Exception:
             pass
 
-        # 纯 Python 标准库 socket WebSocket 客户端兜底 (兼容打包环境无 websocket-client)
+        # 纯 Python 标准库 socket WebSocket 客户端兜底 (兼容打包环境无 websocket-client，完整支持分片帧与事件过滤)
         try:
             import socket
             import base64
@@ -889,6 +937,7 @@ class LocalizationManager:
                     if not chunk:
                         return None
                     buf += chunk
+                leftover = buf.split(b"\r\n\r\n", 1)[1]
 
                 raw_bytes = payload.encode("utf-8")
                 mask_key = os.urandom(4)
@@ -906,17 +955,51 @@ class LocalizationManager:
                 masked = bytearray(b ^ mask_key[i % 4] for i, b in enumerate(raw_bytes))
                 sock.sendall(header + masked)
 
-                resp_frame = sock.recv(65536)
-                if len(resp_frame) >= 2:
-                    plen = resp_frame[1] & 0x7F
-                    offset = 2
+                def _recv_exact(n: int) -> bytes:
+                    nonlocal leftover
+                    out = bytearray()
+                    if leftover:
+                        take = min(n, len(leftover))
+                        out.extend(leftover[:take])
+                        leftover = leftover[take:]
+                    while len(out) < n:
+                        part = sock.recv(min(65536, n - len(out)))
+                        if not part:
+                            break
+                        out.extend(part)
+                    return bytes(out)
+
+                while time.time() < deadline:
+                    hdr = _recv_exact(2)
+                    if len(hdr) < 2:
+                        break
+                    opcode = hdr[0] & 0x0F
+                    masked_bit = hdr[1] & 0x80
+                    plen = hdr[1] & 0x7F
                     if plen == 126:
-                        offset = 4
+                        ext = _recv_exact(2)
+                        if len(ext) < 2:
+                            break
+                        plen = struct.unpack("!H", ext)[0]
                     elif plen == 127:
-                        offset = 10
-                    txt = resp_frame[offset:].decode("utf-8", errors="ignore")
-                    obj = json.loads(txt)
-                    return obj.get("result", {}).get("result", {}).get("value")
+                        ext = _recv_exact(8)
+                        if len(ext) < 8:
+                            break
+                        plen = struct.unpack("!Q", ext)[0]
+                    mask_bytes = _recv_exact(4) if masked_bit else b""
+                    body_bytes = _recv_exact(plen)
+                    if masked_bit and len(mask_bytes) == 4:
+                        body_bytes = bytes(b ^ mask_bytes[i % 4] for i, b in enumerate(body_bytes))
+                    if opcode == 0x8:
+                        break
+                    if opcode not in (0x1, 0x2):
+                        continue
+                    try:
+                        obj = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("id") == 1:
+                        return obj.get("result", {}).get("result", {}).get("value")
             finally:
                 sock.close()
         except Exception:
@@ -1392,15 +1475,12 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.7.8"
+    ORBIT_RUNTIME_VERSION = "3.7.9"
 
-    _auto_heal_lock = None
+    _auto_heal_lock = threading.Lock()
 
     @classmethod
     def _get_auto_heal_lock(cls):
-        if cls._auto_heal_lock is None:
-            import threading
-            cls._auto_heal_lock = threading.Lock()
         return cls._auto_heal_lock
 
     @classmethod

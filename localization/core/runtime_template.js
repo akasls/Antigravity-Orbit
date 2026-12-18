@@ -136,7 +136,26 @@
      * 1. 任何代码 (pre/code)、等宽字体 (font-mono)、终端 (terminal/xterm)、Monaco、输入框、代码高亮标签绝对阻断！优先级最高，绝不被任何外部 UI 控制条绕过！
      * 2. 聊天正文容器内部段落与文本非按钮类元素阻断，防止 AI 正常输出或用户提示词被污染！
      */
-    function isInsideBlockedZone(node) {
+    function isHardBlockedContainer(el) {
+        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+        if (BLOCKED_TAGS.has(el.tagName)) return true;
+        if (el.getAttribute && el.getAttribute('contenteditable') === 'true') return true;
+        const cls = el.className;
+        if (typeof cls === 'string' && cls) {
+            const cl = cls.toLowerCase();
+            if (
+                cl.includes('monaco-editor') ||
+                cl.includes('view-lines') ||
+                cl.includes('xterm') ||
+                cl.includes('code-block')
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function isInsideBlockedZone(node, knownUiControl) {
         let curr = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
         if (!curr) return false;
 
@@ -186,7 +205,7 @@
         }
 
         // 3. 检查类名白名单控件 (只有真正的按钮、菜单、弹层等 UI 控件才允许汉化)
-        if (isUiControl(node)) {
+        if (knownUiControl === true || (knownUiControl === undefined && isUiControl(node))) {
             return false;
         }
 
@@ -486,7 +505,7 @@
         // 允许输入框/文本域翻译 placeholder/aria-label/title（仅改提示属性，绝不触碰用户输入值 .value）
         const isInputHintHost = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
         const isControl = isUiControl(el);
-        if (isInputHintHost || isControl || !isInsideBlockedZone(el)) {
+        if (isInputHintHost || isControl || !isInsideBlockedZone(el, isControl)) {
             for (const attr of ['placeholder', 'title', 'aria-label', 'data-tooltip']) {
                 const val = el.getAttribute(attr);
                 if (val) {
@@ -499,8 +518,8 @@
             }
         }
 
-        // 2. 检查子节点（INPUT/TEXTAREA/SCRIPT/STYLE/SVG 无需递归子节点）
-        if (BLOCKED_TAGS.has(el.tagName)) return;
+        // 2. 硬阻断容器（代码块、编辑器、终端、SVG 等）直接短路，不再递归海量子节点
+        if (isHardBlockedContainer(el)) return;
         if (el.shadowRoot) translateNode(el.shadowRoot);
         for (const child of el.childNodes) {
             translateNode(child);
@@ -520,13 +539,22 @@
                 if (translatedTextMap.get(node) === original) return;
 
                 // 骨架屏占位与禁区过滤
-                if (original.toLowerCase().includes('pack.info')) return;
-                if (isInsideBlockedZone(node)) return;
+                if (original.toLowerCase().includes('pack.info')) {
+                    translatedTextMap.set(node, original);
+                    return;
+                }
+                if (isInsideBlockedZone(node)) {
+                    translatedTextMap.set(node, original);
+                    return;
+                }
 
                 const trans = translateString(original, node);
                 if (trans && trans !== original) {
                     node.nodeValue = trans;
                     translatedTextMap.set(node, trans);
+                } else {
+                    // 缓存未命中词库的原文，避免同一文本节点在后续全页巡检时重复跑正则与短语匹配
+                    translatedTextMap.set(node, original);
                 }
             } else if (node.nodeType === Node.ELEMENT_NODE) {
                 translateElement(node);
@@ -1787,20 +1815,14 @@
         }
     }
 
-    // 若通过 CDP 热重载重新注入，先安全清理旧实例的定时器与 Observer
-    try {
-        if (typeof window.__orbitRuntimeCleanup === 'function') {
-            window.__orbitRuntimeCleanup();
-        }
-    } catch (e) {}
-
-    // 启动智能自愈周期轮询 (每秒检测一次)
-    const healingTimer = setInterval(runHealingCheckCycle, 1000);
+    // 启动智能自愈周期轮询 (每 2.5 秒检测一次，显著降低空闲期 DOM 扫描开销)
+    const healingTimer = setInterval(runHealingCheckCycle, 2500);
     let activeObserver = null;
     let observerSweepTimer = null;
     let lastObserverSweepTs = 0;
     let autoDismissTimer = null;
     let startupBurstTimer = null;
+    const startupInitTimers = [];
     const trackedShadowRoots = new Set();
 
     /**
@@ -1980,12 +2002,13 @@
     try {
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.7.8';
+        window.__orbitRuntimeVersion = '3.7.9';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}
             try { if (autoDismissTimer) { clearInterval(autoDismissTimer); autoDismissTimer = null; } } catch (e) {}
             try { if (startupBurstTimer) { clearInterval(startupBurstTimer); startupBurstTimer = null; } } catch (e) {}
+            try { while (startupInitTimers.length) clearTimeout(startupInitTimers.pop()); } catch (e) {}
             try { if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; } } catch (e) {}
             try { if (overviewPollTimer) { clearInterval(overviewPollTimer); overviewPollTimer = null; } } catch (e) {}
             try { if (overviewSwitchDebounceTimer) { clearTimeout(overviewSwitchDebounceTimer); overviewSwitchDebounceTimer = null; } } catch (e) {}
@@ -2597,24 +2620,25 @@
                 }
             }
 
-            // 2. 扫描顶部面包屑区域（兼容非 <header> 包装的自定义 Electron 标题栏/导航条）
+            // 2. 扫描顶部面包屑区域（优先限定在顶部标题栏/导航栏内查找，避免流式输出时全页 getBoundingClientRect 重排）
             const vw = window.innerWidth || 1280;
-            const topEls = document.querySelectorAll('div, span, a, p, h1, h2');
-            for (let i = 0; i < topEls.length; i++) {
+            const headerScope = document.querySelector('header, nav, [role="banner"], [class*="titlebar"], [class*="header"]') || document;
+            const topEls = headerScope.querySelectorAll('div, span, a, p, h1, h2');
+            const scanLimit = Math.min(topEls.length, 180);
+            for (let i = 0; i < scanLimit; i++) {
                 const el = topEls[i];
                 if (!el || !el.getBoundingClientRect) continue;
                 if (el.closest && el.closest('#antigravity-orbit-settings-panel, #antigravity-orbit-overview-card, [role="dialog"], .bg-sidebar')) continue;
                 if (el.children && el.children.length > 4) continue;
+                const txt = (el.textContent || '').trim();
+                if (!txt.includes(' / ') || txt.length < 5 || txt.length > 160) continue;
                 const r = el.getBoundingClientRect();
                 if (r.width === 0 || r.height === 0 || r.top < 16 || r.top > 76 || r.height > 44 || r.left > vw * 0.72) continue;
-                const txt = (el.textContent || '').trim();
-                if (txt.includes(' / ') && txt.length >= 5 && txt.length <= 160) {
-                    const segs = txt.split(' / ');
-                    const lastSeg = (segs[segs.length - 1] || '').replace(/(?:\.\.\.|…)+$/, '').trim();
-                    if (lastSeg && !/^(Antigravity|Settings|设置)$/i.test(lastSeg)) {
-                        title = lastSeg;
-                        break;
-                    }
+                const segs = txt.split(' / ');
+                const lastSeg = (segs[segs.length - 1] || '').replace(/(?:\.\.\.|…)+$/, '').trim();
+                if (lastSeg && !/^(Antigravity|Settings|设置)$/i.test(lastSeg)) {
+                    title = lastSeg;
+                    break;
                 }
             }
 
@@ -3154,7 +3178,7 @@
 
         const scheduleDomMaintenanceSweep = () => {
             const elapsed = Date.now() - lastObserverSweepTs;
-            if (elapsed >= 120) {
+            if (elapsed >= 300) {
                 if (observerSweepTimer) {
                     clearTimeout(observerSweepTimer);
                     observerSweepTimer = null;
@@ -3166,7 +3190,7 @@
                 observerSweepTimer = setTimeout(() => {
                     observerSweepTimer = null;
                     runDomMaintenanceSweep();
-                }, Math.max(20, 120 - elapsed));
+                }, Math.max(40, 300 - elapsed));
             }
         };
 
@@ -3225,18 +3249,26 @@
         }
     }
 
-    // 页面生命周期挂载
+    // 页面生命周期挂载（追踪启动期兜底定时器并在 activeObserver 就绪后跳过冗余重挂载）
+    const _retryStartObserver = () => {
+        if (activeObserver) {
+            try {
+                if (document.body) translateNode(document.body);
+                mountTopSettingsButton(document);
+                mountOverviewOrbitWidget(document);
+            } catch (e) {}
+            return;
+        }
+        startLocalizationObserver();
+    };
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', startLocalizationObserver);
     } else {
         startLocalizationObserver();
     }
-    window.__orbitLoadObserverHandler = startLocalizationObserver;
+    window.__orbitLoadObserverHandler = _retryStartObserver;
     window.addEventListener('load', window.__orbitLoadObserverHandler);
-    setTimeout(startLocalizationObserver, 50);
-    setTimeout(startLocalizationObserver, 150);
-    setTimeout(startLocalizationObserver, 300);
-    setTimeout(startLocalizationObserver, 600);
-    setTimeout(startLocalizationObserver, 1200);
-    setTimeout(startLocalizationObserver, 2500);
+    for (const _delayMs of [150, 500, 1200, 2500]) {
+        startupInitTimers.push(setTimeout(_retryStartObserver, _delayMs));
+    }
 })();

@@ -22,7 +22,10 @@ QUOTA_ERROR_REGEX = re.compile(
 
 class AntigravityMonitor:
     _usage_cache_lock = threading.Lock()
+    _usage_compute_lock = threading.Lock()
     _usage_cache: dict[int, tuple[float, str, dict]] = {}
+    _transcript_turns_cache_lock = threading.Lock()
+    _transcript_turns_cache: dict[str, tuple[int, int, list[tuple[float, float, int, int, int, str]]]] = {}
 
     def __init__(self):
         self.config = load_config()
@@ -39,6 +42,8 @@ class AntigravityMonitor:
         self._orbit_started_at = time.time()
         # 待确认空闲稳定的主任务完成缓存: conv_id -> (max_step, first_idle_ts)
         self._pending_completions: dict[str, tuple[int, float]] = {}
+        # 已扫描 transcript 文件签名缓存: path -> (mtime_ns, size)，避免无变化文件每 3s 重复读盘
+        self._seen_file_sig: dict[str, tuple[int, int]] = {}
 
     def get_conversation_info(self, conv_id: str) -> dict | None:
         if not DB_PATH.exists():
@@ -86,55 +91,53 @@ class AntigravityMonitor:
                     except sqlite3.OperationalError:
                         pass
 
-                # 递归检查该主会话及其全部后代子代理（兼顾 parent_conversation_id 与 conversation_parents 表）
+                # 递归检查该主会话及其全部后代子代理（先快速检测是否存在任意未空闲且未终止的行，避免每次全表扫描）
                 has_running_children = False
                 if not is_subagent:
-                    children_map: dict[str, set[str]] = {}
-                    state_map: dict[str, tuple[str, int, int]] = {}
+                    active_ids: set[str] = set()
                     try:
-                        sum_cols = "conversation_id, status, not_fully_idle"
-                        if has_hierarchy:
-                            sum_cols += ", parent_conversation_id"
-                        if has_killed:
-                            sum_cols += ", killed"
-                        for s_row in cur.execute(f"SELECT {sum_cols} FROM conversation_summaries;").fetchall():
-                            c_id = s_row[0]
-                            c_status = s_row[1] or ""
-                            c_nfi = int(s_row[2] or 0)
-                            c_idx = 3
-                            c_parent = ""
-                            if has_hierarchy:
-                                c_parent = str(s_row[c_idx] or "").strip()
-                                c_idx += 1
-                            c_killed = int(s_row[c_idx] or 0) if has_killed else 0
-                            state_map[c_id] = (c_status, c_nfi, c_killed)
-                            if c_parent:
-                                children_map.setdefault(c_parent, set()).add(c_id)
+                        killed_clause = "COALESCE(killed, 0) = 0 AND " if has_killed else ""
+                        for a_row in cur.execute(
+                            f"SELECT conversation_id FROM conversation_summaries WHERE {killed_clause}(status != 'CASCADE_RUN_STATUS_IDLE' OR COALESCE(not_fully_idle, 0) != 0) AND conversation_id != ?;",
+                            (conv_id,)
+                        ).fetchall():
+                            if a_row and a_row[0]:
+                                active_ids.add(a_row[0])
                     except sqlite3.OperationalError:
-                        pass
-                    try:
-                        for p_cid, p_pid in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
-                            if p_pid:
-                                children_map.setdefault(str(p_pid).strip(), set()).add(p_cid)
-                    except sqlite3.OperationalError:
-                        pass
+                        active_ids = set()
 
-                    visited_desc: set[str] = {conv_id}
-                    queue = list(children_map.get(conv_id, ()))
-                    while queue:
-                        child_id = queue.pop(0)
-                        if not child_id or child_id in visited_desc:
-                            continue
-                        visited_desc.add(child_id)
-                        c_state = state_map.get(child_id)
-                        if c_state is not None:
-                            c_status, c_nfi, c_killed = c_state
-                            if not c_killed and (c_status != "CASCADE_RUN_STATUS_IDLE" or bool(c_nfi)):
+                    if active_ids:
+                        children_map: dict[str, set[str]] = {}
+                        if has_hierarchy:
+                            try:
+                                for c_id, c_parent in cur.execute(
+                                    "SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE COALESCE(parent_conversation_id, '') != '';"
+                                ).fetchall():
+                                    cp = str(c_parent or "").strip()
+                                    if cp:
+                                        children_map.setdefault(cp, set()).add(c_id)
+                            except sqlite3.OperationalError:
+                                pass
+                        try:
+                            for p_cid, p_pid in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
+                                if p_pid:
+                                    children_map.setdefault(str(p_pid).strip(), set()).add(p_cid)
+                        except sqlite3.OperationalError:
+                            pass
+
+                        visited_desc: set[str] = {conv_id}
+                        queue = list(children_map.get(conv_id, ()))
+                        while queue:
+                            child_id = queue.pop(0)
+                            if not child_id or child_id in visited_desc:
+                                continue
+                            visited_desc.add(child_id)
+                            if child_id in active_ids:
                                 has_running_children = True
                                 break
-                        for nxt in children_map.get(child_id, ()):
-                            if nxt not in visited_desc:
-                                queue.append(nxt)
+                            for nxt in children_map.get(child_id, ()):
+                                if nxt not in visited_desc:
+                                    queue.append(nxt)
             proj_name = ""
             if workspace_uris:
                 try:
@@ -282,6 +285,28 @@ class AntigravityMonitor:
             return None
 
     @classmethod
+    def _extract_latest_turn_entries(cls, lines: list[str], max_step: int | None = None) -> list[dict]:
+        """从 transcript.jsonl 尾部逆向截取最新一轮（至最近一次 USER_INPUT/USER 停止），避免在大文件上全量 json.loads"""
+        rev_entries: list[dict] = []
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if max_step is not None:
+                s_idx = obj.get("step_index")
+                if s_idx is None or s_idx > max_step:
+                    continue
+            rev_entries.append(obj)
+            if obj.get("type") == "USER_INPUT" or obj.get("source") == "USER":
+                break
+        rev_entries.reverse()
+        return rev_entries
+
+    @classmethod
     def _compute_turn_stats(cls, lines: list[str], max_step: int) -> str:
         """
         从 transcript.jsonl 计算本轮任务统计信息（从最近一次 USER_INPUT 到 max_step）：
@@ -290,28 +315,9 @@ class AntigravityMonitor:
         """
         if not lines:
             return ""
-        parsed = []
-        for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-                s_idx = obj.get("step_index")
-                if s_idx is not None and s_idx <= max_step:
-                    parsed.append(obj)
-            except Exception:
-                continue
-        if not parsed:
+        turn_entries = cls._extract_latest_turn_entries(lines, max_step=max_step)
+        if not turn_entries:
             return ""
-
-        start_idx = 0
-        for i in range(len(parsed) - 1, -1, -1):
-            if parsed[i].get("type") == "USER_INPUT" or parsed[i].get("source") == "USER":
-                start_idx = i
-                break
-
-        turn_entries = parsed[start_idx:]
         timestamps = [cls._parse_iso_ts(e.get("created_at")) for e in turn_entries]
         valid_ts = [t for t in timestamps if t is not None]
         duration_sec = (max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else None
@@ -353,25 +359,9 @@ class AntigravityMonitor:
         if not lines:
             return False, ""
 
-        parsed: list[dict] = []
-        for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                parsed.append(json.loads(raw))
-            except Exception:
-                continue
-        if not parsed:
+        turn_entries = cls._extract_latest_turn_entries(lines)
+        if not turn_entries:
             return False, ""
-
-        start_idx = 0
-        for i in range(len(parsed) - 1, -1, -1):
-            if parsed[i].get("type") == "USER_INPUT" or parsed[i].get("source") == "USER":
-                start_idx = i
-                break
-
-        turn_entries = parsed[start_idx:]
         open_tasks: set[str] = set()
         open_subagents: set[str] = set()
         daemon_cmds: set[str] = set()
@@ -464,6 +454,87 @@ class AntigravityMonitor:
         return False, ""
 
     @classmethod
+    def _parse_transcript_turns_cached(cls, file_path: str, mtime_ns: int, size: int) -> list[tuple[float, float, int, int, int, str]]:
+        """
+        按 (path, mtime_ns, size) 缓存单个 transcript.jsonl 的轮次汇总元组：
+        [(end_ts, duration_sec, new_input, cache_read, output, model), ...]
+        历史未变更会话 O(1) 命中内存缓存，大幅消除冷启动/高频轮询全盘重解析开销。
+        """
+        with cls._transcript_turns_cache_lock:
+            hit = cls._transcript_turns_cache.get(file_path)
+            if hit is not None and hit[0] == mtime_ns and hit[1] == size:
+                return hit[2]
+
+        turns_summary: list[tuple[float, float, int, int, int, str]] = []
+        cur_min_ts: float | None = None
+        cur_max_ts: float | None = None
+        cur_in = 0
+        cur_cache = 0
+        cur_out = 0
+        cur_model = ""
+        cur_has_any = False
+
+        def _flush_turn():
+            nonlocal cur_min_ts, cur_max_ts, cur_in, cur_cache, cur_out, cur_model, cur_has_any
+            if cur_has_any and (cur_in > 0 or cur_cache > 0 or cur_out > 0):
+                end_ts = cur_max_ts if cur_max_ts is not None else 0.0
+                dur = max(0.0, cur_max_ts - cur_min_ts) if (cur_min_ts is not None and cur_max_ts is not None and cur_max_ts > cur_min_ts) else 0.0
+                turns_summary.append((end_ts, dur, cur_in, cur_cache, cur_out, cur_model or "unknown"))
+            cur_min_ts = None
+            cur_max_ts = None
+            cur_in = 0
+            cur_cache = 0
+            cur_out = 0
+            cur_model = ""
+            cur_has_any = False
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    # 快速子串预筛：跳过既不含轮次边界也不含时间/Token/模型字段的大块输出行
+                    if (
+                        "created_at" not in raw
+                        and "tokens" not in raw
+                        and "USER" not in raw
+                        and '"model"' not in raw
+                    ):
+                        continue
+                    try:
+                        e = json.loads(raw)
+                    except Exception:
+                        continue
+                    if (e.get("type") == "USER_INPUT" or e.get("source") == "USER") and cur_has_any:
+                        _flush_turn()
+                    cur_has_any = True
+                    ts_val = cls._parse_iso_ts(e.get("created_at"))
+                    if ts_val is not None:
+                        if cur_min_ts is None or ts_val < cur_min_ts:
+                            cur_min_ts = ts_val
+                        if cur_max_ts is None or ts_val > cur_max_ts:
+                            cur_max_ts = ts_val
+                    m_val = str(e.get("model") or "").strip()
+                    if m_val:
+                        cur_model = m_val
+                    try:
+                        cur_in += int(e.get("input_tokens") or 0)
+                        cur_cache += int(e.get("cache_read_tokens") or 0)
+                        cur_out += int(e.get("output_tokens") or 0)
+                    except Exception:
+                        pass
+            _flush_turn()
+        except Exception:
+            return []
+
+        with cls._transcript_turns_cache_lock:
+            if len(cls._transcript_turns_cache) >= 256:
+                cls._transcript_turns_cache.clear()
+            cls._transcript_turns_cache[file_path] = (mtime_ns, size, turns_summary)
+        return turns_summary
+
+    @classmethod
     def compute_usage_stats(cls, days: int = 7, force_refresh: bool = False) -> dict:
         """零外网开销汇总本地近 N 天与今日的真实任务完成轮次、Token 消耗、缓存命中率、按日序列及按模型拆分"""
         import copy
@@ -474,171 +545,129 @@ class AntigravityMonitor:
         period_start_ts = today_start_ts - (days - 1) * 86400
 
         pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
-        candidate_files = []
-        max_mtime = 0.0
+        candidate_files: list[tuple[str, int, int]] = []
+        max_mtime_ns = 0
         sum_size = 0
         for p in glob.glob(pattern):
             try:
                 st = os.stat(p)
                 if st.st_mtime < period_start_ts:
                     continue
-                candidate_files.append(p)
-                max_mtime = max(max_mtime, st.st_mtime)
+                candidate_files.append((p, st.st_mtime_ns, st.st_size))
+                if st.st_mtime_ns > max_mtime_ns:
+                    max_mtime_ns = st.st_mtime_ns
                 sum_size += st.st_size
             except Exception:
                 continue
 
         today_str = time.strftime("%Y-%m-%d", local_tm)
-        cache_sig = f"{today_str}|{len(candidate_files)}|{max_mtime:.3f}|{sum_size}"
+        cache_sig = f"{today_str}|{len(candidate_files)}|{max_mtime_ns}|{sum_size}"
         if not force_refresh:
             with cls._usage_cache_lock:
                 cached = cls._usage_cache.get(days)
                 if cached and (now_ts - cached[0]) < 60.0 and cached[1] == cache_sig:
                     return copy.deepcopy(cached[2])
 
-        def _empty_bucket():
-            return {"turns": 0, "input": 0, "cache": 0, "output": 0, "duration": 0.0}
+        with cls._usage_compute_lock:
+            if not force_refresh:
+                with cls._usage_cache_lock:
+                    cached = cls._usage_cache.get(days)
+                    if cached and (now_ts - cached[0]) < 60.0 and cached[1] == cache_sig:
+                        return copy.deepcopy(cached[2])
 
-        def _add_bucket(b: dict, t_in: int, t_cache: int, t_out: int, dur: float):
-            b["turns"] += 1
-            b["input"] += t_in
-            b["cache"] += t_cache
-            b["output"] += t_out
-            b["duration"] += dur
+            def _empty_bucket():
+                return {"turns": 0, "input": 0, "cache": 0, "output": 0, "duration": 0.0}
 
-        today_b = _empty_bucket()
-        period_b = _empty_bucket()
-        daily_map: dict[str, dict] = {}
-        for offset in range(days - 1, -1, -1):
-            d_str = time.strftime("%Y-%m-%d", time.localtime(today_start_ts - offset * 86400))
-            daily_map[d_str] = _empty_bucket()
-        hourly_map: dict[str, dict] = {f"{h:02d}": _empty_bucket() for h in range(24)}
-        model_map: dict[str, dict] = {}
-        today_model_map: dict[str, dict] = {}
+            def _add_bucket(b: dict, t_in: int, t_cache: int, t_out: int, dur: float):
+                b["turns"] += 1
+                b["input"] += t_in
+                b["cache"] += t_cache
+                b["output"] += t_out
+                b["duration"] += dur
 
-        for p in candidate_files:
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    raw_lines = f.readlines()
-                entries = []
-                for raw in raw_lines:
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    try:
-                        entries.append(json.loads(raw))
-                    except Exception:
-                        continue
-                if not entries:
+            today_b = _empty_bucket()
+            period_b = _empty_bucket()
+            daily_map: dict[str, dict] = {}
+            for offset in range(days - 1, -1, -1):
+                d_str = time.strftime("%Y-%m-%d", time.localtime(today_start_ts - offset * 86400))
+                daily_map[d_str] = _empty_bucket()
+            hourly_map: dict[str, dict] = {f"{h:02d}": _empty_bucket() for h in range(24)}
+            model_map: dict[str, dict] = {}
+            today_model_map: dict[str, dict] = {}
+
+            for p, mtime_ns, fsize in candidate_files:
+                try:
+                    turns_summary = cls._parse_transcript_turns_cached(p, mtime_ns, fsize)
+                    for end_ts, dur, t_in, t_cache, t_out, turn_model in turns_summary:
+                        if end_ts <= 0.0 or end_ts < period_start_ts:
+                            continue
+                        end_tm = time.localtime(end_ts)
+                        _add_bucket(period_b, t_in, t_cache, t_out, dur)
+
+                        d_key = time.strftime("%Y-%m-%d", end_tm)
+                        if d_key in daily_map:
+                            _add_bucket(daily_map[d_key], t_in, t_cache, t_out, dur)
+
+                        _add_bucket(model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
+
+                        if end_ts >= today_start_ts:
+                            _add_bucket(today_b, t_in, t_cache, t_out, dur)
+                            h_key = f"{end_tm.tm_hour:02d}"
+                            if h_key in hourly_map:
+                                _add_bucket(hourly_map[h_key], t_in, t_cache, t_out, dur)
+                            _add_bucket(today_model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
+                except Exception:
                     continue
 
-                # 按 USER_INPUT / USER 切分轮次
-                turns = []
-                cur = []
-                for e in entries:
-                    if (e.get("type") == "USER_INPUT" or e.get("source") == "USER") and cur:
-                        turns.append(cur)
-                        cur = [e]
-                    else:
-                        cur.append(e)
-                if cur:
-                    turns.append(cur)
+            def _finalize(b):
+                in_total = b["input"] + b["cache"]
+                hit_pct = int(round(b["cache"] * 100.0 / in_total)) if in_total > 0 else 0
+                return {
+                    "turns": b["turns"],
+                    "input_tokens": in_total,
+                    "new_input_tokens": b["input"],
+                    "cache_read_tokens": b["cache"],
+                    "output_tokens": b["output"],
+                    "cache_hit_pct": hit_pct,
+                    "duration_sec": int(round(b["duration"])),
+                    "input_str": cls._format_tokens_compact(in_total),
+                    "new_input_str": cls._format_tokens_compact(b["input"]),
+                    "cache_str": cls._format_tokens_compact(b["cache"]),
+                    "output_str": cls._format_tokens_compact(b["output"]),
+                    "duration_str": cls._format_duration_compact(b["duration"]),
+                }
 
-                for t_entries in turns:
-                    ts_list = [cls._parse_iso_ts(e.get("created_at")) for e in t_entries]
-                    valid_ts = [t for t in ts_list if t is not None]
-                    if not valid_ts:
-                        continue
-                    end_ts = max(valid_ts)
-                    if end_ts < period_start_ts:
-                        continue
-                    dur = max(0.0, max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else 0.0
-                    t_in = 0
-                    t_cache = 0
-                    t_out = 0
-                    turn_model = ""
-                    for e in t_entries:
-                        m_val = str(e.get("model") or "").strip()
-                        if m_val:
-                            turn_model = m_val
-                        try:
-                            t_in += int(e.get("input_tokens") or 0)
-                            t_cache += int(e.get("cache_read_tokens") or 0)
-                            t_out += int(e.get("output_tokens") or 0)
-                        except Exception:
-                            pass
-                    if t_in == 0 and t_cache == 0 and t_out == 0:
-                        continue
-                    if not turn_model:
-                        turn_model = "unknown"
+            daily_list = [
+                {"date": d_str, "label": d_str[5:], **_finalize(daily_map[d_str])}
+                for d_str in sorted(daily_map.keys())
+            ]
+            hourly_list = [
+                {"date": f"{today_str} {h_key}:00", "label": f"{h_key}:00", **_finalize(hourly_map[h_key])}
+                for h_key in sorted(hourly_map.keys())
+            ]
+            models_list = sorted(
+                [{"model": m, **_finalize(mb)} for m, mb in model_map.items()],
+                key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
+                reverse=True,
+            )
+            today_models_list = sorted(
+                [{"model": m, **_finalize(mb)} for m, mb in today_model_map.items()],
+                key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
+                reverse=True,
+            )
 
-                    end_tm = time.localtime(end_ts)
-                    _add_bucket(period_b, t_in, t_cache, t_out, dur)
-
-                    d_key = time.strftime("%Y-%m-%d", end_tm)
-                    if d_key in daily_map:
-                        _add_bucket(daily_map[d_key], t_in, t_cache, t_out, dur)
-
-                    _add_bucket(model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
-
-                    if end_ts >= today_start_ts:
-                        _add_bucket(today_b, t_in, t_cache, t_out, dur)
-                        h_key = f"{end_tm.tm_hour:02d}"
-                        if h_key in hourly_map:
-                            _add_bucket(hourly_map[h_key], t_in, t_cache, t_out, dur)
-                        _add_bucket(today_model_map.setdefault(turn_model, _empty_bucket()), t_in, t_cache, t_out, dur)
-            except Exception:
-                continue
-
-        def _finalize(b):
-            in_total = b["input"] + b["cache"]
-            hit_pct = int(round(b["cache"] * 100.0 / in_total)) if in_total > 0 else 0
-            return {
-                "turns": b["turns"],
-                "input_tokens": in_total,
-                "new_input_tokens": b["input"],
-                "cache_read_tokens": b["cache"],
-                "output_tokens": b["output"],
-                "cache_hit_pct": hit_pct,
-                "duration_sec": int(round(b["duration"])),
-                "input_str": cls._format_tokens_compact(in_total),
-                "new_input_str": cls._format_tokens_compact(b["input"]),
-                "cache_str": cls._format_tokens_compact(b["cache"]),
-                "output_str": cls._format_tokens_compact(b["output"]),
-                "duration_str": cls._format_duration_compact(b["duration"]),
+            result = {
+                "days": days,
+                "today": _finalize(today_b),
+                "period": _finalize(period_b),
+                "daily": daily_list,
+                "today_hourly": hourly_list,
+                "models": models_list,
+                "today_models": today_models_list,
             }
-
-        daily_list = [
-            {"date": d_str, "label": d_str[5:], **_finalize(daily_map[d_str])}
-            for d_str in sorted(daily_map.keys())
-        ]
-        hourly_list = [
-            {"date": f"{today_str} {h_key}:00", "label": f"{h_key}:00", **_finalize(hourly_map[h_key])}
-            for h_key in sorted(hourly_map.keys())
-        ]
-        models_list = sorted(
-            [{"model": m, **_finalize(mb)} for m, mb in model_map.items()],
-            key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
-            reverse=True,
-        )
-        today_models_list = sorted(
-            [{"model": m, **_finalize(mb)} for m, mb in today_model_map.items()],
-            key=lambda x: (x["input_tokens"] + x["output_tokens"], x["turns"]),
-            reverse=True,
-        )
-
-        result = {
-            "days": days,
-            "today": _finalize(today_b),
-            "period": _finalize(period_b),
-            "daily": daily_list,
-            "today_hourly": hourly_list,
-            "models": models_list,
-            "today_models": today_models_list,
-        }
-        with cls._usage_cache_lock:
-            cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))
-        return result
+            with cls._usage_cache_lock:
+                cls._usage_cache[days] = (now_ts, cache_sig, copy.deepcopy(result))
+            return result
 
     @classmethod
     def compute_conversation_usage(cls, conv_id: str = "", title_hint: str = "") -> dict:
@@ -705,54 +734,21 @@ class AntigravityMonitor:
             return empty_res
 
         try:
-            raw_lines = t_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            entries = []
-            for raw in raw_lines:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    entries.append(json.loads(raw))
-                except Exception:
-                    continue
-            if not entries:
+            st = os.stat(t_path)
+            turns_summary = cls._parse_transcript_turns_cached(str(t_path), st.st_mtime_ns, st.st_size)
+            if not turns_summary:
                 return empty_res
 
-            turns = []
-            cur = []
-            for e in entries:
-                if (e.get("type") == "USER_INPUT" or e.get("source") == "USER") and cur:
-                    turns.append(cur)
-                    cur = [e]
-                else:
-                    cur.append(e)
-            if cur:
-                turns.append(cur)
-
-            total_turns = 0
+            total_turns = len(turns_summary)
             tot_in = 0
             tot_cache = 0
             tot_out = 0
             tot_dur = 0.0
-            for t_entries in turns:
-                t_in = t_cache = t_out = 0
-                for e in t_entries:
-                    try:
-                        t_in += int(e.get("input_tokens") or 0)
-                        t_cache += int(e.get("cache_read_tokens") or 0)
-                        t_out += int(e.get("output_tokens") or 0)
-                    except Exception:
-                        pass
-                if t_in == 0 and t_cache == 0 and t_out == 0:
-                    continue
-                total_turns += 1
+            for _, dur, t_in, t_cache, t_out, _ in turns_summary:
                 tot_in += t_in
                 tot_cache += t_cache
                 tot_out += t_out
-                ts_list = [cls._parse_iso_ts(e.get("created_at")) for e in t_entries]
-                valid_ts = [t for t in ts_list if t is not None]
-                if len(valid_ts) >= 2:
-                    tot_dur += max(0.0, max(valid_ts) - min(valid_ts))
+                tot_dur += dur
 
             in_all = tot_in + tot_cache
             hit_pct = int(round(tot_cache * 100.0 / in_all)) if in_all > 0 else 0
@@ -1603,7 +1599,12 @@ class AntigravityMonitor:
                                         self._last_auto_switch_time = now_ts
                                         if not hasattr(self, "_account_mgr") or not self._account_mgr:
                                             self._account_mgr = AccountPoolManager()
-                                        sw_ok, new_acc, sw_desc = self._account_mgr.auto_switch_on_low_quota(threshold_pct=thresh, force=True)
+                                        # 仅在真实 0% 耗尽时强制立即切换；低额度预警 (如 9% <= 10%) 走非强制模式以触发 2.42+ 任务零中断预约切号
+                                        is_zero_exhausted = (min_live_pct <= 0.0)
+                                        sw_ok, new_acc, sw_desc = self._account_mgr.auto_switch_on_low_quota(
+                                            threshold_pct=thresh,
+                                            force=is_zero_exhausted,
+                                        )
                                         if sw_ok and new_acc:
                                             Logger.log(f"【实时进程额度预警】反重力当前账号额度已降至 ({min_live_pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
                             except Exception:
@@ -1626,7 +1627,10 @@ class AntigravityMonitor:
                                         if pct <= thresh:
                                             if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
                                                 self._last_auto_switch_time = now_ts
-                                                sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(threshold_pct=thresh)
+                                                sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(
+                                                    threshold_pct=thresh,
+                                                    force=(pct <= 0.0),
+                                                )
                                                 if sw_ok and new_acc:
                                                     Logger.log(f"【智能额度预警】当前账号额度已降至阈值 ({pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
                                 self._check_pool_quota_recovery(mgr, thresh)
@@ -1652,16 +1656,21 @@ class AntigravityMonitor:
                     now = time.time()
                     for p in glob.glob(pattern):
                         try:
+                            st = os.stat(p)
                             # 只扫描 24 小时内活跃的文件
-                            if now - os.path.getmtime(p) > 86400:
+                            if now - st.st_mtime > 86400:
                                 continue
 
                             parts = Path(p).parts
                             if len(parts) < 4:
                                 continue
                             conv_id = parts[-4]
-                            with open(p, "r", encoding="utf-8") as f:
+                            sig = (st.st_mtime_ns, st.st_size)
+                            if self._seen_file_sig.get(p) == sig and conv_id not in self._pending_completions:
+                                continue
+                            with open(p, "r", encoding="utf-8", errors="replace") as f:
                                 lines = f.readlines()
+                            self._seen_file_sig[p] = sig
                             if not lines:
                                 continue
                             self.process_conversation_transcript(conv_id, lines, now=now)

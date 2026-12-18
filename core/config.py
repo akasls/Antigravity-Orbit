@@ -1,10 +1,16 @@
 import os
 import json
 import copy
+import threading
 from pathlib import Path
 
 import sys
 import platform
+
+_config_cache_lock = threading.Lock()
+_config_cache: tuple[str, int, int, dict] | None = None
+_tg_migration_checked_paths: set[str] = set()
+_state_lock = threading.RLock()
 
 # Antigravity 核心系统路径 (跨平台动态解析用户家目录)
 GEMINI_DIR = Path.home() / ".gemini" / "antigravity"
@@ -95,7 +101,7 @@ STATE_FILE = CONFIG_FILE.parent / "watch_state.json"
 LOG_FILE = CONFIG_FILE.parent / "watch_log.txt"
 
 # 客户端全局版本号
-APP_VERSION = "3.7.8"
+APP_VERSION = "3.7.9"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -364,7 +370,20 @@ def _sync_config_aliases(merged: dict, user_config: dict | None = None):
 
 
 def load_config() -> dict:
+    global _config_cache
     active_file = find_active_config_file()
+    active_key = str(active_file)
+    stat_sig = None
+    if active_file.exists():
+        try:
+            st = active_file.stat()
+            stat_sig = (active_key, st.st_mtime_ns, st.st_size)
+            with _config_cache_lock:
+                if _config_cache and _config_cache[:3] == stat_sig:
+                    return copy.deepcopy(_config_cache[3])
+        except Exception:
+            stat_sig = None
+
     merged = copy.deepcopy(DEFAULT_CONFIG)
     user_config = {}
     read_failed = False
@@ -403,12 +422,13 @@ def load_config() -> dict:
             deep_merge(merged, user_config)
             _sync_config_aliases(merged, user_config)
 
-    # 自动探测与迁移：如果当前生效配置中缺少有效的 Telegram 或其它推送凭据，自动从历史候选路径中合并提取
+    # 自动探测与迁移：如果当前生效配置中缺少有效的 Telegram 或其它推送凭据，自动从历史候选路径中合并提取 (每个配置路径仅扫描一次，避免热路径反复读盘)
     migrated = False
     current_tg = merged.get("channels", {}).get("telegram", {})
     tg_bot = current_tg.get("bot_token", "")
     tg_chat = current_tg.get("chat_id", "")
-    if is_placeholder(tg_bot) or is_placeholder(tg_chat):
+    if (is_placeholder(tg_bot) or is_placeholder(tg_chat)) and active_key not in _tg_migration_checked_paths:
+        _tg_migration_checked_paths.add(active_key)
         for cand_path in get_config_search_paths():
             if cand_path != active_file and cand_path.exists() and cand_path.is_file():
                 try:
@@ -447,6 +467,9 @@ def load_config() -> dict:
             save_config(merged)
         except Exception:
             pass
+    elif not read_failed and stat_sig is not None:
+        with _config_cache_lock:
+            _config_cache = (stat_sig[0], stat_sig[1], stat_sig[2], copy.deepcopy(merged))
 
     return merged
 
@@ -553,6 +576,9 @@ def save_config(cfg: dict):
                     pass
 
     _atomic_write_json(canonical_file, cfg)
+    global _config_cache
+    with _config_cache_lock:
+        _config_cache = None
 
     # 同步维护一份可靠的 .bak 快照
     try:
@@ -597,17 +623,20 @@ def save_config(cfg: dict):
             pass
 
 def load_state() -> dict:
-    if STATE_FILE.exists():
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+    with _state_lock:
+        if STATE_FILE.exists():
+            try:
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
     return {"last_seen_steps": {}}
 
 def save_state(state: dict):
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    with _state_lock:
+        try:
+            _atomic_write_json(STATE_FILE, state)
+        except Exception:
+            pass

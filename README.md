@@ -2,12 +2,12 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.7.8-10B981?style=for-the-badge" alt="Version v3.7.8" />
-  <img src="https://img.shields.io/badge/Antigravity-2.36.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0+" />
+  <img src="https://img.shields.io/badge/Version-v3.7.9-10B981?style=for-the-badge" alt="Version v3.7.9" />
+  <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
 
-> **Antigravity Orbit** 是专为 **Google Antigravity (2.36.0+)** 官方客户端打造的**零独立窗口、原生设置弹窗嵌入式**生产力伴侣。
+> **Antigravity Orbit** 是专为 **Google Antigravity (2.36.0 ~ 2.42.0+)** 官方客户端打造的**零独立窗口、原生设置弹窗嵌入式**生产力伴侣。
 > 无需启动额外桌面客户端——一次注入后，直接打开 Antigravity 并按 `Ctrl+,` 即可在原生设置弹窗左侧看到与官方风格完全统一的 **Antigravity Orbit** 全部功能，涵盖**多账号池与零中断内存热切号**、**独立用量统计面板与概览双环组件**、**性能/精简/汉化**、**规则与提示词**、**专属网络代理**以及**任务重试/通知与远程控制**。
 
 ---
@@ -199,6 +199,18 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.7.9 (2026-12-19) — Antigravity 2.42.0 零中断切号防取消保护、全量深度汉化与前后端核心性能优化
+- 🛡️ **Antigravity 2.42.0+ 账号热切换「零中断防取消」核心修复**：
+  - 根因定位：Antigravity 2.42.0 在 `language_server` 新增了 `onAuthSessionReplacedWithScope -> cancelAuthSessionWork`，一旦运行中写入新账号凭据并触发同步，会强制取消所有活跃会话（`kill_background_tasks=true`）；
+  - 通过二进制符号表自动识别 `cancelAuthSessionWork` 能力：非紧急切号（如低额度 9% <= 10% 预警或任务执行中手动切号）自动转为**延迟写凭据的预约切号**（绝不提前覆盖凭据，任务完成后毫秒级自动接力生效），仅在真实 0% / 429 耗尽或强制切号时立即接管，彻底杜绝任务被中途打断。
+- 🌐 **Antigravity 2.42.0 深度简繁双语汉化全面补齐**：
+  - 从 2.42.0 官方客户端提取并精选新增 **560 条零冲突简繁双语词条**（`v242_deep_i18n.json`），总词库突破 **2,235 条**，完整覆盖 2.42.0 全部新增界面：设置新页面（**语音与听写 Voice**、**代理访问权限 Agent Access**、**运行环境 Environments**、**API 密钥**、**上下文窗口**、**AI 额度**、**GitHub 策略**、**隐私与账单**）、**桌面操控 Computer Use**、**浏览器自动化 Browser Use**、**远程 SSH / Worktree / 沙箱确认弹窗**、**插件 / MCP 服务器 / 钩子 / 技能市场**、**侧边提问 / Git 提交与差异对比 / 产物批注 / 回退检查点**；
+  - ASAR 底层新增 2.42.0 原生退出确认对话框（`main.js`）、WSL 提示框、自定义窗口控制按钮提示（`customWindowControls.js`）简繁汉化，并在开启界面精简时同步抑制 2.42.0 启动 IDE 安装推广向导（`ideInstall/constants.js`）。
+- ⚡ **后端磁盘 I/O、HTTP 并发与前端流式渲染全链路深度性能优化**：
+  - **监控引擎与用量统计**：`run_loop` 引入 `(mtime_ns, size)` 变更跳过机制消除每 3 秒数十 MB 重复读盘；`compute_usage_stats` 与 `compute_conversation_usage` 共享按文件缓存的轻量轮次解析器与单飞并发锁，`/usage_summary` 热查询降至毫秒级；`_compute_turn_stats` / `_has_pending_turn_work` 改为逆向截取当前轮次；`get_conversation_info` 避免全表扫描 SQLite；
+  - **配置/状态与服务稳定性**：`load_config` 按文件签名缓存并限制旧版迁移仅扫一次；`save_state` 升级为带锁原子写盘防并发截断；`Logger` 增加写入互斥锁；HTTP 服务提升连接队列至 64 并优雅吞掉客户端中途断连 `WinError 10053/10054`；`get_live_language_server_info` 优先探测已知端口再懒加载 `net_connections`；修复 Windows 运行期补丁未走 `stage_only`、离线中文标题提取大小写匹配、SQLite `closing()` 与 CDP 多帧响应解析；
+  - **前端流式渲染减负**：硬阻断容器（代码/编辑器/终端）直接短路不递归子节点，缓存未命中词库的原文避免重复正则扫描，合并流式巡检节流至 `300ms`，限定面包屑扫描范围消除全页强制重排，追踪并清理启动期兜底定时器。
 
 ### v3.7.8 (2026-12-19) — Antigravity 2.42.0 顶栏设置修复、斜杠指令菜单汉化、中文标题生成与最小化免打扰
 - 🛠️ **Antigravity 2.42.0 左上角「设置」与前端全面兼容修复**：

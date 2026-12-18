@@ -8,6 +8,7 @@ Cloud Code Quota 深度识别（Google AI Pro/Free 计划、5h与周度额度、
 
 import os
 import sys
+import platform
 import json
 import time
 import uuid
@@ -107,10 +108,17 @@ def _detect_antigravity_client_version() -> str:
             return v
     except Exception:
         pass
-    return "2.36.0"
+    return "2.42.0"
+
+def _detect_platform_arch() -> str:
+    sys_name = platform.system().lower()
+    os_tok = "windows" if sys_name == "windows" else ("darwin" if sys_name == "darwin" else "linux")
+    mach = (platform.machine() or "").lower()
+    arch_tok = "arm64" if ("arm" in mach or "aarch64" in mach) else "amd64"
+    return f"{os_tok}/{arch_tok}"
 
 ANTIGRAVITY_CLIENT_VERSION = _detect_antigravity_client_version()
-USER_AGENT = f"antigravity/{ANTIGRAVITY_CLIENT_VERSION} windows/amd64"
+USER_AGENT = f"antigravity/{ANTIGRAVITY_CLIENT_VERSION} {_detect_platform_arch()}"
 
 OAUTH_SUCCESS_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -297,26 +305,40 @@ def _format_time_ago(timestamp: int) -> str:
 class AccountPoolManager:
     _pending_session_reload: bool = False
     _pending_account_email: str = ""
+    _pending_account_id: str = ""
     _watcher_running: bool = False
     _watcher_lock = threading.Lock()
 
     @classmethod
-    def set_pending_reload(cls, pending: bool, email: str = ""):
-        """设置或清除待重载标记 (同步至持久化状态与类属性)"""
+    def set_pending_reload(cls, pending: bool, email: str = "", account_id: str = ""):
+        """设置或清除待重载/预约切号标记 (同步至持久化状态与类属性)"""
         cls._pending_session_reload = pending
         cls._pending_account_email = email if pending else ""
+        cls._pending_account_id = account_id if pending else ""
         try:
             from core.config import load_state, save_state
             state = load_state()
             state["pending_session_reload"] = pending
             state["pending_account_email"] = email if pending else ""
+            state["pending_account_id"] = account_id if pending else ""
             save_state(state)
         except Exception:
             pass
 
     @classmethod
+    def get_pending_account_id(cls) -> str:
+        """获取预约切号的目标账号 ID（用于 2.42+ 延迟写入凭据防中断）"""
+        if cls._pending_account_id:
+            return cls._pending_account_id
+        try:
+            from core.config import load_state
+            return str(load_state().get("pending_account_id") or "").strip()
+        except Exception:
+            return ""
+
+    @classmethod
     def has_pending_reload(cls) -> bool:
-        """检查是否有长任务完成后的待重载请求"""
+        """检查是否有长任务完成后的待重载/预约切号请求"""
         if cls._pending_session_reload:
             return True
         try:
@@ -332,7 +354,7 @@ class AccountPoolManager:
 
     @classmethod
     def execute_pending_reload_if_idle(cls) -> Tuple[bool, str]:
-        """线程安全地执行一次待重载接力（防止 monitor 与 watcher 双线程并发重复重载）"""
+        """线程安全地执行一次待重载/预约切号接力（防止 monitor 与 watcher 双线程并发重复重载）"""
         if not cls._pending_reload_exec_lock.acquire(blocking=False):
             return False, "重载接力已在执行中"
         try:
@@ -344,6 +366,17 @@ class AccountPoolManager:
                 return False, "反重力未运行"
             if LocalizationManager.is_any_task_running():
                 return False, "任务仍在执行中"
+            pending_aid = cls.get_pending_account_id()
+            if pending_aid:
+                mgr = cls()
+                cls.set_pending_reload(False)
+                sw_ok, sw_msg = mgr.switch_account(
+                    pending_aid,
+                    reload_session=True,
+                    force_reload=True,
+                    toast_message=f"当前任务已完成，已自动无感切换至预约账号",
+                )
+                return sw_ok, sw_msg
             r_ok, r_desc = LocalizationManager.reload_language_server()
             cls.set_pending_reload(False)
             return r_ok, r_desc
@@ -2225,6 +2258,29 @@ class AccountPoolManager:
             if "@" in target_email:
                 payload["id_token_email"] = target_email
 
+            # Antigravity 2.42.0+ 零中断保护：
+            # 2.42+ language_server 在检测到系统凭据切换为不同账号时，会触发 onAuthSessionReplacedWithScope -> cancelAuthSessionWork，
+            # 强制取消所有正在运行的会话 (kill_background_tasks=true)。
+            # 因此当存在活跃任务且非紧急强制切号 (force_reload=False) 时，严禁提前覆盖系统凭据，改为预约切号，待任务空闲后秒级自动接力！
+            if reload_session and not force_reload:
+                try:
+                    from core.localization import LocalizationManager
+                    if (
+                        LocalizationManager.is_running()
+                        and LocalizationManager.is_any_task_running()
+                        and LocalizationManager.does_native_sync_cancel_running_tasks()
+                    ):
+                        self.set_pending_reload(True, email=target_email, account_id=account_id)
+                        self._start_pending_reload_watcher()
+                        try:
+                            tip = toast_message or f"已预约切换账号：{target_email}"
+                            LocalizationManager.show_desktop_floating_toast(f"{tip}（任务执行中，完成后自动秒切不中断）")
+                        except Exception:
+                            pass
+                        return True, f"已预约切换至账号: {target_email}（检测到 Antigravity 2.42+ 有任务运行中，已启用零中断保护：暂不覆盖凭据以免取消当前任务，将在任务完成后自动热切换生效）"
+                except Exception:
+                    pass
+
             # 写入系统凭据管理器
             w_ok, w_msg = self.write_system_credential(payload)
             if not w_ok:
@@ -2386,7 +2442,7 @@ class AccountPoolManager:
                 target_id = best_acc.get("id")
                 target_email = best_acc.get("email", "")
                 auto_tip = f"当前账号额度不足，自动切换至账号：{target_email}"
-                ok, msg = self.switch_account(target_id, toast_message=auto_tip)
+                ok, msg = self.switch_account(target_id, force_reload=force, toast_message=auto_tip)
                 if ok:
                     AccountPoolManager._last_auto_switch_ts = time.time()
                     b_pct = self.get_account_quota_pct(best_acc)

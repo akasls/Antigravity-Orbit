@@ -1717,6 +1717,30 @@ class RemoteController:
         except Exception:
             return 0
 
+    _artifact_count_cache: Dict[str, Tuple[int, float, int]] = {}
+
+    @classmethod
+    def _get_cached_artifact_count(cls, conv_id: str) -> int:
+        """按目录 mtime_ns + 6s 短 TTL 缓存产物数量，避免 2.2s 远程轮询反复 os.walk 与读盘"""
+        cid = str(conv_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            return 0
+        conv_dir = BRAIN_DIR / cid
+        try:
+            st = conv_dir.stat()
+            mtime_ns = st.st_mtime_ns
+        except Exception:
+            return 0
+        now_ts = time.time()
+        cached = cls._artifact_count_cache.get(cid)
+        if cached and cached[0] == mtime_ns and (now_ts - cached[1]) < 6.0:
+            return cached[2]
+        cnt = len((cls.list_conversation_artifacts(cid).get("artifacts") or []))
+        if len(cls._artifact_count_cache) > 128:
+            cls._artifact_count_cache.clear()
+        cls._artifact_count_cache[cid] = (mtime_ns, now_ts, cnt)
+        return cnt
+
     @classmethod
     def list_conversation_artifacts(cls, conv_id: str) -> Dict[str, Any]:
         """列出指定会话目录下生成的交付件 Markdown 文档（严格限定于 brain/<conv_id>/ 内）"""
@@ -1901,7 +1925,7 @@ class RemoteController:
             is_running = cls._is_db_conversation_running(cid)
 
         queued_messages = cls.list_queued_messages(cid, ls_queued=ls_queued)
-        artifact_count = len((cls.list_conversation_artifacts(cid).get("artifacts") or []))
+        artifact_count = cls._get_cached_artifact_count(cid)
 
         best_status = ""
         task_progress_payload = None
@@ -2689,9 +2713,21 @@ class RemoteController:
                         obj = json.loads(s)
                     except Exception:
                         continue
-                    if not isinstance(obj, dict) or obj.get("source") != "user":
+                    if not isinstance(obj, dict):
+                        continue
+                    src_val = str(obj.get("source") or "").upper()
+                    typ_val = str(obj.get("type") or "").upper()
+                    if src_val != "USER" and typ_val != "USER_INPUT":
                         continue
                     txt = str(obj.get("content") or obj.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    # 优先提取 <USER_REQUEST> 标签内的真实用户需求文本，剔除附加元数据/摘要包装块
+                    req_m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", txt, re.IGNORECASE)
+                    if req_m:
+                        txt = req_m.group(1).strip()
+                    else:
+                        txt = re.sub(r"<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY|SYSTEM_MESSAGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY|SYSTEM_MESSAGE)>", " ", txt, flags=re.IGNORECASE).strip()
                     if not txt or not cls._CJK_RE.search(txt):
                         continue
                     # 剥离斜杠指令、附件区块、URL、Markdown 标记与多余空白
@@ -3230,7 +3266,16 @@ class RemoteController:
                     "method": "Page.captureScreenshot",
                     "params": {"format": "jpeg", "quality": 65},
                 }))
-                resp = json.loads(ws.recv())
+                deadline = time.time() + 5.0
+                resp = {}
+                while time.time() < deadline:
+                    raw_msg = ws.recv()
+                    if not raw_msg:
+                        break
+                    cand_resp = json.loads(raw_msg)
+                    if isinstance(cand_resp, dict) and cand_resp.get("id") == 2:
+                        resp = cand_resp
+                        break
                 b64 = (resp.get("result") or {}).get("data")
                 if b64:
                     return {"success": True, "mime": "image/jpeg", "data_url": f"data:image/jpeg;base64,{b64}"}
