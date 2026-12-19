@@ -33,15 +33,18 @@ class TestOrbitCore(unittest.TestCase):
         self._patcher_heal = patch.object(LocalizationManager, "auto_heal_if_updated", return_value=(False, "Mocked"))
         # 严格禁止单元测试误写宿主机真实 Windows 凭据管理器导致正在运行的反重力被触发切号中断
         self._patcher_cred = patch.object(AccountPoolManager, "write_system_credential", return_value=(True, "Mocked-Cred-Guard"))
+        self._patcher_zc = patch.object(LocalizationManager, "execute_native_zero_cancel_switch", return_value=("unavailable", False, "Mocked-Test-Guard"))
         self._patcher_log_file.start()
         self._patcher_skills.start()
         self._patcher_heal.start()
         self._patcher_cred.start()
+        self._patcher_zc.start()
 
     def tearDown(self):
         import os
         import core.account_pool as _core_account_pool
         _core_account_pool._SHARED_ACCOUNT_POOL_MGR = None
+        self._patcher_zc.stop()
         self._patcher_cred.stop()
         self._patcher_heal.stop()
         self._patcher_skills.stop()
@@ -1299,7 +1302,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.3")
+        self.assertEqual(APP_VERSION, "3.8.4")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -6122,7 +6125,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.3"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.4"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6773,11 +6776,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.3"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.4"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.3")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.4")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -7069,6 +7072,81 @@ console.log('MD_OK');
         self.assertIn("def pause_renderer_auth_focus_probe_via_cdp", loc_py)
         self.assertIn("am.lastFocusProbeMs = Date.now()", loc_py)
         self.assertIn("am._lsClient.getUserStatus", loc_py)
+
+    def test_v384_true_zero_cancel_hot_switch(self):
+        """验证 v3.8.4：Antigravity 2.42+ onAuthSessionReplacedWithScope -> CALL cancelAuthSessionWork 5 字节临时拦截与真·全场景零中断热切号"""
+        import tempfile
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+
+        # 1. 若本机存在 Antigravity 2.42+ language_server.exe，实测 Go pclntab 精准解析出唯一的 5 字节 CALL cancelAuthSessionWork 补丁点
+        target_dir = LocalizationManager._fallback_detect_dir()
+        if target_dir:
+            ls_exe = Path(target_dir) / "resources" / "bin" / "language_server.exe"
+            if ls_exe.exists():
+                LocalizationManager._ls_patch_cache.clear()
+                spec = LocalizationManager._resolve_ls_hotreload_patches(ls_exe)
+                self.assertIsNotNone(spec)
+                if spec.get("mode") == "native_sync" and spec.get("cancels_running_tasks"):
+                    bypass = spec.get("cancel_bypass_patches") or []
+                    self.assertEqual(len(bypass), 1)
+                    va_off, orig_b, patch_b = bypass[0]
+                    self.assertGreater(va_off, 0)
+                    self.assertEqual(len(orig_b), 5)
+                    self.assertEqual(orig_b[0], 0xE8)
+                    self.assertEqual(patch_b, b"\x90" * 5)
+
+        # 2. 当 execute_native_zero_cancel_switch 成功拦截时，即使任务运行中也能立即热切换生效，不进入预约排队、不中断任务、不二次调用 reload_language_server
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-1",
+                "accounts": [
+                    {"id": "acc-1", "email": "old@test.com", "token": {"access_token": "t1", "refresh_token": "r1"}, "quota": {"five_hour_percent": 50}},
+                    {"id": "acc-2", "email": "new@test.com", "token": {"access_token": "t2", "refresh_token": "r2"}, "quota": {"five_hour_percent": 100}},
+                ],
+            }
+            mgr.save_pool()
+            AccountPoolManager.set_pending_reload(False)
+            cred_writes = []
+
+            def _fake_zc(write_fn, expected_email=None):
+                ok_w, msg_w = write_fn()
+                if not ok_w:
+                    return "write_failed", False, msg_w
+                return "applied", True, f"已通过真·零中断内存拦截热切换实时生效 (当前生效: {expected_email})"
+
+            with patch.object(mgr, "read_system_credential", return_value=(True, {"token": {"refresh_token": "r1"}}, "")), \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "t2_new", "expires_in": 3599}, "OK")), \
+                 patch.object(mgr, "write_system_credential", side_effect=lambda p: (cred_writes.append(p) or (True, "OK"))), \
+                 patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.get_live_active_account_email", return_value="old@test.com"), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.execute_native_zero_cancel_switch", side_effect=_fake_zc), \
+                 patch("core.localization.LocalizationManager.reload_language_server") as mock_reload, \
+                 patch("core.localization.LocalizationManager.show_desktop_floating_toast"):
+                ok_sw, msg_sw = mgr.switch_account("acc-2", reload_session=True, force_reload=False)
+                self.assertTrue(ok_sw)
+                self.assertIn("真·零中断内存拦截", msg_sw)
+                self.assertEqual(len(cred_writes), 1)
+                self.assertEqual(cred_writes[0].get("id_token_email"), "new@test.com")
+                self.assertFalse(AccountPoolManager.has_pending_reload())
+                mock_reload.assert_not_called()
+                mgr.load_pool()
+                self.assertEqual(mgr._pool_cache.get("active_account_id"), "acc-2")
+
+            # 3. 若写凭据失败，execute_native_zero_cancel_switch 返回 write_failed 并立即中止切号不更新 active_account_id
+            with patch.object(mgr, "read_system_credential", return_value=(True, {"token": {"refresh_token": "r2"}}, "")), \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "t1_new", "expires_in": 3599}, "OK")), \
+                 patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.get_live_active_account_email", return_value="new@test.com"), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                 patch("core.localization.LocalizationManager.execute_native_zero_cancel_switch", return_value=("write_failed", False, "CredWrite denied")):
+                ok_fail, msg_fail = mgr.switch_account("acc-1", reload_session=True, force_reload=False)
+                self.assertFalse(ok_fail)
+                self.assertIn("CredWrite denied", msg_fail)
 
 
 if __name__ == "__main__":

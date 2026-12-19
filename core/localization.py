@@ -627,6 +627,7 @@ class LocalizationManager:
                 "language_server.(*Server).stopRemoteControlConnectionAfterLogout": "stopremote",
                 "language_server.(*Server).stopDesktopRemoteControlAsync": "stopdesktopremote",
                 "language_server.(*Server).cancelAuthSessionWork": "cancelauthwork",
+                "language_server.(*Server).onAuthSessionReplacedWithScope": "onauthreplaced",
             }
             found_funcs: Dict[str, Tuple[int, int]] = {}
 
@@ -646,12 +647,28 @@ class LocalizationManager:
                     break
 
             # Antigravity 2.38.0+ / 2.42.0+ 内置 (*AuthClient).syncWithStoredToken：
-            # 调用原生 GetAuthStatus / HasAuthToken RPC 即可直接同步系统凭据库，彻底免除 OpenProcess / WriteProcessMemory！
-            # 注意：2.42.0+ 同时引入了 onAuthSessionReplacedWithScope -> cancelAuthSessionWork，切换不同账号时会取消运行中的任务。
+            # 调用原生 GetAuthStatus / HasAuthToken RPC 即可直接同步系统凭据库；
+            # 2.42.0+ 同时引入了 onAuthSessionReplacedWithScope -> cancelAuthSessionWork，切换不同账号时会取消运行中的任务。
+            # 这里同步解析 onAuthSessionReplacedWithScope 内唯一的 5 字节 CALL cancelAuthSessionWork 偏移，
+            # 以便切号瞬间临时 NOP（约 100~300ms）后立即还原，实现任意场景真·零中断实时切号！
             if "syncwithstoredtoken" in found_funcs:
+                cancel_bypass_patches = []
+                if "onauthreplaced" in found_funcs and "cancelauthwork" in found_funcs:
+                    rep_va, rep_sz = found_funcs["onauthreplaced"]
+                    cancel_va, _ = found_funcs["cancelauthwork"]
+                    rep_foff = text_raw_ptr + (rep_va - text_start)
+                    rep_bytes = data[rep_foff:rep_foff + rep_sz]
+                    for off in range(len(rep_bytes) - 5):
+                        if rep_bytes[off] == 0xE8:
+                            rel = struct.unpack_from("<i", rep_bytes, off + 1)[0]
+                            if rep_va + off + 5 + rel == cancel_va:
+                                va_off = (rep_va - text_start) + off
+                                cancel_bypass_patches.append((va_off, rep_bytes[off:off + 5], b"\x90" * 5))
+                                break
                 result = {
                     "mode": "native_sync",
                     "cancels_running_tasks": "cancelauthwork" in found_funcs,
+                    "cancel_bypass_patches": cancel_bypass_patches,
                     "text_rva": text_rva,
                     "patches": [],
                 }
@@ -1660,7 +1677,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.8.3"
+    ORBIT_RUNTIME_VERSION = "3.8.4"
 
     _auto_heal_lock = threading.Lock()
 
@@ -1770,6 +1787,204 @@ class LocalizationManager:
             return False, f"自动自愈异常: {e}"
         finally:
             lock.release()
+
+    @classmethod
+    def execute_native_zero_cancel_switch(
+        cls,
+        write_cred_fn,
+        expected_email: Optional[str] = None,
+    ) -> Tuple[str, bool, str]:
+        """
+        【Antigravity 2.42.0+ 真·全场景零中断热切号核心】
+        在写入系统凭据与调用原生 GetAuthStatus/HasAuthToken 同步的极短窗口内（通常 < 1s），
+        临时将 language_server.exe 内存中 (*Server).onAuthSessionReplacedWithScope 对
+        (*Server).cancelAuthSessionWork 的唯一 5 字节 CALL 指令置为 NOP，同步确认新账号后在 finally 中毫秒级还原原字节：
+        - 正在流式输出的会话继续无缝完成，下一轮自动切到新账号 Token；
+        - 同一进程内并发运行的其他会话 100% 不受任何影响；
+        - 配合切号前 pause_renderer_auth_focus_probe_via_cdp 与切号后 sessionGeneration 原地同步，杜绝任何页面重载。
+        返回: (status, ok, msg)，其中 status ∈ {"applied", "write_failed", "unavailable"}
+        """
+        if sys.platform != "win32":
+            return "unavailable", False, "仅 Windows 支持内存零取消拦截"
+
+        lock = cls._get_reload_lock()
+        with lock:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                import ssl
+                import urllib.request
+
+                ls_info = cls.get_live_language_server_info()
+                if not ls_info:
+                    return "unavailable", False, "未探测到运行中的 language_server.exe 实例"
+
+                ls_pid = ls_info["pid"]
+                ls_port = ls_info["port"]
+                ls_scheme = str(ls_info.get("scheme") or "https").strip().lower()
+                if ls_scheme not in ("http", "https"):
+                    ls_scheme = "https"
+                ls_csrf = ls_info["csrf"]
+                ls_exe = ls_info.get("exe")
+                if not ls_exe or not ls_exe.exists():
+                    target_dir = cls._fallback_detect_dir()
+                    if target_dir:
+                        ls_exe = Path(target_dir) / "resources" / "bin" / "language_server.exe"
+                if not ls_exe or not ls_exe.exists():
+                    return "unavailable", False, "未找到 language_server.exe 二进制文件"
+
+                patch_spec = cls._resolve_ls_hotreload_patches(ls_exe)
+                if not patch_spec or patch_spec.get("mode") != "native_sync":
+                    return "unavailable", False, "当前版本非 2.42+ native_sync 架构"
+                bypass_patches = patch_spec.get("cancel_bypass_patches") or []
+                if not bypass_patches:
+                    return "unavailable", False, "未定位到 cancelAuthSessionWork 调用偏移"
+
+                PROCESS_VM_OPERATION = 0x0008
+                PROCESS_VM_READ = 0x0010
+                PROCESS_VM_WRITE = 0x0020
+                PROCESS_QUERY_INFORMATION = 0x0400
+                PAGE_EXECUTE_READWRITE = 0x40
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+                k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                k32.OpenProcess.restype = wintypes.HANDLE
+                k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+                k32.ReadProcessMemory.restype = wintypes.BOOL
+                k32.WriteProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+                k32.WriteProcessMemory.restype = wintypes.BOOL
+                k32.VirtualProtectEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+                k32.VirtualProtectEx.restype = wintypes.BOOL
+                k32.FlushInstructionCache.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
+                k32.FlushInstructionCache.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                psapi.EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+                psapi.EnumProcessModulesEx.restype = wintypes.BOOL
+
+                h_proc = k32.OpenProcess(
+                    PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
+                    False,
+                    ls_pid,
+                )
+                if not h_proc:
+                    return "unavailable", False, f"打开 language_server.exe 进程失败 (错误码: {ctypes.get_last_error()})"
+
+                ls_headers = {
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": ls_csrf,
+                    "x-codeium-csrf-token": ls_csrf,
+                }
+                ls_schemes = ("http", "https") if ls_scheme == "http" else ("https", "http")
+
+                def _call_local_ls(opener_obj, rpc_name: str, req_timeout: float = 5.0) -> Optional[bytes]:
+                    for sc in ls_schemes:
+                        req_obj = urllib.request.Request(
+                            f"{sc}://127.0.0.1:{ls_port}/exa.language_server_pb.LanguageServerService/{rpc_name}",
+                            data=b"{}",
+                            headers=ls_headers,
+                            method="POST",
+                        )
+                        try:
+                            with opener_obj.open(req_obj, timeout=req_timeout) as r_obj:
+                                return r_obj.read()
+                        except Exception:
+                            continue
+                    return None
+
+                active_email = ""
+                try:
+                    h_mods = (wintypes.HMODULE * 1024)()
+                    cb_needed = wintypes.DWORD()
+                    if not psapi.EnumProcessModulesEx(h_proc, h_mods, ctypes.sizeof(h_mods), ctypes.byref(cb_needed), 0x03):
+                        return "unavailable", False, "枚举进程模块基址失败"
+
+                    base_addr = h_mods[0]
+                    delta = base_addr + patch_spec["text_rva"]
+                    runtime_patches = [
+                        (delta + va_off, orig_b, patch_b)
+                        for va_off, orig_b, patch_b in bypass_patches
+                    ]
+
+                    # 严格校验原始 5 字节 CALL 指令，确保 100% 精确命中
+                    for addr, orig_b, _ in runtime_patches:
+                        buf = ctypes.create_string_buffer(len(orig_b))
+                        n_read = ctypes.c_size_t()
+                        if not k32.ReadProcessMemory(h_proc, ctypes.c_void_p(addr), buf, len(orig_b), ctypes.byref(n_read)):
+                            return "unavailable", False, f"读取内存校验失败 @ 0x{addr:x}"
+                        if buf.raw != orig_b:
+                            return "unavailable", False, f"内存指令特征不匹配 @ 0x{addr:x}"
+
+                    # 1. 临时延后渲染进程 AuthManager 焦点探测，封闭切号期间窗口聚焦触发 reloadWindow() 的竞态
+                    cls.pause_renderer_auth_focus_probe_via_cdp(pause_ms=12000)
+
+                    # 2. 临时将 CALL cancelAuthSessionWork 置为 5 字节 NOP
+                    old_prots = []
+                    for addr, _, patch_b in runtime_patches:
+                        old_prot = wintypes.DWORD()
+                        if not k32.VirtualProtectEx(h_proc, ctypes.c_void_p(addr), len(patch_b), PAGE_EXECUTE_READWRITE, ctypes.byref(old_prot)):
+                            return "unavailable", False, f"修改内存页属性失败 @ 0x{addr:x}"
+                        old_prots.append((addr, len(patch_b), old_prot))
+                        n_written = ctypes.c_size_t()
+                        if not k32.WriteProcessMemory(h_proc, ctypes.c_void_p(addr), patch_b, len(patch_b), ctypes.byref(n_written)):
+                            return "unavailable", False, f"写入临时 NOP 失败 @ 0x{addr:x}"
+                        k32.FlushInstructionCache(h_proc, ctypes.c_void_p(addr), len(patch_b))
+
+                    try:
+                        # 3. 写入 Windows 系统凭据管理器
+                        w_ok, w_msg = write_cred_fn()
+                        if not w_ok:
+                            return "write_failed", False, w_msg
+
+                        # 4. 触发原生 syncWithStoredToken 同步新凭据（此时 cancelAuthSessionWork 已被跳过，所有活跃任务零中断！）
+                        ctx_n = ssl.create_default_context()
+                        ctx_n.check_hostname = False
+                        ctx_n.verify_mode = ssl.CERT_NONE
+                        opener_n = urllib.request.build_opener(
+                            urllib.request.ProxyHandler({}),
+                            urllib.request.HTTPSHandler(context=ctx_n),
+                        )
+                        for rpc_name in ("GetAuthStatus", "HasAuthToken"):
+                            _call_local_ls(opener_n, rpc_name, req_timeout=5.0)
+                        for _ in range(16):
+                            raw_st = _call_local_ls(opener_n, "GetUserStatus", req_timeout=2.0)
+                            if raw_st:
+                                try:
+                                    st_body = json.loads(raw_st.decode("utf-8", errors="ignore"))
+                                    active_email = st_body.get("userStatus", {}).get("email", "")
+                                    if not expected_email or (active_email and active_email.lower() == expected_email.lower()):
+                                        break
+                                except Exception:
+                                    pass
+                            time.sleep(0.25)
+                        _call_local_ls(opener_n, "HasAuthToken", req_timeout=3.0)
+                    finally:
+                        # 5. 无论成败立即还原原始 5 字节 CALL 指令与内存页属性，保持进程内存 100% 纯净
+                        for (addr, orig_b, _), (_, sz, old_prot) in zip(runtime_patches, old_prots):
+                            n_written = ctypes.c_size_t()
+                            k32.WriteProcessMemory(h_proc, ctypes.c_void_p(addr), orig_b, len(orig_b), ctypes.byref(n_written))
+                            k32.FlushInstructionCache(h_proc, ctypes.c_void_p(addr), len(orig_b))
+                            dummy = wintypes.DWORD()
+                            k32.VirtualProtectEx(h_proc, ctypes.c_void_p(addr), sz, old_prot.value, ctypes.byref(dummy))
+                finally:
+                    k32.CloseHandle(h_proc)
+
+                # 6. 原地同步前端 AuthManager.sessionGeneration 并刷新右上角概览双环
+                cls.sync_renderer_user_status_via_cdp()
+                if "unittest" not in sys.modules:
+                    def _delayed_gen_sync():
+                        try:
+                            time.sleep(2.5)
+                            cls.sync_renderer_user_status_via_cdp()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_delayed_gen_sync, name="OrbitDelayedGenSync", daemon=True).start()
+
+                return "applied", True, f"已通过真·零中断内存拦截热切换实时生效 (当前生效: {active_email or expected_email or '新账号'})"
+            except Exception as e:
+                return "unavailable", False, f"真·零中断热切换异常: {e}"
 
     @classmethod
     def reload_language_server_in_memory(cls, expected_email: Optional[str] = None) -> Tuple[bool, str]:

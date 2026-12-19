@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.3-10B981?style=for-the-badge" alt="Version v3.8.3" />
+  <img src="https://img.shields.io/badge/Version-v3.8.4-10B981?style=for-the-badge" alt="Version v3.8.4" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -137,10 +137,10 @@ pip install -r requirements.txt
 - **Windows 原生凭据集成**：直接读写系统 Credential Manager（`gemini:antigravity`），完整对齐 Antigravity 2.36.0+ `StoredToken` 结构（`consumer` 认证方式、`id_token`、`id_token_email` 与 `expires_in`）。
 - **双周期额度监控、搜索筛选、403 精准诊断、实时检测进度与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；支持账号搜索框、`全部` / `可用` / `受限 / 异常` 状态筛选与**「重检异常」**专项复检（含顶部逐账号实时进度条、卡片实时刷新与分类结果汇总），当前生效账号始终置顶首位；深度解析 Google 403 `error.details` 与 `ineligibleTiers`，精准区分**「待验证（短信/安全验证）」**、**「反重力已封禁（ToS 违规）」**、**「地区受限」**与**「资格受限」**，支持 `loadCodeAssist` 提前短路拦截减少无效请求，并在诊断弹窗一键复制 Google 官方专属验证链接或解封申诉表单链接。
 - **多途径导入与导出**：支持一键导入当前客户端账号、Google OAuth 网页授权（手动提交授权码弹窗自带实时进度条与明确成败反馈，提交时暂停轮询防重复消费）、**CPA 格式文件/整个文件夹批量导入 (`antigravity-*.json`)**、Cockpit Tools JSON 批量导入、多行 Refresh Token 导入；导出支持 **CPA 格式（单账号 `.json` / 多账号 `.zip` 文件包）**、Cockpit 兼容格式与完整备份格式。
-- **全链路零中断热切号 (Zero-Interruption Hot-Switch)**：
-  - **2.42.0+ 预约切号 + 双源 6 秒防抖**：针对 Antigravity `2.42.0+` 在凭据变更时原生取消运行中任务的机制，任何手动切号、一键最优切号（桌面端 / 远程页 / Telegram `/switch`）及后台周期配额巡检在检测到活跃任务（SQLite + `language_server` 内存态双源交叉核验）时均**绝不提前覆盖凭据**，自动排队等待连续 6 秒稳定空闲后秒级接力；同时支持在桌面端账号池、`/remote` 与 Telegram 一键取消预约或显式强制切换。
-  - **零整页重载 + 零杀进程**：优先走 `2.38.0+` 原生 `GetAuthStatus` / `HasAuthToken` RPC 同步（保留 `2.36.x` Go `pclntab` 动态符号热重载），写凭据前临时暂停前端 `AuthManager` 焦点探测、同步后原地对齐 `sessionGeneration`（`BigInt`）并回读新邮箱与刷新概览双环，彻底消除切号回前台整页重载；在 `2.42+` 上默认禁止 `taskkill language_server.exe`，同账号切换幂等短路。
-- **真实 429 限流应急切号与自动续跑**：后台 15 秒本地回环嗅探与前端周期轮询始终采用零中断保护，避免单个未用模型桶触底误杀另一模型运行中的任务；仅当活跃对话真实触发 429 / 额度耗尽阻断或用户显式强切时才立即切换至最健康备用账号，并在 `auto_resume_after_switch` 保护下自动续跑被中断主会话（融合 SQLite + LS 内存态采集主会话 ID）。
+- **真·全场景零中断热切号 (True Zero-Cancel Hot-Switch)**：
+  - **2.42.0+ 内存级零取消秒切**：动态解析 `language_server.exe` Go `pclntab` 符号表，精准定位 `(*Server).onAuthSessionReplacedWithScope` 中唯一的 5 字节 `CALL (*Server).cancelAuthSessionWork` 指令；切号写凭据与原生 RPC 同步瞬间临时置为 `NOP`（约 `0.3s`），确认新账号生效后在 `finally` 中毫秒级还原原字节。**无论手动切号、低额自动切号还是并发多任务中触发 429 切号，所有正在执行的会话 100% 不中断、不断流，下一轮自动无缝使用新账号额度**。
+  - **双保险降级队列 + 零整页重载 + 零杀进程**：写凭据前临时暂停前端 `AuthManager` 焦点探测、同步后三段对齐 `sessionGeneration`（`BigInt`）并回读邮箱与刷新概览双环，彻底杜绝切回前台整页重载；若在非 Windows 或权限受限环境无法执行内存拦截，自动降级为「SQLite + LS 内存双源核验 + 连续 6 秒稳定空闲防抖」预约切号队列；在 `2.42+` 上默认严禁 `taskkill language_server.exe`。
+- **真实 429 限流应急切号与自动重试**：后台 15 秒本地回环嗅探与前端周期轮询始终采用零中断保护，避免单个未用模型桶触底误切；当活跃对话真实触发 429 / 额度耗尽阻断时立即秒切至最健康备用账号（且不影响同进程并发运行的其他会话），并在 1.5 秒后自动重试续跑原任务。
 
 ### 2. 独立用量统计与概览双环组件
 - **独立「用量统计」可视化面板（桌面端 & `/remote`）**：零外网请求解析本机会话日志（60 秒缓存 + 文件签名校验），默认展示 **`今日（24 小时分时段）`** 视图并支持切换 **`近 7 天` / `近 30 天`**、模型下拉过滤、4 张 KPI 指标卡、新输入 / 缓存读取 / 输出 / 缓存命中率% 四色多折线图，以及带占比与分段进度条的按模型消耗明细。
@@ -201,6 +201,12 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.4 (2026-12-20) — Antigravity 2.42.0+ 真·全场景零中断实时热切号突破
+- 🔥 **彻底突破 Antigravity 2.42.0+ `cancelAuthSessionWork` 切号取消任务的底层限制**：
+  - `LocalizationManager._resolve_ls_hotreload_patches()` 动态解析 `language_server.exe` Go `pclntab` 符号表，精准定位 `(*Server).onAuthSessionReplacedWithScope` 中调用 `(*Server).cancelAuthSessionWork` 的唯一 5 字节 `E8` 指令偏移；
+  - 新增 `LocalizationManager.execute_native_zero_cancel_switch()`：在写系统凭据与调用原生 `GetAuthStatus` / `HasAuthToken` 同步的瞬间临时将这 5 字节置为 `NOP`（带严格原始字节校验），同步确认新账号后在 `finally` 中毫秒级还原原字节与页属性，并原地同步前端 `AuthManager.sessionGeneration`；
+  - `AccountPoolManager.switch_account()` 接入该路径：无论手动切号、低额自动切号还是多会话并发时单会话触发 429 切号，均实现**即时秒切、0 任务取消、0 窗口重载、0 杀进程**；若在受限环境无法打开进程内存，自动无缝降级为 6 秒防抖预约队列兜底。
 
 ### v3.8.3 (2026-12-20) — 全链路切号零中断深度加固（彻底封闭 6 处中断/重载竞态）
 - 🛡️ **解耦「跳过额度阈值」与「强行中断任务」，彻底消除手动最优切号与周期轮询误中断**：

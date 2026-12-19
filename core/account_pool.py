@@ -634,16 +634,32 @@ class AccountPoolManager:
 
     def save_pool(self):
         with self._pool_io_lock:
+            tmp_path = None
             try:
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = self.db_path.with_suffix(".json.tmp")
+                tmp_path = self.db_path.parent / f"{self.db_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(self._pool_cache, f, ensure_ascii=False, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(str(tmp_path), str(self.db_path))
+                last_err = None
+                for attempt in range(5):
+                    try:
+                        os.replace(str(tmp_path), str(self.db_path))
+                        last_err = None
+                        break
+                    except PermissionError as pe:
+                        last_err = pe
+                        time.sleep(0.03 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
             except Exception as e:
                 print(f"[AccountPool] 保存账号数据库失败: {e}", file=sys.stderr)
+                try:
+                    if tmp_path and tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Windows 凭据管理器原生操作
@@ -2325,6 +2341,29 @@ class AccountPoolManager:
                                 self.set_pending_reload(False)
                                 return True, f"当前已在使用账号: {target_email}（无需重新加载会话）"
                         if LocalizationManager.does_native_sync_cancel_running_tasks():
+                            # 首选：Windows 2.42+ 真·全场景零中断热切换（写凭据与同步瞬间临时拦截 cancelAuthSessionWork，任意任务运行中亦可秒切且 0 中断！）
+                            zc_status, zc_ok, zc_msg = LocalizationManager.execute_native_zero_cancel_switch(
+                                lambda: self.write_system_credential(payload),
+                                expected_email=target_email,
+                            )
+                            if zc_status == "write_failed":
+                                return False, f"切换失败: {zc_msg}"
+                            if zc_status == "applied" and zc_ok:
+                                self._update_account_fields_locked(
+                                    account_id,
+                                    token_updates=token_data,
+                                    last_used=int(time.time()),
+                                    set_active=True,
+                                )
+                                self.set_pending_reload(False)
+                                try:
+                                    tip = toast_message or f"切换账号成功：{target_email}"
+                                    LocalizationManager.show_desktop_floating_toast(tip)
+                                except Exception:
+                                    pass
+                                return True, f"已成功切换至账号: {target_email}（已无感热重载生效，反重力窗口保持打开：{zc_msg}）"
+
+                            # 降级兜底（如非 Windows / 权限受限 / 未来版本符号变更）：有任务运行且非显式强制切号时排队防中断
                             if not force_reload and LocalizationManager.is_any_task_running(check_live_ls=True):
                                 self.set_pending_reload(True, email=target_email, account_id=account_id)
                                 self._start_pending_reload_watcher()
