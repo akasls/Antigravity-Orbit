@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.1-10B981?style=for-the-badge" alt="Version v3.8.1" />
+  <img src="https://img.shields.io/badge/Version-v3.8.2-10B981?style=for-the-badge" alt="Version v3.8.2" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -199,6 +199,14 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.2 (2026-12-20) — 彻底消除 2.42.0 切号回前台整页重载与任务间隙假空闲误中断
+- 🛠️ **彻底消除 Antigravity 2.42.0 切号后回前台触发「整页重载（看似重启）」的根因**：
+  - 根因定位：2.42.0 后端热切号递增 `sessionGeneration` 后，前端 `AuthManager` 在窗口切回前台（`focus` / `visibilitychange`）触发 `hasAuthToken()` 比对发现代数变化，直接调用 `window.location.reload()` 整页重载；
+  - `sync_renderer_user_status_via_cdp` 新增前端 `AuthManager.sessionGeneration`（`BigInt`）原地同步，并从切号自动弹窗处理白名单中移除 `reload/重新加载`，实现切号后零白屏、零整页重载。
+- 🛡️ **双源任务运行态探测 + 连续 6 秒稳定空闲防抖，杜绝任务步骤间隙误切号中断**：
+  - `LocalizationManager.is_any_task_running(check_live_ls=True)` 升级为 SQLite + `language_server` 内存态（`GetAllCascadeTrajectories`）双源交叉核验，消除 WAL 刷盘延迟导致的假空闲误判；
+  - 预约切号接力（`execute_pending_reload_if_idle` 与后台监听器）新增 **连续 6 秒稳定空闲防抖**，确认所有活跃任务均真正收尾后才写入凭据切换，并去重已存在预约时的重复预警日志与弹窗。
 
 ### v3.8.1 (2026-12-19) — 远程/Telegram 预约切号联动、概览双环秒级刷新与单例一致性收口
 - 📱 **移动端 `/remote` 与 Telegram 全面联动预约切号状态与控制**：

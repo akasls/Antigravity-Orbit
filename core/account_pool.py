@@ -315,6 +315,7 @@ class AccountPoolManager:
         cls._pending_session_reload = pending
         cls._pending_account_email = email if pending else ""
         cls._pending_account_id = account_id if pending else ""
+        cls._pending_idle_since = 0.0
         try:
             from core.config import load_state, save_state
             state = load_state()
@@ -362,21 +363,34 @@ class AccountPoolManager:
     _pending_reload_exec_lock = threading.Lock()
     _switch_lock = threading.RLock()
     _last_auto_switch_ts: float = 0.0
+    _pending_idle_since: float = 0.0
+    PENDING_IDLE_SETTLE_SEC: float = 6.0
 
     @classmethod
-    def execute_pending_reload_if_idle(cls) -> Tuple[bool, str]:
-        """线程安全地执行一次待重载/预约切号接力（防止 monitor 与 watcher 双线程并发重复重载）"""
+    def execute_pending_reload_if_idle(cls, settle_sec: Optional[float] = None) -> Tuple[bool, str]:
+        """线程安全地执行一次待重载/预约切号接力（双源检测 + 连续 6 秒稳定空闲防抖，防止步骤间隙假空闲提前打断任务）"""
         if not cls._pending_reload_exec_lock.acquire(blocking=False):
             return False, "重载接力已在执行中"
         try:
             if not cls.has_pending_reload():
+                cls._pending_idle_since = 0.0
                 return False, "无待重载任务"
             from core.localization import LocalizationManager
             if not LocalizationManager.is_running():
                 cls.set_pending_reload(False)
                 return False, "反重力未运行"
-            if LocalizationManager.is_any_task_running():
+            if LocalizationManager.is_any_task_running(check_live_ls=True):
+                cls._pending_idle_since = 0.0
                 return False, "任务仍在执行中"
+            req_settle = cls.PENDING_IDLE_SETTLE_SEC if settle_sec is None else max(0.0, float(settle_sec))
+            now_ts = time.time()
+            if req_settle > 0.0:
+                if cls._pending_idle_since <= 0.0:
+                    cls._pending_idle_since = now_ts
+                    return False, "任务刚进入空闲，稳定防抖确认中"
+                if (now_ts - cls._pending_idle_since) < req_settle:
+                    return False, "任务刚进入空闲，稳定防抖确认中"
+            cls._pending_idle_since = 0.0
             pending_aid = cls.get_pending_account_id()
             if pending_aid:
                 mgr = get_shared_account_pool_manager()
@@ -396,7 +410,7 @@ class AccountPoolManager:
 
     @classmethod
     def _start_pending_reload_watcher(cls):
-        """启动后台线程监听正在运行的长任务，一旦长任务结束进入空闲状态，立即执行免重启平滑重载"""
+        """启动后台线程监听正在运行的长任务，确认连续稳定空闲后执行免重启平滑重载"""
         with cls._watcher_lock:
             if cls._watcher_running:
                 return
@@ -407,7 +421,7 @@ class AccountPoolManager:
                 import time
                 from core.localization import LocalizationManager
                 from core.utils import Logger
-                Logger.log("【零中断保护】已启动后台长任务状态监听，等待任务完成平滑接力...")
+                Logger.log("【零中断保护】已启动后台长任务状态监听，等待任务稳定完成后平滑接力...")
                 while True:
                     time.sleep(1.5)
                     if not cls.has_pending_reload():
@@ -415,10 +429,14 @@ class AccountPoolManager:
                     if not LocalizationManager.is_running():
                         cls.set_pending_reload(False)
                         break
-                    if not LocalizationManager.is_any_task_running():
-                        r_ok, r_desc = cls.execute_pending_reload_if_idle()
-                        if r_ok or "已" in r_desc:
-                            Logger.log(f"【零中断长任务接力】长任务已完成，后台会话已平滑热重载新账号生效: {r_desc}")
+                    if LocalizationManager.is_any_task_running(check_live_ls=True):
+                        cls._pending_idle_since = 0.0
+                        continue
+                    r_ok, r_desc = cls.execute_pending_reload_if_idle()
+                    if r_ok:
+                        Logger.log(f"【零中断长任务接力】长任务已稳定完成，后台会话已平滑热重载新账号生效: {r_desc}")
+                        break
+                    if not cls.has_pending_reload():
                         break
             except Exception:
                 pass
@@ -2287,7 +2305,7 @@ class AccountPoolManager:
                 try:
                     from core.localization import LocalizationManager
                     if LocalizationManager.is_running() and LocalizationManager.does_native_sync_cancel_running_tasks():
-                        if not force_reload and LocalizationManager.is_any_task_running():
+                        if not force_reload and LocalizationManager.is_any_task_running(check_live_ls=True):
                             self.set_pending_reload(True, email=target_email, account_id=account_id)
                             self._start_pending_reload_watcher()
                             try:
@@ -2476,6 +2494,11 @@ class AccountPoolManager:
 
             if not should_switch:
                 return False, curr_acc, f"当前账号额度充足 ({curr_desc})，无需切换"
+
+            # 若非强制切号且当前已预约切号等待任务空闲，直接复用现有预约，避免周期巡检重复刷屏日志与弹窗
+            if not force and self.has_pending_reload() and self.get_pending_account_id():
+                p_email = self.get_pending_account_email() or "备用账号"
+                return False, curr_acc, f"已预约切换至账号 {p_email}，正在等待当前任务稳定空闲后自动生效"
 
             # 若因 429 限流或实时 0% 强制切号，先标记当前账号所有 5h 维度为已耗尽，避免后续巡检误切回该账号
             if force and curr_acc:

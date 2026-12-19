@@ -1672,7 +1672,7 @@
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitRefreshOverview = () => refreshOverviewOrbitData(true);
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.8.1';
+        window.__orbitRuntimeVersion = '3.8.2';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}

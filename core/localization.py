@@ -387,10 +387,12 @@ class LocalizationManager:
             return False
 
     @classmethod
-    def is_any_task_running(cls) -> bool:
+    def is_any_task_running(cls, check_live_ls: bool = False) -> bool:
         """
         探测当前 Antigravity 客户端是否有长任务/子代理/后台任务正在活跃执行中。
-        通过只读模式查询 conversation_summaries.db，忽略已 killed 会话。
+        优先通过只读模式查询 conversation_summaries.db（忽略已 killed 会话）；
+        当 check_live_ls=True 时，若 SQLite 瞬时显示空闲，会再交叉核验 language_server 内存实时运行态，
+        彻底避免步骤间隙或 WAL 刷盘延迟导致的假空闲误判。
         """
         try:
             from core.config import DB_PATH
@@ -405,7 +407,22 @@ class LocalizationManager:
                     f"SELECT 1 FROM conversation_summaries WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} LIMIT 1;"
                 )
                 row = cur.fetchone()
-                return bool(row)
+                if row:
+                    return True
+            if check_live_ls:
+                try:
+                    from core.remote_control import RemoteController
+                    sums = RemoteController._get_cached_trajectory_summaries(ttl_sec=0.0, force=True)
+                    if isinstance(sums, dict):
+                        for item in sums.values():
+                            if not isinstance(item, dict):
+                                continue
+                            st_u = str(item.get("status") or "").upper()
+                            if st_u in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_CANCELLING"):
+                                return True
+                except Exception:
+                    pass
+            return False
         except Exception:
             return False
 
@@ -1225,11 +1242,16 @@ class LocalizationManager:
 
                 const visited = new Set();
                 const foundProviders = [];
+                const foundAuthManagers = [];
                 function inspectObj(obj, depth = 0) {
                     if (!obj || typeof obj !== 'object' || depth > 6 || visited.has(obj)) return;
                     visited.add(obj);
                     if (obj.lsClient && obj.provider && typeof obj.provider.setState === 'function' && typeof obj.lsClient.getUserStatus === 'function') {
                         foundProviders.push(obj);
+                        return;
+                    }
+                    if ('sessionGeneration' in obj && (obj._lsClient || typeof obj.reloadWindow === 'function')) {
+                        foundAuthManagers.push(obj);
                         return;
                     }
                     for (const k of Object.keys(obj)) {
@@ -1265,6 +1287,19 @@ class LocalizationManager:
                     } catch (e) {}
                 }
 
+                // 兼容 Antigravity 2.42.0+：原地同步前端 AuthManager.sessionGeneration，防止窗口切回前台时触发 handleWindowFocusOrVisibility -> reloadWindow() 整页重载！
+                for (const am of foundAuthManagers) {
+                    try {
+                        if (am._lsClient && typeof am._lsClient.hasAuthToken === 'function') {
+                            const authResp = await am._lsClient.hasAuthToken({});
+                            if (authResp && authResp.sessionGeneration != null) {
+                                const rawGen = authResp.sessionGeneration;
+                                am.sessionGeneration = (typeof am.sessionGeneration === 'bigint') ? BigInt(rawGen) : rawGen;
+                            }
+                        }
+                    } catch (e) {}
+                }
+
                 // 切号同步后立即刷新右上角概览双环配额，避免等待 10s 轮询周期
                 try {
                     if (typeof window.__orbitRefreshOverview === 'function') {
@@ -1272,14 +1307,14 @@ class LocalizationManager:
                     }
                 } catch (e) {}
 
-                // 切号后 10 秒内自动静默处理反重力客户端可能弹出的引导/账号变更确认弹窗及右下角推广卡片，避免打断任务
+                // 切号后 10 秒内自动静默处理反重力客户端可能弹出的引导/账号变更确认弹窗及右下角推广卡片，避免打断任务（严禁自动点击 reload/重新加载 按钮）
                 try {
                     if (typeof window.__orbitDismissPopups === 'function') {
                         window.__orbitDismissPopups();
                     }
-                    const ACC_DIALOG_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|Optimized for you[\s\S]{0,600}You are in control|account|different\s+account|signed?\s*(?:in|out)|session|switched|reload|refresh|开始前的最后一步|账号|账户|登录|会话|切换|重新加载|继续使用)/i;
+                    const ACC_DIALOG_RE = /(?:One last thing before getting started|Telemetry is turned off for your account|Optimized for you[\s\S]{0,600}You are in control|account|different\s+account|signed?\s*(?:in|out)|session|switched|开始前的最后一步|账号|账户|登录|会话|切换|继续使用)/i;
                     const PROMO_RE = /(?:\bnow available\b!?|现已可用|现已推出|全新上线|Introducing\s+Gemini)/i;
-                    const ACTION_BTN_RE = /^(?:continue(?:\s+with\s+different\s+account)?|confirm|ok|got\s+it|reload|refresh|switch|yes|accept|dismiss|继续|继续使用|使用其他账号继续|确认|确定|知道了|重新加载|刷新|切换|好的)$/i;
+                    const ACTION_BTN_RE = /^(?:continue(?:\s+with\s+different\s+account)?|confirm|ok|got\s+it|switch|yes|accept|dismiss|继续|继续使用|使用其他账号继续|确认|确定|知道了|切换|好的)$/i;
                     const DISMISS_RE = /^(?:忽略|关闭|跳过|以后再说|不再提示|dismiss|ignore|close|skip|not now|maybe later)$/i;
                     const tryAutoDismissSwitchDialog = () => {
                         if (typeof window.__orbitDismissPopups === 'function' && window.__orbitDismissPopups()) {
@@ -1520,7 +1555,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.8.1"
+    ORBIT_RUNTIME_VERSION = "3.8.2"
 
     _auto_heal_lock = threading.Lock()
 

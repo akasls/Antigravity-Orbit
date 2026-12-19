@@ -1290,7 +1290,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.1")
+        self.assertEqual(APP_VERSION, "3.8.2")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -1825,8 +1825,10 @@ console.log('OK_EMBED');
             mgr.load_pool()
             self.assertNotIn("acc_d", [a["id"] for a in mgr._pool_cache["accounts"]])
 
-            # 5. 验证双线程并发 execute_pending_reload_if_idle 仅执行一次重载
+            # 5. 验证双线程并发 execute_pending_reload_if_idle 仅执行一次重载（已过空闲防抖期）
+            import time as _t
             AccountPoolManager.set_pending_reload(True, email="c_healthy@example.com")
+            AccountPoolManager._pending_idle_since = _t.time() - 10.0
             reload_calls = []
             with patch.object(LocalizationManager, "is_running", return_value=True), \
                  patch.object(LocalizationManager, "is_any_task_running", return_value=False), \
@@ -6111,7 +6113,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.1"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.2"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6762,11 +6764,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.1"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.2"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.1")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.2")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -6852,6 +6854,75 @@ console.log('MD_OK');
         self.assertIn("window.__orbitRefreshOverview()", loc_py)
         self.assertIn("/api/remote/pending_switch", rem_js)
         self.assertIn("/api/remote/pending_switch", utils_py)
+
+    def test_v382_session_generation_sync_dual_running_check_and_idle_debounce(self):
+        """验证 v3.8.2：2.42.0 sessionGeneration 原地同步防重载、双源任务运行态检测、连续 6s 空闲防抖与预约切号去重"""
+        import tempfile
+        import time
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager
+        from core.localization import LocalizationManager
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. 验证 sync_renderer_user_status_via_cdp 包含 sessionGeneration 原地同步逻辑，且严禁自动点击 reload/重新加载
+        loc_py = (root / "core" / "localization.py").read_text(encoding="utf-8")
+        self.assertIn("foundAuthManagers", loc_py)
+        self.assertIn("am.sessionGeneration", loc_py)
+        self.assertIn("hasAuthToken", loc_py)
+        self.assertNotIn("got\\s+it|reload|refresh", loc_py)
+
+        # 2. 验证 is_any_task_running(check_live_ls=True) 在 SQLite 空闲但 LS 内存态 RUNNING 时返回 True
+        mock_con = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = None
+        mock_con.cursor.return_value = mock_cur
+        with patch("core.config.DB_PATH", Path(__file__)), \
+             patch("sqlite3.connect", return_value=mock_con), \
+             patch("core.remote_control.RemoteController._get_cached_trajectory_summaries", return_value={"c1": {"status": "CASCADE_RUN_STATUS_RUNNING"}}):
+            self.assertFalse(LocalizationManager.is_any_task_running(check_live_ls=False))
+            self.assertTrue(LocalizationManager.is_any_task_running(check_live_ls=True))
+
+        # 3. 验证 execute_pending_reload_if_idle 具备 6s 连续空闲防抖：首次空闲仅记录起点，满 6s 才真正接力切号
+        AccountPoolManager.set_pending_reload(True, email="next@test.com", account_id="acc-next")
+        fake_mgr = MagicMock()
+        fake_mgr.switch_account.return_value = (True, "ok-switched")
+        with patch("core.localization.LocalizationManager.is_running", return_value=True), \
+             patch("core.localization.LocalizationManager.is_any_task_running", return_value=False), \
+             patch("core.account_pool.get_shared_account_pool_manager", return_value=fake_mgr):
+            # 第 1 次空闲采样：开始防抖计时，不切号
+            ok1, msg1 = AccountPoolManager.execute_pending_reload_if_idle(settle_sec=6.0)
+            self.assertFalse(ok1)
+            self.assertIn("防抖", msg1)
+            fake_mgr.switch_account.assert_not_called()
+            self.assertTrue(AccountPoolManager.has_pending_reload())
+
+            # 模拟经过 6.5 秒仍保持空闲：正式触发切号
+            AccountPoolManager._pending_idle_since = time.time() - 6.5
+            ok2, msg2 = AccountPoolManager.execute_pending_reload_if_idle(settle_sec=6.0)
+            self.assertTrue(ok2)
+            fake_mgr.switch_account.assert_called_once()
+            self.assertFalse(AccountPoolManager.has_pending_reload())
+
+        # 4. 验证已存在预约切号时，非强制低额度巡检自动去重跳过，不重复刷屏
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-low",
+                "accounts": [
+                    {"id": "acc-low", "email": "low@test.com", "token": {"refresh_token": "r1"}, "quota": {"five_hour_percent": 9}},
+                    {"id": "acc-hi", "email": "hi@test.com", "token": {"refresh_token": "r2"}, "quota": {"five_hour_percent": 100}},
+                ],
+            }
+            AccountPoolManager.set_pending_reload(True, email="hi@test.com", account_id="acc-hi")
+            try:
+                with patch.object(mgr, "switch_account") as mock_sw:
+                    ok_dup, _, msg_dup = mgr.auto_switch_on_low_quota(threshold_pct=10.0, force=False)
+                    self.assertFalse(ok_dup)
+                    self.assertIn("已预约切换", msg_dup)
+                    mock_sw.assert_not_called()
+            finally:
+                AccountPoolManager.set_pending_reload(False)
 
 
 if __name__ == "__main__":
