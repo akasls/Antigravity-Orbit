@@ -943,8 +943,8 @@ class AntigravityMonitor:
                 if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
                     self._last_auto_switch_time = now_ts
                     try:
-                        from .account_pool import AccountPoolManager
-                        mgr = getattr(self, "_account_mgr", None) or AccountPoolManager()
+                        from .account_pool import get_shared_account_pool_manager
+                        mgr = getattr(self, "_account_mgr", None) or get_shared_account_pool_manager()
                         sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
                         if sw_ok and new_acc:
                             summary += f"\n【已自动热切换】已免重启热切换至健康账号 {new_acc.get('email')} 接力！"
@@ -1483,8 +1483,8 @@ class AntigravityMonitor:
                             if now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown:
                                 self._last_auto_switch_time = now_ts
                                 try:
-                                    from .account_pool import AccountPoolManager
-                                    mgr = getattr(self, "_account_mgr", None) or AccountPoolManager()
+                                    from .account_pool import get_shared_account_pool_manager
+                                    mgr = getattr(self, "_account_mgr", None) or get_shared_account_pool_manager()
                                     sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(force=True)
                                     Logger.log(f"静默触发额度耗尽自动热切换: {sw_desc}")
                                 except Exception as sw_err:
@@ -1648,7 +1648,7 @@ class AntigravityMonitor:
                             self._last_live_ls_poll_time = now_ts
                             try:
                                 from core.localization import LocalizationManager
-                                from .account_pool import AccountPoolManager
+                                from .account_pool import get_shared_account_pool_manager
                                 ls_info = LocalizationManager.get_live_language_server_info()
                                 if ls_info and isinstance(ls_info.get("user_status"), dict):
                                     us = ls_info["user_status"]
@@ -1664,12 +1664,15 @@ class AntigravityMonitor:
                                     if min_live_pct <= thresh and (now_ts - getattr(self, "_last_auto_switch_time", 0) >= cooldown):
                                         self._last_auto_switch_time = now_ts
                                         if not hasattr(self, "_account_mgr") or not self._account_mgr:
-                                            self._account_mgr = AccountPoolManager()
-                                        # 仅在真实 0% 耗尽时强制立即切换；低额度预警 (如 9% <= 10%) 走非强制模式以触发 2.42+ 任务零中断预约切号
+                                            self._account_mgr = get_shared_account_pool_manager()
+                                        # 周期实时配额巡检绝不强行打断运行中任务（防止某未用模型桶为 0% 时误杀正在跑的另一模型任务），
+                                        # 空闲时秒切、忙碌时自动排队待空闲零中断接力；仅真实 429 报错才触发强制切换+续跑
                                         is_zero_exhausted = (min_live_pct <= 0.0)
                                         sw_ok, new_acc, sw_desc = self._account_mgr.auto_switch_on_low_quota(
                                             threshold_pct=thresh,
                                             force=is_zero_exhausted,
+                                            allow_interrupt=False,
+                                            mark_exhausted=False,
                                         )
                                         if sw_ok and new_acc:
                                             Logger.log(f"【实时进程额度预警】反重力当前账号额度已降至 ({min_live_pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
@@ -1681,9 +1684,9 @@ class AntigravityMonitor:
                         if now_ts - getattr(self, "_last_quota_poll_time", 0) >= poll_interval:
                             self._last_quota_poll_time = now_ts
                             try:
-                                from .account_pool import AccountPoolManager
+                                from .account_pool import get_shared_account_pool_manager
                                 if not hasattr(self, "_account_mgr") or not self._account_mgr:
-                                    self._account_mgr = AccountPoolManager()
+                                    self._account_mgr = get_shared_account_pool_manager()
                                 mgr = self._account_mgr
                                 active_id = mgr.get_active_account_id()
                                 if active_id:
@@ -1695,7 +1698,9 @@ class AntigravityMonitor:
                                                 self._last_auto_switch_time = now_ts
                                                 sw_ok, new_acc, sw_desc = mgr.auto_switch_on_low_quota(
                                                     threshold_pct=thresh,
-                                                    force=(pct <= 0.0),
+                                                    force=False,
+                                                    allow_interrupt=False,
+                                                    mark_exhausted=False,
                                                 )
                                                 if sw_ok and new_acc:
                                                     Logger.log(f"【智能额度预警】当前账号额度已降至阈值 ({pct:.0f}% <= {thresh:.0f}%)，{sw_desc}")
@@ -1707,9 +1712,9 @@ class AntigravityMonitor:
                     if now_ts - getattr(self, "_last_abnormal_alert_poll_time", 0) >= 120.0:
                         self._last_abnormal_alert_poll_time = now_ts
                         try:
-                            from .account_pool import AccountPoolManager
+                            from .account_pool import get_shared_account_pool_manager
                             if not hasattr(self, "_account_mgr") or not self._account_mgr:
-                                self._account_mgr = AccountPoolManager()
+                                self._account_mgr = get_shared_account_pool_manager()
                             self._check_account_abnormal_alerts(self._account_mgr)
                         except Exception as ab_err:
                             Logger.log(f"账号异常状态巡检异常: {ab_err}", echo=False)

@@ -319,9 +319,9 @@ class TelegramCommandPoller:
         return "\n".join(lines)
 
     def _handle_switch(self, target: str = "") -> str:
-        from core.account_pool import AccountPoolManager
+        from core.account_pool import get_shared_account_pool_manager
 
-        mgr = AccountPoolManager()
+        mgr = get_shared_account_pool_manager()
         arg = str(target or "").strip()
         if arg.lower() == "cancel":
             if not mgr.has_pending_reload():
@@ -342,8 +342,14 @@ class TelegramCommandPoller:
             mgr.set_pending_reload(False)
             return f"【已强制切号】{desc_f}" if ok_f else f"【强制切号失败】{desc_f}"
         if not arg:
-            ok, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+            ok, new_acc, desc = mgr.auto_switch_on_low_quota(
+                force=True,
+                allow_interrupt=False,
+                mark_exhausted=False,
+            )
             if ok and new_acc:
+                if mgr.has_pending_reload():
+                    return f"【已预约切号】目标账号：{new_acc.get('email', '未知')}\n{desc}\n（发送 /switch force 立即强切，/switch cancel 取消）"
                 return f"【切号成功】已切换至：{new_acc.get('email', '未知')}\n{desc}"
             return f"【切号未执行】{desc}"
 

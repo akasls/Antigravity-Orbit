@@ -428,27 +428,56 @@ class LocalizationManager:
 
     @classmethod
     def get_running_main_conversation_ids(cls, limit: int = 5) -> list[str]:
-        """获取当前正在活跃运行中的顶层主会话 ID 列表（用于 2.42+ 强制切号后自动续跑被取消的任务）"""
+        """获取当前正在活跃运行中的顶层主会话 ID 列表（融合 SQLite + LS 实时内存态，防止 WAL 延迟漏抓）"""
+        max_n = max(1, int(limit))
+        result_ids: list[str] = []
+        seen: set[str] = set()
         try:
             from core.config import DB_PATH
-            if not DB_PATH.exists():
-                return []
-            import sqlite3
-            with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
-                cur = con.cursor()
-                cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
-                killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
-                parent_clause = "AND COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else ""
-                order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in cols else ""
-                rows = cur.execute(
-                    f"SELECT conversation_id FROM conversation_summaries "
-                    f"WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} {parent_clause} "
-                    f"{order_clause} LIMIT ?;",
-                    (max(1, int(limit)),),
-                ).fetchall()
-                return [str(r[0]).strip() for r in rows if r and r[0]]
+            if DB_PATH.exists():
+                import sqlite3
+                with closing(sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=1.5)) as con:
+                    cur = con.cursor()
+                    cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+                    killed_clause = "AND COALESCE(killed, 0) = 0" if "killed" in cols else ""
+                    parent_clause = "AND COALESCE(parent_conversation_id, '') = ''" if "parent_conversation_id" in cols else ""
+                    order_clause = "ORDER BY last_modified_time DESC" if "last_modified_time" in cols else ""
+                    rows = cur.execute(
+                        f"SELECT conversation_id FROM conversation_summaries "
+                        f"WHERE (status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle = 1) {killed_clause} {parent_clause} "
+                        f"{order_clause} LIMIT ?;",
+                        (max_n,),
+                    ).fetchall()
+                    for r in rows:
+                        cid = str(r[0]).strip() if r and r[0] else ""
+                        if cid and cid not in seen:
+                            seen.add(cid)
+                            result_ids.append(cid)
         except Exception:
-            return []
+            pass
+
+        if len(result_ids) < max_n:
+            try:
+                from core.remote_control import RemoteController
+                sums = RemoteController._get_cached_trajectory_summaries(ttl_sec=0.0, force=True)
+                if isinstance(sums, dict):
+                    for cid_raw, item in sums.items():
+                        if len(result_ids) >= max_n:
+                            break
+                        if not isinstance(item, dict):
+                            continue
+                        st_u = str(item.get("status") or "").upper()
+                        if st_u not in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_CANCELLING"):
+                            continue
+                        if str(item.get("parentConversationId") or item.get("parent_conversation_id") or "").strip():
+                            continue
+                        cid = str(cid_raw or "").strip()
+                        if cid and cid not in seen:
+                            seen.add(cid)
+                            result_ids.append(cid)
+            except Exception:
+                pass
+        return result_ids
 
     @classmethod
     def is_task_running_for_conv(cls, conv_id: str) -> bool:
@@ -1192,6 +1221,75 @@ class LocalizationManager:
             return False
 
     @classmethod
+    def pause_renderer_auth_focus_probe_via_cdp(cls, pause_ms: int = 10000) -> int:
+        """
+        在写入新凭据前的瞬间，通过 CDP 临时延后 Antigravity 2.42+ 渲染进程 AuthManager.lastFocusProbeMs，
+        彻底封闭「凭据已写入 ~ sessionGeneration 同步完成」之间的窗口聚焦误触发 reloadWindow() 竞态窗口（自动过期、零副作用）。
+        """
+        if "unittest" in sys.modules:
+            return 0
+        try:
+            targets = cls._filter_hub_cdp_targets(cls._get_cdp_targets())
+            if not targets:
+                return 0
+            ms = max(2000, min(30000, int(pause_ms)))
+            js_pause = f"""
+            (() => {{
+                let rootFiber = null;
+                for (const el of [document.getElementById('root'), document.getElementById('app'), document.body, ...(document.body ? document.body.children : [])]) {{
+                    if (!el) continue;
+                    const k = Object.keys(el).find(k => k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$'));
+                    if (k && el[k]) {{
+                        rootFiber = el[k];
+                        while (rootFiber.return) rootFiber = rootFiber.return;
+                        break;
+                    }}
+                }}
+                if (!rootFiber) return 0;
+                const visited = new Set();
+                let count = 0;
+                const untilMs = Date.now() + {ms};
+                function inspectObj(obj, depth = 0) {{
+                    if (!obj || typeof obj !== 'object' || depth > 6 || visited.has(obj)) return;
+                    visited.add(obj);
+                    if ('sessionGeneration' in obj && (obj._lsClient || typeof obj.reloadWindow === 'function')) {{
+                        try {{ obj.lastFocusProbeMs = untilMs; count++; }} catch (e) {{}}
+                        return;
+                    }}
+                    for (const k of Object.keys(obj)) {{
+                        if (k.startsWith('_') && k !== '_context' && k !== '_currentValue' && k !== '_currentValue2') continue;
+                        try {{ inspectObj(obj[k], depth + 1); }} catch (e) {{}}
+                    }}
+                }}
+                const queue = [rootFiber];
+                const seenFibers = new Set();
+                while (queue.length > 0) {{
+                    const f = queue.shift();
+                    if (!f || seenFibers.has(f)) continue;
+                    seenFibers.add(f);
+                    if (f.memoizedProps) inspectObj(f.memoizedProps, 0);
+                    if (f.type && f.type._context) inspectObj(f.type._context, 0);
+                    let msState = f.memoizedState;
+                    while (msState) {{
+                        inspectObj(msState.memoizedState, 0);
+                        msState = msState.next;
+                    }}
+                    if (f.child) queue.push(f.child);
+                    if (f.sibling) queue.push(f.sibling);
+                }}
+                return count;
+            }})()
+            """
+            paused_total = 0
+            for t in targets:
+                res = cls._cdp_eval_js(t["webSocketDebuggerUrl"], js_pause, timeout=1.5)
+                if isinstance(res, int):
+                    paused_total += res
+            return paused_total
+        except Exception:
+            return 0
+
+    @classmethod
     def sync_renderer_user_status_via_cdp(cls) -> Optional[str]:
         """
         通过 CDP 实时通知 Antigravity 渲染进程刷新 PollingUserStatusProvider 与顶栏额度胶囊，
@@ -1287,7 +1385,7 @@ class LocalizationManager:
                     } catch (e) {}
                 }
 
-                // 兼容 Antigravity 2.42.0+：原地同步前端 AuthManager.sessionGeneration，防止窗口切回前台时触发 handleWindowFocusOrVisibility -> reloadWindow() 整页重载！
+                // 兼容 Antigravity 2.42.0+：原地同步前端 AuthManager.sessionGeneration 并刷新最后探测时间，防止窗口切回前台时触发 handleWindowFocusOrVisibility -> reloadWindow() 整页重载！
                 for (const am of foundAuthManagers) {
                     try {
                         if (am._lsClient && typeof am._lsClient.hasAuthToken === 'function') {
@@ -1295,6 +1393,13 @@ class LocalizationManager:
                             if (authResp && authResp.sessionGeneration != null) {
                                 const rawGen = authResp.sessionGeneration;
                                 am.sessionGeneration = (typeof am.sessionGeneration === 'bigint') ? BigInt(rawGen) : rawGen;
+                            }
+                            try { am.lastFocusProbeMs = Date.now(); } catch (_) {}
+                        }
+                        if (!updatedEmail && am._lsClient && typeof am._lsClient.getUserStatus === 'function') {
+                            const stResp = await am._lsClient.getUserStatus({});
+                            if (stResp && stResp.userStatus && stResp.userStatus.email) {
+                                updatedEmail = stResp.userStatus.email;
                             }
                         }
                     } catch (e) {}
@@ -1555,7 +1660,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.8.2"
+    ORBIT_RUNTIME_VERSION = "3.8.3"
 
     _auto_heal_lock = threading.Lock()
 
@@ -1632,7 +1737,13 @@ class LocalizationManager:
                 if repatched_asar:
                     stale_targets = list(targets)
                 else:
-                    probe_expr = f"Boolean(window.__orbitRuntimeActive && window.__orbitRuntimeVersion === '{cls.ORBIT_RUNTIME_VERSION}')"
+                    probe_expr = (
+                        f"(() => {{ if (!window.__orbitRuntimeActive || !window.__orbitRuntimeVersion) return false; "
+                        f"const a = String(window.__orbitRuntimeVersion).split('.').map(Number); "
+                        f"const b = '{cls.ORBIT_RUNTIME_VERSION}'.split('.').map(Number); "
+                        f"for (let i = 0; i < Math.max(a.length, b.length); i++) {{ "
+                        f"const d = (a[i] || 0) - (b[i] || 0); if (d !== 0) return d > 0; }} return true; }})()"
+                    )
                     for t in targets:
                         ws_url = t.get("webSocketDebuggerUrl")
                         if not ws_url:
@@ -1735,8 +1846,10 @@ class LocalizationManager:
                     )
                     for rpc_name in ("GetAuthStatus", "HasAuthToken"):
                         _call_local_ls(opener_n, rpc_name, req_timeout=5.0)
+                    # 首轮立即同步一次 sessionGeneration，防止等待 GetUserStatus 期间窗口切回前台触发重载
+                    cls.sync_renderer_user_status_via_cdp()
                     active_email = ""
-                    for _ in range(8):
+                    for _ in range(12):
                         raw_st = _call_local_ls(opener_n, "GetUserStatus", req_timeout=2.0)
                         if raw_st:
                             try:
@@ -1748,7 +1861,16 @@ class LocalizationManager:
                                 pass
                         import time
                         time.sleep(0.25)
+                    _call_local_ls(opener_n, "HasAuthToken", req_timeout=3.0)
                     cls.sync_renderer_user_status_via_cdp()
+                    if "unittest" not in sys.modules:
+                        def _delayed_gen_sync():
+                            try:
+                                time.sleep(2.5)
+                                cls.sync_renderer_user_status_via_cdp()
+                            except Exception:
+                                pass
+                        threading.Thread(target=_delayed_gen_sync, name="OrbitDelayedGenSync", daemon=True).start()
                     return True, f"已通过原生凭据同步实时生效 (当前生效: {active_email or expected_email or '新账号'})"
 
                 PROCESS_VM_OPERATION = 0x0008
@@ -1856,10 +1978,16 @@ class LocalizationManager:
                 return False, f"内存级热重载异常: {e}"
 
     @classmethod
-    def reload_language_server(cls, force: bool = False, expected_email: Optional[str] = None) -> Tuple[bool, str]:
+    def reload_language_server(
+        cls,
+        force: bool = False,
+        expected_email: Optional[str] = None,
+        allow_kill: bool = False,
+    ) -> Tuple[bool, str]:
         """
         优先通过内存零中断热重载 (reload_language_server_in_memory) 实现免重启反重力窗口、不中断运行中任务的秒级切号；
-        除非用户显式指定 force=True (强制重启)，否则严格禁止杀进程，100% 杜绝打断正在执行的任务。
+        在 Antigravity 2.42+ (native_sync) 上默认严格禁止 taskkill language_server.exe（防止 Electron 主进程触发 Port changed 整窗重载），
+        且任何版本在存在运行中任务时未经 allow_kill=True 均严禁杀进程。
         """
         if sys.platform == "win32":
             mem_ok, mem_msg = cls.reload_language_server_in_memory(expected_email=expected_email)
@@ -1867,9 +1995,17 @@ class LocalizationManager:
                 return True, mem_msg
             if not force:
                 return False, f"已自动启用零中断保护，内存热重载跳过杀进程以保护执行中的任务: {mem_msg}"
+            if not allow_kill:
+                if cls.does_native_sync_cancel_running_tasks():
+                    return False, f"已禁止终止 language_server.exe 以防反重力 2.42+ 整窗重载（系统凭据已更新，原生同步将在下次请求自动生效）: {mem_msg}"
+                if cls.is_any_task_running(check_live_ls=True):
+                    return False, f"检测到仍有任务在运行，已禁止终止 language_server.exe 以保护任务: {mem_msg}"
 
         if not force:
             return False, "检测到当前有任务正在运行，已自动启用零中断保护，跳过重载以保护任务"
+
+        if not allow_kill and cls.is_any_task_running(check_live_ls=True):
+            return False, "检测到当前有任务正在运行，已禁止终止后台服务以保护任务"
 
         try:
             if sys.platform == "win32":

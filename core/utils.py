@@ -596,7 +596,11 @@ class SingleInstanceLock:
                                             "pending_account_id": str(summary.get("pending_account_id") or ""),
                                         })
                                     else:
-                                        ok_sw, new_acc, desc = mgr.auto_switch_on_low_quota(force=True)
+                                        ok_sw, new_acc, desc = mgr.auto_switch_on_low_quota(
+                                            force=True,
+                                            allow_interrupt=force_sw,
+                                            mark_exhausted=False,
+                                        )
                                         summary = mgr.get_accounts_summary()
                                         self._send_json(200, {
                                             "success": ok_sw,

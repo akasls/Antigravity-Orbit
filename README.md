@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.2-10B981?style=for-the-badge" alt="Version v3.8.2" />
+  <img src="https://img.shields.io/badge/Version-v3.8.3-10B981?style=for-the-badge" alt="Version v3.8.3" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -137,8 +137,10 @@ pip install -r requirements.txt
 - **Windows 原生凭据集成**：直接读写系统 Credential Manager（`gemini:antigravity`），完整对齐 Antigravity 2.36.0+ `StoredToken` 结构（`consumer` 认证方式、`id_token`、`id_token_email` 与 `expires_in`）。
 - **双周期额度监控、搜索筛选、403 精准诊断、实时检测进度与活跃账号置顶**：自动识别 Pro / Ultra / Free 等级，展示 Claude 与 Gemini 5 小时滚动额度及周度配额；支持账号搜索框、`全部` / `可用` / `受限 / 异常` 状态筛选与**「重检异常」**专项复检（含顶部逐账号实时进度条、卡片实时刷新与分类结果汇总），当前生效账号始终置顶首位；深度解析 Google 403 `error.details` 与 `ineligibleTiers`，精准区分**「待验证（短信/安全验证）」**、**「反重力已封禁（ToS 违规）」**、**「地区受限」**与**「资格受限」**，支持 `loadCodeAssist` 提前短路拦截减少无效请求，并在诊断弹窗一键复制 Google 官方专属验证链接或解封申诉表单链接。
 - **多途径导入与导出**：支持一键导入当前客户端账号、Google OAuth 网页授权（手动提交授权码弹窗自带实时进度条与明确成败反馈，提交时暂停轮询防重复消费）、**CPA 格式文件/整个文件夹批量导入 (`antigravity-*.json`)**、Cockpit Tools JSON 批量导入、多行 Refresh Token 导入；导出支持 **CPA 格式（单账号 `.json` / 多账号 `.zip` 文件包）**、Cockpit 兼容格式与完整备份格式。
-- **零中断热切号 (Zero-Kill Hot-Switch)**：针对 Antigravity `2.38.0+` 优先走原生 `GetAuthStatus` / `HasAuthToken` RPC 凭据同步路径（免内存写入），同时保留 `2.36.x` Go `pclntab` 动态符号热重载兼容；在不杀 `language_server.exe`、不关闭窗口、不弹确认框的前提下原地切换账号，并通过非阻塞轻提示告知切换结果。
-- **额度耗尽自动切换与无缝续跑**：后台每 15 秒通过本地回环 `GetUserStatus` 实时嗅探活跃账号额度，同时前端捕获 429 / 额度耗尽错误时立即自动切换至最健康备用账号、在客户端与通知渠道发送非阻塞切号提示并在 1.5 秒后自动点击重试续跑原任务，确保长/短任务零中断。
+- **全链路零中断热切号 (Zero-Interruption Hot-Switch)**：
+  - **2.42.0+ 预约切号 + 双源 6 秒防抖**：针对 Antigravity `2.42.0+` 在凭据变更时原生取消运行中任务的机制，任何手动切号、一键最优切号（桌面端 / 远程页 / Telegram `/switch`）及后台周期配额巡检在检测到活跃任务（SQLite + `language_server` 内存态双源交叉核验）时均**绝不提前覆盖凭据**，自动排队等待连续 6 秒稳定空闲后秒级接力；同时支持在桌面端账号池、`/remote` 与 Telegram 一键取消预约或显式强制切换。
+  - **零整页重载 + 零杀进程**：优先走 `2.38.0+` 原生 `GetAuthStatus` / `HasAuthToken` RPC 同步（保留 `2.36.x` Go `pclntab` 动态符号热重载），写凭据前临时暂停前端 `AuthManager` 焦点探测、同步后原地对齐 `sessionGeneration`（`BigInt`）并回读新邮箱与刷新概览双环，彻底消除切号回前台整页重载；在 `2.42+` 上默认禁止 `taskkill language_server.exe`，同账号切换幂等短路。
+- **真实 429 限流应急切号与自动续跑**：后台 15 秒本地回环嗅探与前端周期轮询始终采用零中断保护，避免单个未用模型桶触底误杀另一模型运行中的任务；仅当活跃对话真实触发 429 / 额度耗尽阻断或用户显式强切时才立即切换至最健康备用账号，并在 `auto_resume_after_switch` 保护下自动续跑被中断主会话（融合 SQLite + LS 内存态采集主会话 ID）。
 
 ### 2. 独立用量统计与概览双环组件
 - **独立「用量统计」可视化面板（桌面端 & `/remote`）**：零外网请求解析本机会话日志（60 秒缓存 + 文件签名校验），默认展示 **`今日（24 小时分时段）`** 视图并支持切换 **`近 7 天` / `近 30 天`**、模型下拉过滤、4 张 KPI 指标卡、新输入 / 缓存读取 / 输出 / 缓存命中率% 四色多折线图，以及带占比与分段进度条的按模型消耗明细。
@@ -199,6 +201,16 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.3 (2026-12-20) — 全链路切号零中断深度加固（彻底封闭 6 处中断/重载竞态）
+- 🛡️ **解耦「跳过额度阈值」与「强行中断任务」，彻底消除手动最优切号与周期轮询误中断**：
+  - `auto_switch_on_low_quota()` 新增 `allow_interrupt` 与 `mark_exhausted` 参数：桌面端「一键自动切号」、`/api/remote/switch_account` 与 Telegram `/switch` 均可在任务运行中安全预约排队，不再误杀当前任务或将健康原账号误标为 `EXHAUSTED 0%`；
+  - 前端 `checkQuotaLimits()`、后台 15 秒本地 LS 嗅探、120 秒远端巡检与 45 秒自巡检全部改为 `allow_interrupt=False`（零中断保护），防止单模型桶触底误打断正在运行的其他模型任务；仅真实 429 报错或显式强切才执行紧急切号。
+- 🔒 **封闭切号期间 4 处底层竞态与整窗重载隐患**：
+  - 写系统凭据前通过 CDP 调用 `pause_renderer_auth_focus_probe_via_cdp()` 临时延后 2.42+ 前端 `AuthManager.lastFocusProbeMs`，同步阶段首轮/末轮/延时三段对齐 `sessionGeneration` 并回读 `am._lsClient.getUserStatus` 邮箱，彻底杜绝写凭据到同步完成间隙切回前台触发 `reloadWindow()`；
+  - `execute_pending_reload_if_idle()` 改为透传 `force_reload=False`，封闭 OAuth 刷新耗时内刚启动新任务的 TOCTOU 竞态窗口；
+  - `reload_language_server()` 在 2.42+（及存在活跃任务时）默认严格禁止降级 `taskkill language_server.exe`，杜绝 Electron 主进程因端口变更重载全部窗口；
+  - `switch_account()` 新增同账号幂等短路，`get_running_main_conversation_ids()` 融合 SQLite + LS 内存态避免 WAL 延迟漏抓主会话，`auto_heal_if_updated()` 升级为语义版本 `>=` 比较避免旧守护进程循环重复热注入。
 
 ### v3.8.2 (2026-12-20) — 彻底消除 2.42.0 切号回前台整页重载与任务间隙假空闲误中断
 - 🛠️ **彻底消除 Antigravity 2.42.0 切号后回前台触发「整页重载（看似重启）」的根因**：

@@ -3109,8 +3109,12 @@ async function handleAutoSwitchNow() {
   const rawThresh = parseInt(getSelect('custom-auto-switch-threshold'), 10);
   const thresh = Number.isFinite(rawThresh) ? Math.max(0, rawThresh) : 10;
   const res = await window.pywebview.api.auto_switch_account(thresh, true);
-  showToast(res && res.success && res.switched_account ? `切换账号成功：${res.switched_account}` : (res.message || "切换完成"), res.success ? "success" : "warning");
-  if (res.success && res.data) {
+  const isPending = Boolean(res && res.data && res.data.pending_reload);
+  showToast(
+    (res && res.success && !isPending && res.switched_account) ? `切换账号成功：${res.switched_account}` : ((res && res.message) || "切换完成"),
+    (res && res.success) ? (isPending ? "info" : "success") : "warning"
+  );
+  if (res && res.success && res.data) {
     appState.account_pool = res.data;
     renderAccountPool();
   }

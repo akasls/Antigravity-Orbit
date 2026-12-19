@@ -1162,11 +1162,11 @@
                 const orbitPort = cfg.lock_port || 49222;
                 const detail = `当前活跃账号 5H 剩余额度已降至 ${min5h}% (阈值: ${threshold}%)`;
                 console.warn('[AutoHealing] 检测到低额度阈值触发，请求 Orbit 内存级热切换:', detail);
-                // 仅触发无感自动切号与电脑悬浮提醒，不向外部通知渠道发消息打扰
+                // 仅触发零中断自动切号（周期额度巡检始终传 force=false，防止某一模型桶为 0% 时误打断另一模型正在运行的任务；仅真实 429 报错才强切）
                 fetch(`http://127.0.0.1:${orbitPort}/api/trigger_auto_switch`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ args: [geminiExhausted || claudeExhausted] })
+                    body: JSON.stringify({ args: [false] })
                 }).catch(() => {});
                 setTimeout(() => { fetchQuotaSummary(); }, 2500);
             }
@@ -1672,7 +1672,7 @@
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitRefreshOverview = () => refreshOverviewOrbitData(true);
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.8.2';
+        window.__orbitRuntimeVersion = '3.8.3';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}

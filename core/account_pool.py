@@ -395,10 +395,12 @@ class AccountPoolManager:
             if pending_aid:
                 mgr = get_shared_account_pool_manager()
                 cls.set_pending_reload(False)
+                # 使用 force_reload=False：若在刷新 Google OAuth Token 的数百毫秒内用户刚启动了新任务，
+                # switch_account 会在写入凭据前再次校验 is_any_task_running(check_live_ls=True) 并自动重新排队，彻底杜绝 TOCTOU 竞态打断！
                 sw_ok, sw_msg = mgr.switch_account(
                     pending_aid,
                     reload_session=True,
-                    force_reload=True,
+                    force_reload=False,
                     toast_message=f"当前任务已完成，已自动无感切换至预约账号",
                 )
                 return sw_ok, sw_msg
@@ -596,9 +598,12 @@ class AccountPoolManager:
                             if curr_acc:
                                 curr_pct = self.get_account_quota_pct(curr_acc)
                                 if curr_pct <= thresh:
+                                    # 后台周期巡检永不强行打断运行中任务（allow_interrupt=False），低额度/0% 均在忙碌时自动排队待空闲接力
                                     self.auto_switch_on_low_quota(
                                         threshold_pct=thresh,
-                                        force=(curr_pct <= 0.0),
+                                        force=False,
+                                        allow_interrupt=False,
+                                        mark_exhausted=False,
                                         respect_cooldown=True,
                                         cooldown_sec=cooldown,
                                     )
@@ -2277,11 +2282,13 @@ class AccountPoolManager:
             # 保留或填充 writer_id 与 aicode_scope_sign_out_attempted_at，防止 2.36+ 重启时触发强制登出重授权
             existing_writer_id = ""
             existing_signout_ts = 0
+            existing_refresh_token = ""
             try:
                 has_old, old_cred, _ = self.read_system_credential()
                 if has_old and isinstance(old_cred, dict):
                     existing_writer_id = old_cred.get("writer_id") or ""
                     existing_signout_ts = int(old_cred.get("aicode_scope_sign_out_attempted_at") or 0)
+                    existing_refresh_token = str((old_cred.get("token") or {}).get("refresh_token") or "")
             except Exception:
                 pass
 
@@ -2304,18 +2311,33 @@ class AccountPoolManager:
             if reload_session:
                 try:
                     from core.localization import LocalizationManager
-                    if LocalizationManager.is_running() and LocalizationManager.does_native_sync_cancel_running_tasks():
-                        if not force_reload and LocalizationManager.is_any_task_running(check_live_ls=True):
-                            self.set_pending_reload(True, email=target_email, account_id=account_id)
-                            self._start_pending_reload_watcher()
-                            try:
-                                tip = toast_message or f"已预约切换账号：{target_email}"
-                                LocalizationManager.show_desktop_floating_toast(f"{tip}（任务执行中，完成后自动秒切不中断）")
-                            except Exception:
-                                pass
-                            return True, f"已预约切换至账号: {target_email}（检测到 Antigravity 2.42+ 有任务运行中，已启用零中断保护：暂不覆盖凭据以免取消当前任务，将在任务完成后自动热切换生效）"
-                        if force_reload:
-                            interrupted_conv_ids = LocalizationManager.get_running_main_conversation_ids(limit=4)
+                    if LocalizationManager.is_running():
+                        # 若当前实时进程与系统凭据已完全是同一目标账号，直接幂等同步元数据，避免无谓重写入或预约排队
+                        if target_email and refresh_token and existing_refresh_token == refresh_token:
+                            live_em = (LocalizationManager.get_live_active_account_email() or "").strip()
+                            if live_em and live_em.lower() == target_email.lower():
+                                self._update_account_fields_locked(
+                                    account_id,
+                                    token_updates=token_data,
+                                    last_used=int(time.time()),
+                                    set_active=True,
+                                )
+                                self.set_pending_reload(False)
+                                return True, f"当前已在使用账号: {target_email}（无需重新加载会话）"
+                        if LocalizationManager.does_native_sync_cancel_running_tasks():
+                            if not force_reload and LocalizationManager.is_any_task_running(check_live_ls=True):
+                                self.set_pending_reload(True, email=target_email, account_id=account_id)
+                                self._start_pending_reload_watcher()
+                                try:
+                                    tip = toast_message or f"已预约切换账号：{target_email}"
+                                    LocalizationManager.show_desktop_floating_toast(f"{tip}（任务执行中，完成后自动秒切不中断）")
+                                except Exception:
+                                    pass
+                                return True, f"已预约切换至账号: {target_email}（检测到 Antigravity 2.42+ 有任务运行中，已启用零中断保护：暂不覆盖凭据以免取消当前任务，将在任务完成后自动热切换生效）"
+                            if force_reload:
+                                interrupted_conv_ids = LocalizationManager.get_running_main_conversation_ids(limit=4)
+                        # 在覆盖系统凭据前的瞬间，临时延后 2.42+ 渲染进程 AuthManager 焦点探测，封闭切号期间切窗误触发整页重载的窗口
+                        LocalizationManager.pause_renderer_auth_focus_probe_via_cdp(pause_ms=10000)
                 except Exception:
                     pass
 
@@ -2462,16 +2484,22 @@ class AccountPoolManager:
         threshold_pct: float = 10.0,
         force: bool = False,
         respect_cooldown: bool = False,
-        cooldown_sec: float = 60.0
+        cooldown_sec: float = 60.0,
+        allow_interrupt: Optional[bool] = None,
+        mark_exhausted: Optional[bool] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
         低额度自动无感热切换账号 (全局互斥锁保护 + 多候选账号自动容错顺延 + 内存级热更新系统凭据与会话)
         :param threshold_pct: 触发切号的额度百分比阈值 (例如 10.0 表示 5h 剩余额度 <= 10% 时切号)
-        :param force: 是否强制切号 (如在 429 配额用尽告警时直接切号)
+        :param force: 是否跳过当前账号阈值检查直接切向最优健康备用号
         :param respect_cooldown: 是否受全局类级冷却时间约束 (后台自动巡检传 True，手动/单测默认 False)
         :param cooldown_sec: 全局自动切号冷却秒数
+        :param allow_interrupt: 在 2.42+ 运行中任务下是否允许立即强切并触发中断续跑（默认跟随 force；手动“一键最优切号”与周期轮询传 False 以 100% 保护任务不中断）
+        :param mark_exhausted: 是否将当前账号标记为 EXHAUSTED 0%（默认跟随 force；仅真实 429 报错时为 True，手动切号与单模型低额轮询传 False 避免误标）
         :return: (是否切换成功, 切换到的新账号字典, 状态描述消息)
         """
+        eff_interrupt = bool(force) if allow_interrupt is None else bool(allow_interrupt)
+        eff_mark_exhausted = bool(force) if mark_exhausted is None else bool(mark_exhausted)
         with self._switch_lock:
             now_ts = time.time()
             if respect_cooldown and (now_ts - AccountPoolManager._last_auto_switch_ts) < max(5.0, float(cooldown_sec)):
@@ -2495,13 +2523,13 @@ class AccountPoolManager:
             if not should_switch:
                 return False, curr_acc, f"当前账号额度充足 ({curr_desc})，无需切换"
 
-            # 若非强制切号且当前已预约切号等待任务空闲，直接复用现有预约，避免周期巡检重复刷屏日志与弹窗
-            if not force and self.has_pending_reload() and self.get_pending_account_id():
+            # 若为后台自动低额巡检且当前已预约切号等待任务空闲，直接复用现有预约，避免周期巡检重复刷屏日志与弹窗
+            if not force and not eff_interrupt and self.has_pending_reload() and self.get_pending_account_id():
                 p_email = self.get_pending_account_email() or "备用账号"
                 return False, curr_acc, f"已预约切换至账号 {p_email}，正在等待当前任务稳定空闲后自动生效"
 
-            # 若因 429 限流或实时 0% 强制切号，先标记当前账号所有 5h 维度为已耗尽，避免后续巡检误切回该账号
-            if force and curr_acc:
+            # 仅在真实 429 限流/全量耗尽强制切号时标记当前账号为已耗尽，手动切号与周期巡检不篡改原账号额度
+            if eff_mark_exhausted and curr_acc:
                 q_curr = dict(curr_acc.get("quota") or {})
                 q_curr["status"] = "EXHAUSTED"
                 q_curr["five_hour_percent"] = 0
@@ -2525,14 +2553,20 @@ class AccountPoolManager:
 
                 target_id = best_acc.get("id")
                 target_email = best_acc.get("email", "")
-                auto_tip = f"当前账号额度不足，自动切换至账号：{target_email}"
-                ok, msg = self.switch_account(target_id, force_reload=force, toast_message=auto_tip)
+                auto_tip = (
+                    f"切换至最优健康账号：{target_email}"
+                    if (force and not eff_mark_exhausted)
+                    else f"当前账号额度不足，自动切换至账号：{target_email}"
+                )
+                ok, msg = self.switch_account(target_id, force_reload=eff_interrupt, toast_message=auto_tip)
                 if ok:
                     AccountPoolManager._last_auto_switch_ts = time.time()
                     b_pct = self.get_account_quota_pct(best_acc)
                     b_pct_str = f"约 {b_pct:.0f}%"
-                    pending_note = "（检测到长任务正在运行，已启用零中断保护，任务完成后自动无感重载）" if self.has_pending_reload() else ""
-                    return True, best_acc, f"当前账号额度不足，自动切换至账号：{target_email} (剩余额度: {b_pct_str}){pending_note}"
+                    if self.has_pending_reload():
+                        return True, best_acc, f"已预约切换至最优账号：{target_email} (剩余额度: {b_pct_str})（检测到任务运行中，已启用零中断保护，任务完成后自动无感生效）"
+                    prefix = "已切换至最优账号" if (force and not eff_mark_exhausted) else "当前账号额度不足，自动切换至账号"
+                    return True, best_acc, f"{prefix}：{target_email} (剩余额度: {b_pct_str})"
                 last_fail_msg = msg
 
             if not eligible_found:
@@ -3032,6 +3066,8 @@ _SHARED_ACCOUNT_POOL_MGR: Optional[AccountPoolManager] = None
 def get_shared_account_pool_manager() -> AccountPoolManager:
     """获取进程级共享 AccountPoolManager 单例，避免高频轮询反复实例化与重复读盘"""
     global _SHARED_ACCOUNT_POOL_MGR
+    if not isinstance(AccountPoolManager, type):
+        return AccountPoolManager()
     if _SHARED_ACCOUNT_POOL_MGR is None:
         with _SHARED_ACCOUNT_POOL_LOCK:
             if _SHARED_ACCOUNT_POOL_MGR is None:

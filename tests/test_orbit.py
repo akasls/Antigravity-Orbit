@@ -21,20 +21,28 @@ class TestOrbitCore(unittest.TestCase):
         from core.skills_optimizer import SkillsOptimizer
         from core.localization import LocalizationManager
         import core.utils as _core_utils
+        import core.account_pool as _core_account_pool
 
         self._tmp_cfg_dir = tempfile.TemporaryDirectory()
         self._old_orbit_cfg_dir = os.environ.get("ORBIT_CONFIG_DIR")
         os.environ["ORBIT_CONFIG_DIR"] = self._tmp_cfg_dir.name
+        _core_account_pool._SHARED_ACCOUNT_POOL_MGR = None
 
         self._patcher_log_file = patch.object(_core_utils, "LOG_FILE", Path(self._tmp_cfg_dir.name) / "watch_log.txt")
         self._patcher_skills = patch.object(SkillsOptimizer, "set_pruned", return_value=(True, "Mocked"))
         self._patcher_heal = patch.object(LocalizationManager, "auto_heal_if_updated", return_value=(False, "Mocked"))
+        # 严格禁止单元测试误写宿主机真实 Windows 凭据管理器导致正在运行的反重力被触发切号中断
+        self._patcher_cred = patch.object(AccountPoolManager, "write_system_credential", return_value=(True, "Mocked-Cred-Guard"))
         self._patcher_log_file.start()
         self._patcher_skills.start()
         self._patcher_heal.start()
+        self._patcher_cred.start()
 
     def tearDown(self):
         import os
+        import core.account_pool as _core_account_pool
+        _core_account_pool._SHARED_ACCOUNT_POOL_MGR = None
+        self._patcher_cred.stop()
         self._patcher_heal.stop()
         self._patcher_skills.stop()
         self._patcher_log_file.stop()
@@ -1009,7 +1017,8 @@ console.log('ALL_OK');
 
         with patch("core.monitor.load_config", return_value=mon.config), \
              patch("core.monitor.get_active_notifiers", return_value=[]), \
-             patch("core.account_pool.AccountPoolManager", return_value=mock_mgr):
+             patch("core.account_pool.AccountPoolManager", return_value=mock_mgr), \
+             patch("core.account_pool.get_shared_account_pool_manager", return_value=mock_mgr):
 
             # 触发额度耗尽通知
             mon.dispatch_notification("TestProject", "任务中断：额度已耗尽", "429 Rate limit exceeded")
@@ -1290,7 +1299,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.2")
+        self.assertEqual(APP_VERSION, "3.8.3")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -6113,7 +6122,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.2"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.3"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6764,11 +6773,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.2"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.3"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.2")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.3")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -6830,7 +6839,8 @@ console.log('MD_OK');
 
         # 3. Telegram /accounts、/status 展示预约切号，/switch cancel 与 /switch force 正常处理
         poller = TelegramCommandPoller("tok", "123")
-        with patch("core.account_pool.AccountPoolManager", return_value=fake_mgr):
+        with patch("core.account_pool.AccountPoolManager", return_value=fake_mgr), \
+             patch("core.account_pool.get_shared_account_pool_manager", return_value=fake_mgr):
             acc_txt = poller._format_accounts()
             self.assertIn("已预约切号：queued@test.com", acc_txt)
             fake_mgr.has_pending_reload.return_value = True
@@ -6923,6 +6933,142 @@ console.log('MD_OK');
                     mock_sw.assert_not_called()
             finally:
                 AccountPoolManager.set_pending_reload(False)
+
+    def test_v383_zero_interruption_full_audit(self):
+        """验证 v3.8.3 全链路切号零中断加固：手动最优切号防中断/不误标耗尽、周期巡检绝不强切、禁止 2.42+ 杀 LS、TOCTOU 防竞态与 LS 内存态合并"""
+        import tempfile
+        import time
+        from unittest.mock import patch, MagicMock
+        from core.account_pool import AccountPoolManager
+        from core.api_bridge import OrbitApi
+        from core.localization import LocalizationManager
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. 手动「一键最优切号」(OrbitApi.auto_switch_account / Telegram /switch) 在 2.42+ 有任务运行时：
+        #    - 绕过阈值检查，自动预约切号排队
+        #    - 绝不覆盖系统凭据（不打断运行中任务）
+        #    - 绝不将当前健康账号误标为 EXHAUSTED 0%
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-cur",
+                "accounts": [
+                    {
+                        "id": "acc-cur",
+                        "email": "cur@test.com",
+                        "token": {"access_token": "t1", "refresh_token": "r1"},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 75, "claude_5h_percent": 75, "gemini_5h_percent": 75},
+                    },
+                    {
+                        "id": "acc-best",
+                        "email": "best@test.com",
+                        "token": {"access_token": "t2", "refresh_token": "r2"},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 100, "claude_5h_percent": 100, "gemini_5h_percent": 100},
+                    },
+                ],
+            }
+            mgr.save_pool()
+            AccountPoolManager.set_pending_reload(False)
+            api = OrbitApi()
+            api._account_mgr = mgr
+            try:
+                with patch.object(mgr, "read_system_credential", return_value=(True, {"token": {"refresh_token": "r1"}}, "")), \
+                     patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "t2_new", "expires_in": 3599}, "OK")), \
+                     patch.object(mgr, "write_system_credential") as mock_write, \
+                     patch.object(mgr, "_start_pending_reload_watcher"), \
+                     patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                     patch("core.localization.LocalizationManager.get_live_active_account_email", return_value="cur@test.com"), \
+                     patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                     patch("core.localization.LocalizationManager.is_any_task_running", return_value=True), \
+                     patch("core.localization.LocalizationManager.show_desktop_floating_toast"):
+                    res = api.auto_switch_account(threshold_pct=10.0, force=True)
+                    self.assertTrue(res["success"])
+                    mock_write.assert_not_called()
+                    self.assertTrue(AccountPoolManager.has_pending_reload())
+                    self.assertEqual(AccountPoolManager.get_pending_account_id(), "acc-best")
+                    # 校验原账号额度未被误标为 0% / EXHAUSTED
+                    mgr.load_pool()
+                    cur_acc = next(a for a in mgr._pool_cache["accounts"] if a["id"] == "acc-cur")
+                    self.assertEqual(cur_acc["quota"]["five_hour_percent"], 75)
+                    self.assertEqual(cur_acc["quota"]["status"], "HEALTHY")
+            finally:
+                AccountPoolManager.set_pending_reload(False)
+
+        # 2. execute_pending_reload_if_idle 传 force_reload=False（关闭刷新 Token 期间的 TOCTOU 竞态窗口）
+        AccountPoolManager.set_pending_reload(True, email="best@test.com", account_id="acc-best")
+        fake_mgr = MagicMock()
+        fake_mgr.switch_account.return_value = (True, "ok-no-interrupt")
+        try:
+            with patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=False), \
+                 patch("core.account_pool.get_shared_account_pool_manager", return_value=fake_mgr):
+                AccountPoolManager._pending_idle_since = time.time() - 7.0
+                ok_idle, _ = AccountPoolManager.execute_pending_reload_if_idle(settle_sec=6.0)
+                self.assertTrue(ok_idle)
+                _, kw = fake_mgr.switch_account.call_args
+                self.assertFalse(kw.get("force_reload", True))
+        finally:
+            AccountPoolManager.set_pending_reload(False)
+
+        # 3. reload_language_server(force=True) 在 2.42+ 上即使内存同步瞬时失败也严禁 taskkill language_server.exe
+        with patch.object(LocalizationManager, "reload_language_server_in_memory", return_value=(False, "transient-timeout")), \
+             patch.object(LocalizationManager, "does_native_sync_cancel_running_tasks", return_value=True), \
+             patch.object(LocalizationManager, "_run_subp") as mock_subp:
+            ok_rel, msg_rel = LocalizationManager.reload_language_server(force=True, expected_email="a@test.com")
+            self.assertFalse(ok_rel)
+            self.assertIn("2.42+", msg_rel)
+            mock_subp.assert_not_called()
+
+        # 4. get_running_main_conversation_ids 融合 LS 内存运行态并排除子代理会话
+        mock_con = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = []
+        mock_con.cursor.return_value = mock_cur
+        with patch("core.config.DB_PATH", Path(__file__)), \
+             patch("sqlite3.connect", return_value=mock_con), \
+             patch(
+                 "core.remote_control.RemoteController._get_cached_trajectory_summaries",
+                 return_value={
+                     "main-conv-1": {"status": "CASCADE_RUN_STATUS_RUNNING"},
+                     "sub-conv-2": {"status": "CASCADE_RUN_STATUS_RUNNING", "parentConversationId": "main-conv-1"},
+                     "idle-conv-3": {"status": "CASCADE_RUN_STATUS_IDLE"},
+                 },
+             ):
+            running_ids = LocalizationManager.get_running_main_conversation_ids(limit=5)
+            self.assertEqual(running_ids, ["main-conv-1"])
+
+        # 5. 同账号切换幂等短路：live LS 与系统凭据已是目标账号时无需重写凭据或预约排队
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "active_account_id": "acc-1",
+                "accounts": [
+                    {"id": "acc-1", "email": "same@test.com", "token": {"access_token": "t1", "refresh_token": "r-same"}, "quota": {"five_hour_percent": 80}},
+                ],
+            }
+            mgr.save_pool()
+            with patch.object(mgr, "read_system_credential", return_value=(True, {"token": {"refresh_token": "r-same"}}, "")), \
+                 patch.object(mgr, "refresh_google_token", return_value=(True, {"access_token": "t1_new", "expires_in": 3599}, "OK")), \
+                 patch.object(mgr, "write_system_credential") as mock_write, \
+                 patch("core.localization.LocalizationManager.is_running", return_value=True), \
+                 patch("core.localization.LocalizationManager.get_live_active_account_email", return_value="same@test.com"), \
+                 patch("core.localization.LocalizationManager.does_native_sync_cancel_running_tasks", return_value=True), \
+                 patch("core.localization.LocalizationManager.is_any_task_running", return_value=True):
+                ok_same, msg_same = mgr.switch_account("acc-1", reload_session=True, force_reload=False)
+                self.assertTrue(ok_same)
+                self.assertIn("无需重新加载", msg_same)
+                mock_write.assert_not_called()
+                self.assertFalse(AccountPoolManager.has_pending_reload())
+
+        # 6. 验证前端周期额度检查 checkQuotaLimits 永远传 force=false，且 localization.py 含焦点探测暂停与 2.42 邮箱回读
+        rt_js = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn("body: JSON.stringify({ args: [false] })", rt_js)
+        self.assertNotIn("body: JSON.stringify({ args: [geminiExhausted || claudeExhausted] })", rt_js)
+        loc_py = (root / "core" / "localization.py").read_text(encoding="utf-8")
+        self.assertIn("def pause_renderer_auth_focus_probe_via_cdp", loc_py)
+        self.assertIn("am.lastFocusProbeMs = Date.now()", loc_py)
+        self.assertIn("am._lsClient.getUserStatus", loc_py)
 
 
 if __name__ == "__main__":

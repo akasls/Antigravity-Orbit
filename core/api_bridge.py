@@ -1208,10 +1208,15 @@ class OrbitApi:
         except Exception as e:
             return {"success": False, "message": f"强制切换异常: {e}"}
 
-    def auto_switch_account(self, threshold_pct: float = 10.0, force: bool = False) -> dict:
-        """根据当前额度自动挑选最优账号进行热切换"""
+    def auto_switch_account(self, threshold_pct: float = 10.0, force: bool = False, allow_interrupt: bool = False) -> dict:
+        """根据当前额度自动挑选最优账号进行热切换（默认不打断运行中任务且不误标当前账号耗尽）"""
         try:
-            ok, best_acc, msg = self._account_mgr.auto_switch_on_low_quota(threshold_pct=threshold_pct, force=force)
+            ok, best_acc, msg = self._account_mgr.auto_switch_on_low_quota(
+                threshold_pct=threshold_pct,
+                force=force,
+                allow_interrupt=bool(allow_interrupt),
+                mark_exhausted=False,
+            )
             pool = self._account_mgr.get_accounts_summary()
             return {
                 "success": ok,
