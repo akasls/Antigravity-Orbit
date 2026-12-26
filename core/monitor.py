@@ -1153,14 +1153,21 @@ class AntigravityMonitor:
                 if not getattr(self, "_all_accounts_exhausted", False):
                     self._all_accounts_exhausted = True
                     Logger.log("[QuotaRecovery] 账号池内可用账号已全部进入冷却，已开启额度恢复监听", echo=False)
-                # 处于全员耗尽时，每次巡检轮询刷新最多 2 个最久未刷新的有效账号，第一时间发现冷却恢复
+                # 处于全员耗尽时，每 5 分钟最多低频探测 1 个已过冷却期（或无重置时间）且最久未刷新的有效账号，避免高频同 IP 探活风控
                 now_ts = time.time()
-                if now_ts - getattr(self, "_last_recovery_probe_ts", 0) >= 180.0:
+                if now_ts - getattr(self, "_last_recovery_probe_ts", 0) >= 300.0:
                     self._last_recovery_probe_ts = now_ts
+                    from .account_pool import AccountPoolManager
+                    ready_accs = [
+                        a for a in valid_accs
+                        if not AccountPoolManager._is_exhausted_in_cooldown(a, now_ts=now_ts)
+                    ]
+                    if not ready_accs:
+                        return
                     candidates = sorted(
-                        valid_accs,
+                        ready_accs,
                         key=lambda x: int((x.get("quota") or {}).get("last_refreshed") or 0),
-                    )[:2]
+                    )[:1]
                     for cand in candidates:
                         try:
                             ref_ok, q_data, _ = mgr.refresh_single_account_quota(cand["id"], force_inference_check=False)
@@ -1742,7 +1749,7 @@ class AntigravityMonitor:
                             except Exception:
                                 pass
 
-                        # 2b. 账号池远端配额同步巡检 (每 120 秒轻量化检查一次活跃账号额度，不频繁触发推理探活以防同 IP 风控)
+                        # 2b. 活跃账号配额同步巡检 (每 120 秒优先走本地 language_server 回环零外网同步；仅当本地不可用时降级远端且关闭推理探活)
                         poll_interval = 120.0
                         if now_ts - getattr(self, "_last_quota_poll_time", 0) >= poll_interval:
                             self._last_quota_poll_time = now_ts
@@ -1753,7 +1760,15 @@ class AntigravityMonitor:
                                 mgr = self._account_mgr
                                 active_id = mgr.get_active_account_id()
                                 if active_id:
-                                    ref_ok, quota_data, _ = mgr.refresh_single_account_quota(active_id, force_inference_check=False)
+                                    ref_ok, quota_data = False, None
+                                    try:
+                                        from core.localization import LocalizationManager
+                                        if LocalizationManager.is_running():
+                                            ref_ok, quota_data, _ = mgr.refresh_active_account_from_local_ls(active_id)
+                                    except Exception:
+                                        ref_ok, quota_data = False, None
+                                    if not ref_ok:
+                                        ref_ok, quota_data, _ = mgr.refresh_single_account_quota(active_id, force_inference_check=False)
                                     if ref_ok and quota_data:
                                         pct = mgr.get_account_quota_pct({"quota": quota_data})
                                         if pct <= thresh:

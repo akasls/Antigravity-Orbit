@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.5-10B981?style=for-the-badge" alt="Version v3.8.5" />
+  <img src="https://img.shields.io/badge/Version-v3.8.6-10B981?style=for-the-badge" alt="Version v3.8.6" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -201,6 +201,16 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.6 (2026-12-26) — 修复 HTTP 200 全员误标 EXHAUSTED 缺陷与防风控额度/切号深度加固
+- 🛠️ **修复全账号在正常 HTTP 200 响应下被误标为 `EXHAUSTED` 的严重缺陷与本地 LS 状态自愈**：
+  - 修复 `_is_quota_or_rate_limit_error()` 与各阶段权限校验在 HTTP 200 下无条件扫描 `_make_request()` 原始响应文本导致命中 `"rate limit"`（`loadCodeAssist`）、`"quota"`（`retrieveUserQuotaSummary`）、`"quotaInfo"`（`fetchAvailableModels`）或权限关键词的问题，改为严格区分 HTTP 状态码并仅在 HTTP 200 存在结构化 `error` 字段时判定异常；
+  - `_enrich_quota_with_local_ls()` 改为基于本地 `language_server` 实测分桶重新计算账号状态（`preserve_exhausted=False`），自动治愈残留的错误 `EXHAUSTED` 标记。
+- 🛡️ **账号池额度巡检与自动切号防风控（Anti-Risk-Control）全面加固**：
+  - **零外网本地回环轮询**：新增 `AccountPoolManager.refresh_active_account_from_local_ls()`，`core/monitor.py` 120 秒活跃账号轮询优先经本地 `language_server` 回环同步（0 次外网 Google API 请求），仅在本地 LS 不可用时降级远端刷新；
+  - **移除后台自动推理探活**：`refresh_single_account_quota()` 与后台补齐默认禁用自动 `v1internal:generateContent` 探测（仅在显式 `force_inference_check=True` 时触发）；
+  - **低频随机抖动与冷却期跳过**：后台全量刷新周期延长至 60 分钟（冷却 10 分钟、单账号新鲜度 50 分钟），结合随机抖动间隔自动跳过 `resetTime` 仍处于未来冷却期的 `EXHAUSTED` 账号；恢复巡检收敛为每 300 秒最多探测 1 个冷却已结束的账号；
+  - **Token 复用与自动切号防风暴/防乒乓**：切号时复用剩余 TTL `>= 10` 分钟的有效 `access_token` + `id_token` 减少无谓 OAuth 刷新；非强制自动切号新增 30 分钟内最多 4 次的防风暴熔断及 10 分钟内切出账号降权防乒乓策略。
 
 ### v3.8.5 (2026-12-26) — 额度误报与 Gemini 周限修复、隧道 429 退避、远程 Orchestrator 与全仓审计加固
 - 🛡️ **修复额度耗尽误判 403 权限异常与 Gemini 周限精准读取**：

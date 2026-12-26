@@ -1302,7 +1302,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.5")
+        self.assertEqual(APP_VERSION, "3.8.6")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -5653,7 +5653,7 @@ process.stdout.write(JSON.stringify({
         self.assertIn("document.documentElement.style.backgroundColor", js_txt)
         self.assertIn("document.body.style.backgroundColor", js_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", html_txt)
-        self.assertIn("/remote/app.js?v=3.8.5", html_txt)
+        self.assertIn("/remote/app.js?v=3.8.6", html_txt)
         self.assertIn("orbit-remote-v9", sw_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", sw_txt)
 
@@ -6125,7 +6125,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.5"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.6"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6776,11 +6776,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.5"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.6"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.5")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.6")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -7731,6 +7731,459 @@ console.log('MD_OK');
         rt_js = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
         self.assertIn("fetch(`http://127.0.0.1:${orbitPort}/notify`", rt_js)
         self.assertIn("fetch(`http://127.0.0.1:${orbitPort + 1}/notify`", rt_js)
+
+    def test_v386_http200_quota_and_permission_keywords_never_false_exhausted_or_forbidden(self):
+        """验证 v3.8.6(1)：HTTP 200 正文含 higher rate limits / Quota is consumed / quotaInfo / PERMISSION_DENIED 绝不误标 EXHAUSTED 或 FORBIDDEN"""
+        import json
+        from unittest.mock import patch
+
+        # 1a. 模拟 _make_request 真实返回形态：(200, parsed_json, raw_body_text)
+        def _fake_req_200(method, url, headers=None, json_data=None, timeout=15):
+            if "loadCodeAssist" in url:
+                body = {
+                    "paidTier": {
+                        "id": "g1-pro-tier",
+                        "name": "Google AI Pro",
+                        "description": "Higher rate limits and priority access for developers",
+                    },
+                    "cloudaicompanionProject": "aicode-consumers",
+                }
+                return 200, body, json.dumps(body)
+            if "retrieveUserQuotaSummary" in url:
+                body = {
+                    "groups": [
+                        {
+                            "displayName": "Claude and GPT models",
+                            "description": "Quota is consumed per prompt. Sample error: PERMISSION_DENIED.",
+                            "buckets": [
+                                {"bucketId": "claude-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-27T01:00:00Z"},
+                                {"bucketId": "claude-weekly", "window": "weekly", "remainingFraction": 0.97, "resetTime": "2027-01-02T00:00:00Z"},
+                            ],
+                        }
+                    ]
+                }
+                return 200, body, json.dumps(body)
+            if "fetchAvailableModels" in url:
+                body = {
+                    "models": {
+                        "gemini-3.1-pro": {"displayName": "Gemini 3.1 Pro", "quotaInfo": {"remainingFraction": 0.92, "resetTime": "2026-12-27T01:00:00Z"}},
+                        "claude-sonnet-4-6": {"displayName": "Claude Sonnet 4.6", "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-27T01:00:00Z"}},
+                    }
+                }
+                return 200, body, json.dumps(body)
+            if "generateContent" in url:
+                body = {
+                    "response": {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {"text": "PERMISSION_DENIED violation of terms of service quota rate limit disabled in this account"}
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+                return 200, body, json.dumps(body)
+            return 200, {}, "{}"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_fake_req_200):
+            q = AccountPoolManager.fetch_account_quota_data("tok-real-200", check_inference=True)
+        self.assertEqual(q["status"], "HEALTHY")
+        self.assertEqual(q["tier_display"], "Pro")
+        self.assertEqual(q["claude_5h_percent"], 100)
+        self.assertEqual(q["gemini_5h_percent"], 92)
+        self.assertEqual(q["five_hour_percent"], 92)
+        self.assertEqual(q["claude_weekly_percent"], 97)
+        self.assertFalse(q["gemini_weekly_available"])
+        self.assertIsNone(q["gemini_weekly_percent"])
+        self.assertNotIn("error", q)
+        self.assertGreater(q.get("inference_verified_at", 0), 0)
+
+        # 1b. HTTP 200 携带结构化 error 对象仍须正确拦截（429 -> EXHAUSTED；403 -> FORBIDDEN）
+        def _fake_req_200_struct_429(method, url, headers=None, json_data=None, timeout=15):
+            if "retrieveUserQuotaSummary" in url:
+                body = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}}
+                return 200, body, json.dumps(body)
+            return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}, "{}"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_fake_req_200_struct_429):
+            q_429 = AccountPoolManager.fetch_account_quota_data("tok-200-429", check_inference=False)
+        self.assertEqual(q_429["status"], "EXHAUSTED")
+        self.assertEqual(q_429["five_hour_percent"], 0)
+
+        def _fake_req_200_struct_403(method, url, headers=None, json_data=None, timeout=15):
+            if "loadCodeAssist" in url:
+                body = {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Account suspended"}}
+                return 200, body, json.dumps(body)
+            return 200, {}, "{}"
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_fake_req_200_struct_403):
+            q_403 = AccountPoolManager.fetch_account_quota_data("tok-200-403", check_inference=False)
+        self.assertEqual(q_403["status"], "FORBIDDEN")
+
+        # 1c. _enrich_quota_with_local_ls 遇到先前遗留 EXHAUSTED 时，根据本地 LS 实时健康数据重新计算为 HEALTHY（不再固化 EXHAUSTED）
+        stale_q = {
+            "status": "EXHAUSTED",
+            "five_hour_percent": 0,
+            "claude_5h_percent": 0,
+            "gemini_5h_percent": 0,
+            "weekly_percent": 100,
+            "claude_weekly_percent": 100,
+            "gemini_weekly_percent": 100,
+        }
+        fake_ls_body = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "claude-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-27T01:00:00Z"},
+                        {"bucketId": "claude-weekly", "window": "weekly", "remainingFraction": 0.97, "resetTime": "2027-01-02T00:00:00Z"},
+                    ],
+                },
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.92, "resetTime": "2026-12-27T01:00:00Z"},
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.98, "resetTime": "2027-01-02T00:00:00Z"},
+                    ],
+                },
+            ]
+        }
+        with patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=fake_ls_body):
+            enriched = AccountPoolManager._enrich_quota_with_local_ls(stale_q, "active@gmail.com")
+        self.assertTrue(enriched)
+        self.assertEqual(stale_q["status"], "HEALTHY")
+        self.assertEqual(stale_q["five_hour_percent"], 92)
+        self.assertEqual(stale_q["weekly_percent"], 97)
+        self.assertEqual(stale_q["gemini_weekly_percent"], 98)
+
+    def test_v386_anti_risk_no_bg_generate_content_and_cooldown_skip(self):
+        """验证 v3.8.6(2)：后台刷新严禁触发 generateContent、跳过冷却期内 EXHAUSTED 账号、随机抖动及恢复探活 300s/1 账号限流"""
+        import tempfile
+        import time
+        from datetime import datetime, timezone, timedelta
+        from unittest.mock import MagicMock, patch
+        from core.monitor import AntigravityMonitor
+
+        future_reset = (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        past_reset = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_exp = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "accounts": [
+                    {
+                        "id": "acc-bg-err",
+                        "email": "bgerr@test.com",
+                        "token": {"access_token": "at-1", "refresh_token": "rt-1", "expiry": future_exp},
+                        "quota": {"status": "ERROR", "five_hour_percent": 80, "last_refreshed": 1, "inference_verified_at": 0},
+                    },
+                    {
+                        "id": "acc-cool-future",
+                        "email": "cool@test.com",
+                        "token": {"access_token": "at-2", "refresh_token": "rt-2", "expiry": future_exp},
+                        "quota": {
+                            "status": "EXHAUSTED",
+                            "five_hour_percent": 0,
+                            "claude_5h_percent": 0,
+                            "claude_5h_reset": future_reset,
+                            "last_refreshed": 1,
+                        },
+                    },
+                    {
+                        "id": "acc-cool-expired",
+                        "email": "ready@test.com",
+                        "token": {"access_token": "at-3", "refresh_token": "rt-3", "expiry": future_exp},
+                        "quota": {
+                            "status": "EXHAUSTED",
+                            "five_hour_percent": 0,
+                            "claude_5h_percent": 0,
+                            "claude_5h_reset": past_reset,
+                            "last_refreshed": 1,
+                        },
+                    },
+                ],
+                "active_account_id": "acc-bg-err",
+            }
+            mgr.save_pool()
+
+            # 2a. refresh_single_account_quota(force_inference_check=False) 即使 prev_status=ERROR 且 inference_verified_at=0 也绝不调用 generateContent
+            seen_urls = []
+
+            def _fake_req_track(method, url, headers=None, json_data=None, timeout=15):
+                seen_urls.append(url)
+                if "loadCodeAssist" in url:
+                    return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}, "{}"
+                if "retrieveUserQuotaSummary" in url:
+                    return 200, {"groups": [{"displayName": "Claude", "buckets": [{"bucketId": "c5h", "window": "5h", "remainingFraction": 0.9}]}]}, "{}"
+                if "fetchAvailableModels" in url:
+                    return 200, {"models": {"gemini-3.1-pro": {"remainingFraction": 0.9}}}, "{}"
+                return 200, {}, "{}"
+
+            with patch.object(AccountPoolManager, "_make_request", side_effect=_fake_req_track), \
+                 patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=None):
+                ok_bg, _, _ = mgr.refresh_single_account_quota("acc-bg-err", force_inference_check=False)
+            self.assertTrue(ok_bg)
+            self.assertFalse(any("generateContent" in u for u in seen_urls), f"Background refresh must not call generateContent: {seen_urls}")
+
+            # 2b. 显式手动刷新 (force_inference_check=True) 才调用 generateContent
+            seen_urls.clear()
+            with patch.object(AccountPoolManager, "_make_request", side_effect=_fake_req_track), \
+                 patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=None):
+                ok_man, _, _ = mgr.refresh_single_account_quota("acc-bg-err", force_inference_check=True)
+            self.assertTrue(ok_man)
+            self.assertTrue(any("generateContent" in u for u in seen_urls))
+
+            # 2c. refresh_all_quotas(background=True) 跳过冷却期在未来的 acc-cool-future，仅刷新过冷却的 acc-cool-expired 与过期陈旧账号，且后台加随机抖动
+            mgr._pool_cache["accounts"][0]["quota"]["last_refreshed"] = 1
+            mgr.save_pool()
+            refreshed_calls = []
+            sleep_vals = []
+
+            def _fake_refresh_single(aid, force_inference_check=True):
+                refreshed_calls.append((aid, force_inference_check))
+                return True, {"status": "HEALTHY", "five_hour_percent": 100}, "OK"
+
+            with patch.object(mgr, "refresh_single_account_quota", side_effect=_fake_refresh_single), \
+                 patch("core.account_pool.time.sleep", side_effect=lambda s: sleep_vals.append(s)):
+                ok_all, cnt, _ = mgr.refresh_all_quotas(interval_sec=2.0, background=True)
+            self.assertTrue(ok_all)
+            self.assertEqual(cnt, 2)
+            refreshed_ids = [x[0] for x in refreshed_calls]
+            self.assertNotIn("acc-cool-future", refreshed_ids)
+            self.assertIn("acc-cool-expired", refreshed_ids)
+            self.assertIn("acc-bg-err", refreshed_ids)
+            self.assertTrue(all(fc is False for _, fc in refreshed_calls))
+            self.assertEqual(len(sleep_vals), 1)
+            self.assertGreaterEqual(sleep_vals[0], 2.0)
+            self.assertLessEqual(sleep_vals[0], 3.6)
+
+        # 2d. AntigravityMonitor._check_pool_quota_recovery：300s 节流 + 每轮最多探测 1 个已过冷却期账号 + 跳过未来冷却账号
+        now_real = time.time()
+        mon = AntigravityMonitor()
+        mon.config = {"customization": {"auto_switch_on_low_quota": False}}
+        mon._all_accounts_exhausted = True
+        mon._last_recovery_probe_ts = now_real - 200.0
+
+        fake_mgr = MagicMock()
+        fake_mgr._pool_cache = {
+            "accounts": [
+                {"id": "c-future", "email": "f@test.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 0, "claude_5h_percent": 0, "claude_5h_reset": future_reset, "last_refreshed": 1}},
+                {"id": "c-ready-1", "email": "r1@test.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 0, "claude_5h_percent": 0, "claude_5h_reset": past_reset, "last_refreshed": 10}},
+                {"id": "c-ready-2", "email": "r2@test.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 0, "claude_5h_percent": 0, "claude_5h_reset": past_reset, "last_refreshed": 20}},
+            ]
+        }
+        fake_mgr.get_account_quota_pct.side_effect = lambda a: float((a.get("quota") or {}).get("five_hour_percent", 0))
+        fake_mgr.refresh_single_account_quota.return_value = (True, {"status": "EXHAUSTED", "five_hour_percent": 0}, "Still 0")
+
+        # 距上次仅 200s (< 300s) -> 不得探活
+        with patch("core.monitor.time.time", return_value=now_real):
+            mon._check_pool_quota_recovery(fake_mgr, thresh=10.0)
+        fake_mgr.refresh_single_account_quota.assert_not_called()
+
+        # 距上次 305s (>= 300s) -> 仅探活 1 个最久未刷新的已过冷却账号 (c-ready-1)，绝不探 c-future 与第 2 个账号
+        mon._last_recovery_probe_ts = now_real - 305.0
+        with patch("core.monitor.time.time", return_value=now_real):
+            mon._check_pool_quota_recovery(fake_mgr, thresh=10.0)
+        fake_mgr.refresh_single_account_quota.assert_called_once_with("c-ready-1", force_inference_check=False)
+
+    def test_v386_anti_risk_zero_network_local_ls_active_poll(self):
+        """验证 v3.8.6(3)：活跃账号优先走本地 language_server 回环零外网同步（并可自愈旧 EXHAUSTED），不覆盖 EXPIRED/FORBIDDEN"""
+        import tempfile
+        from unittest.mock import patch
+
+        fake_ls_body = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "claude-5h", "window": "5h", "remainingFraction": 0.88, "resetTime": "2026-12-27T01:00:00Z"},
+                        {"bucketId": "claude-weekly", "window": "weekly", "remainingFraction": 0.91, "resetTime": "2027-01-02T00:00:00Z"},
+                    ],
+                },
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.76, "resetTime": "2026-12-27T01:00:00Z"},
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.95, "resetTime": "2027-01-02T00:00:00Z"},
+                    ],
+                },
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "accounts": [
+                    {
+                        "id": "acc-live",
+                        "email": "live@gmail.com",
+                        "token": {"access_token": "at-live", "refresh_token": "rt-live"},
+                        "quota": {"status": "EXHAUSTED", "five_hour_percent": 0, "error": "stale 429"},
+                    },
+                    {
+                        "id": "acc-forb",
+                        "email": "forb@gmail.com",
+                        "token": {"access_token": "at-forb", "refresh_token": "rt-forb"},
+                        "quota": {"status": "FORBIDDEN", "five_hour_percent": 0, "error": "403"},
+                    },
+                ],
+                "active_account_id": "acc-live",
+            }
+            mgr.save_pool()
+
+            with patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=fake_ls_body), \
+                 patch.object(AccountPoolManager, "refresh_google_token", side_effect=AssertionError("Must not call OAuth")), \
+                 patch.object(AccountPoolManager, "fetch_account_quota_data", side_effect=AssertionError("Must not call cloud API")):
+                ok, q, msg = mgr.refresh_active_account_from_local_ls("acc-live")
+
+            self.assertTrue(ok)
+            self.assertEqual(q["status"], "HEALTHY")
+            self.assertEqual(q["claude_5h_percent"], 88)
+            self.assertEqual(q["gemini_5h_percent"], 76)
+            self.assertEqual(q["five_hour_percent"], 76)
+            self.assertEqual(q["claude_weekly_percent"], 91)
+            self.assertEqual(q["gemini_weekly_percent"], 95)
+            self.assertTrue(q["gemini_weekly_available"])
+            self.assertNotIn("error", q)
+
+            # FORBIDDEN 账号绝不被本地回环误覆盖
+            with patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=fake_ls_body):
+                ok_f, _, _ = mgr.refresh_active_account_from_local_ls("acc-forb")
+            self.assertFalse(ok_f)
+
+            # 本地 LS 不可用或邮箱不匹配时返回 False，以便 monitor 降级到远端（force_inference_check=False）
+            with patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=None):
+                ok_miss, q_miss, _ = mgr.refresh_active_account_from_local_ls("acc-live")
+            self.assertFalse(ok_miss)
+            self.assertIsNone(q_miss)
+
+    def test_v386_anti_risk_auto_switch_rate_limit_anti_ping_pong_and_fresh_token_reuse(self):
+        """验证 v3.8.6(4)：switch_account 复用未临期 Token、auto_switch_on_low_quota 防乒乓降权与 30 分钟 4 次上限保护"""
+        import tempfile
+        from datetime import datetime, timezone, timedelta
+        from unittest.mock import patch
+        from core.localization import LocalizationManager
+
+        fresh_exp = (datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat()
+        stale_exp = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = AccountPoolManager(data_dir=Path(td))
+            mgr._pool_cache = {
+                "accounts": [
+                    {
+                        "id": "acc-fresh",
+                        "email": "fresh@test.com",
+                        "token": {"access_token": "at-fresh", "refresh_token": "rt-fresh", "id_token": "id-fresh", "expiry": fresh_exp},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 95, "claude_5h_percent": 95, "gemini_5h_percent": 95},
+                    },
+                    {
+                        "id": "acc-stale",
+                        "email": "stale@test.com",
+                        "token": {"access_token": "at-stale", "refresh_token": "rt-stale", "id_token": "id-stale", "expiry": stale_exp},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 90, "claude_5h_percent": 90, "gemini_5h_percent": 90},
+                    },
+                    {
+                        "id": "acc-noid",
+                        "email": "noid@test.com",
+                        "token": {"access_token": "at-noid", "refresh_token": "rt-noid", "id_token": "", "expiry": fresh_exp},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 85, "claude_5h_percent": 85, "gemini_5h_percent": 85},
+                    },
+                ],
+                "active_account_id": "acc-stale",
+            }
+            mgr.save_pool()
+
+            # 4a. 缓存 access_token + id_token 余量 >= 10 分钟且非 EXPIRED：switch_account 跳过 refresh_google_token
+            with patch.object(AccountPoolManager, "refresh_google_token", side_effect=AssertionError("Should reuse fresh token")) as _, \
+                 patch.object(LocalizationManager, "is_running", return_value=False):
+                ok_fr, _ = mgr.switch_account("acc-fresh", reload_session=False)
+            self.assertTrue(ok_fr)
+
+            # 4b. 余量不足 10 分钟或缺少 id_token：switch_account 照常调用 refresh_google_token
+            ref_calls = []
+
+            def _fake_ref(rt, client_id=None, client_secret=None):
+                ref_calls.append(rt)
+                return True, {"access_token": "at-new", "id_token": "id-new", "expires_in": 3599}, "OK"
+
+            with patch.object(AccountPoolManager, "refresh_google_token", side_effect=_fake_ref), \
+                 patch.object(LocalizationManager, "is_running", return_value=False):
+                ok_st, _ = mgr.switch_account("acc-stale", reload_session=False)
+                ok_ni, _ = mgr.switch_account("acc-noid", reload_session=False)
+            self.assertTrue(ok_st)
+            self.assertTrue(ok_ni)
+            self.assertEqual(ref_calls, ["rt-stale", "rt-noid"])
+
+            # 4c. 防乒乓降权：刚从 a1 切离到 a2，随后 a1 看似 100% 而 a2 耗尽，优先切到 a3 而非往返 ping-pong 回 a1
+            mgr._pool_cache = {
+                "accounts": [
+                    {
+                        "id": "a1",
+                        "email": "a1@test.com",
+                        "token": {"access_token": "at-1", "refresh_token": "rt-1", "id_token": "id-1", "expiry": fresh_exp},
+                        "quota": {"status": "LOW", "five_hour_percent": 5, "claude_5h_percent": 5, "gemini_5h_percent": 5, "weekly_percent": 100},
+                    },
+                    {
+                        "id": "a2",
+                        "email": "a2@test.com",
+                        "token": {"access_token": "at-2", "refresh_token": "rt-2", "id_token": "id-2", "expiry": fresh_exp},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 90, "claude_5h_percent": 90, "gemini_5h_percent": 90, "weekly_percent": 100},
+                    },
+                    {
+                        "id": "a3",
+                        "email": "a3@test.com",
+                        "token": {"access_token": "at-3", "refresh_token": "rt-3", "id_token": "id-3", "expiry": fresh_exp},
+                        "quota": {"status": "HEALTHY", "five_hour_percent": 80, "claude_5h_percent": 80, "gemini_5h_percent": 80, "weekly_percent": 100},
+                    },
+                ],
+                "active_account_id": "a1",
+            }
+            mgr.save_pool()
+            AccountPoolManager._last_auto_switch_ts = 0.0
+            AccountPoolManager._auto_switch_history_by_db.pop(str(mgr.db_path), None)
+            AccountPoolManager._recently_switched_from_by_db.pop(str(mgr.db_path), None)
+
+            with patch.object(LocalizationManager, "is_running", return_value=False), \
+                 patch.object(mgr, "read_system_credential", return_value=(False, None, "mock")):
+                ok1, acc1, _ = mgr.auto_switch_on_low_quota(threshold_pct=10.0, cooldown_sec=0)
+                self.assertTrue(ok1)
+                self.assertEqual(acc1["id"], "a2")
+
+                # 模拟 a1 回到 100%、a2 跌到 5%，应避开刚切离的 a1 而选择 a3
+                for a in mgr._pool_cache["accounts"]:
+                    if a["id"] == "a1":
+                        a["quota"].update({"status": "HEALTHY", "five_hour_percent": 100, "claude_5h_percent": 100, "gemini_5h_percent": 100})
+                    elif a["id"] == "a2":
+                        a["quota"].update({"status": "LOW", "five_hour_percent": 5, "claude_5h_percent": 5, "gemini_5h_percent": 5})
+                mgr.save_pool()
+                AccountPoolManager._last_auto_switch_ts = 0.0
+
+                ok2, acc2, _ = mgr.auto_switch_on_low_quota(threshold_pct=10.0, cooldown_sec=0)
+                self.assertTrue(ok2)
+                self.assertEqual(acc2["id"], "a3")
+
+                # 4d. 30 分钟窗口内达到 4 次自动切号上限后，第 5 次非强制自动切号被风控保护拦截，而 force=True 仍允许执行
+                import time as _t
+                now_t = _t.time()
+                AccountPoolManager._auto_switch_history_by_db[str(mgr.db_path)] = [now_t - 60, now_t - 40, now_t - 20, now_t - 10]
+                AccountPoolManager._last_auto_switch_ts = 0.0
+                for a in mgr._pool_cache["accounts"]:
+                    if a["id"] == "a3":
+                        a["quota"].update({"status": "LOW", "five_hour_percent": 5, "claude_5h_percent": 5, "gemini_5h_percent": 5})
+                mgr.save_pool()
+
+                ok_blocked, _, msg_blocked = mgr.auto_switch_on_low_quota(threshold_pct=10.0, force=False, cooldown_sec=0)
+                self.assertFalse(ok_blocked)
+                self.assertIn("防风控保护", msg_blocked)
+
+                ok_forced, acc_forced, _ = mgr.auto_switch_on_low_quota(threshold_pct=10.0, force=True, cooldown_sec=0)
+                self.assertTrue(ok_forced)
+                self.assertIsNotNone(acc_forced)
 
 
 if __name__ == "__main__":

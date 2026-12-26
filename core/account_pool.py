@@ -11,6 +11,7 @@ import sys
 import platform
 import json
 import time
+import random
 import uuid
 import base64
 import re
@@ -363,6 +364,11 @@ class AccountPoolManager:
     _pending_reload_exec_lock = threading.Lock()
     _switch_lock = threading.RLock()
     _last_auto_switch_ts: float = 0.0
+    _auto_switch_history_by_db: Dict[str, List[float]] = {}
+    _recently_switched_from_by_db: Dict[str, Dict[str, float]] = {}
+    AUTO_SWITCH_WINDOW_SEC: float = 1800.0
+    AUTO_SWITCH_MAX_PER_WINDOW: int = 4
+    RECENT_DEPARTURE_PENALTY_SEC: float = 600.0
     _pending_idle_since: float = 0.0
     PENDING_IDLE_SETTLE_SEC: float = 6.0
 
@@ -552,9 +558,9 @@ class AccountPoolManager:
         self._last_bg_refresh_ts = 0
         self.load_pool()
         if self._is_default_data_dir:
-            self._start_auto_refresher(interval_seconds=1800)
+            self._start_auto_refresher(interval_seconds=3600)
 
-    def _start_auto_refresher(self, interval_seconds: int = 1800):
+    def _start_auto_refresher(self, interval_seconds: int = 3600):
         """启动后台静默定时器，低频平滑刷新有效账号配额并在低额度时自动触发无感热切号 (单例锁保护，降低同 IP 多号风控)"""
         with AccountPoolManager._auto_refresher_lock:
             if AccountPoolManager._auto_refresher_started:
@@ -571,6 +577,7 @@ class AccountPoolManager:
                     eligible_accounts = [
                         a for a in accounts
                         if str((a.get("quota") or {}).get("status") or "").upper() not in ("FORBIDDEN", "EXPIRED")
+                        and not self._is_exhausted_in_cooldown(a, now_ts=now)
                     ]
                     need_refresh = any(
                         (now - int((a.get("quota") or {}).get("last_refreshed", 0) or 0)) >= interval_seconds
@@ -580,10 +587,10 @@ class AccountPoolManager:
                         need_refresh
                         and not self._is_refreshing_all
                         and eligible_accounts
-                        and (now - getattr(self, "_last_bg_refresh_ts", 0)) >= 300
+                        and (now - getattr(self, "_last_bg_refresh_ts", 0)) >= 600
                     ):
                         self._last_bg_refresh_ts = now
-                        self.refresh_all_quotas(interval_sec=2.0, background=True)
+                        self.refresh_all_quotas(interval_sec=2.5, background=True)
 
                     # 主动巡检当前活跃账号配额并在 <= 阈值时自动无感热切换
                     from core.config import load_config
@@ -1403,11 +1410,62 @@ class AccountPoolManager:
         else:
             quota_result["status"] = "HEALTHY"
 
+    @staticmethod
+    def _parse_reset_timestamp(raw_reset: Any) -> Optional[float]:
+        """解析 ISO8601 resetTime 为 Unix 时间戳"""
+        s = str(raw_reset or "").strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_exhausted_in_cooldown(cls, acc: Dict[str, Any], now_ts: Optional[float] = None) -> bool:
+        """判断 EXHAUSTED 账号的配额重置时间是否仍在未来（冷却期内跳过远端轮询以降低 Google 风控风险）"""
+        if not isinstance(acc, dict):
+            return False
+        q = acc.get("quota") or {}
+        if not isinstance(q, dict):
+            return False
+        if str(q.get("status") or "").upper() != "EXHAUSTED":
+            return False
+        now = time.time() if now_ts is None else float(now_ts)
+        future_resets: List[float] = []
+        has_exhausted_dim_reset = False
+        dim_pairs = (
+            (q.get("claude_5h_percent"), q.get("claude_5h_reset")),
+            (q.get("gemini_5h_percent"), q.get("gemini_5h_reset")),
+            (q.get("five_hour_percent"), q.get("five_hour_reset")),
+            (q.get("claude_weekly_percent"), q.get("claude_weekly_reset")),
+            (q.get("gemini_weekly_percent"), q.get("gemini_weekly_reset")),
+            (q.get("weekly_percent"), q.get("weekly_reset")),
+        )
+        for pct, rst in dim_pairs:
+            ts = cls._parse_reset_timestamp(rst)
+            if ts is None:
+                continue
+            if isinstance(pct, (int, float)) and not isinstance(pct, bool) and pct <= 0:
+                has_exhausted_dim_reset = True
+                if ts > now:
+                    future_resets.append(ts)
+        if not has_exhausted_dim_reset:
+            for rst in (q.get("five_hour_reset"), q.get("claude_5h_reset"), q.get("gemini_5h_reset")):
+                ts = cls._parse_reset_timestamp(rst)
+                if ts is not None and ts > now:
+                    future_resets.append(ts)
+        return bool(future_resets)
+
     @classmethod
     def _enrich_quota_with_local_ls(
         cls,
         quota_result: Dict[str, Any],
         account_email: Optional[str],
+        preserve_exhausted: bool = False,
     ) -> bool:
         """若刷新对象正是本地 language_server 当前活跃账号，通过本地 RetrieveUserQuotaSummary 补全精确的 Gemini & Claude 5h/周限"""
         if not isinstance(quota_result, dict) or not account_email:
@@ -1443,9 +1501,75 @@ class AccountPoolManager:
         if parsed["weekly_reset"]:
             quota_result["weekly_reset"] = parsed["weekly_reset"]
 
-        was_exhausted = quota_result.get("status") == "EXHAUSTED"
-        cls._recompute_quota_aggregates_and_status(quota_result, preserve_exhausted=was_exhausted)
+        cls._recompute_quota_aggregates_and_status(quota_result, preserve_exhausted=preserve_exhausted)
         return True
+
+    def refresh_active_account_from_local_ls(
+        self,
+        account_id: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """零外网开销：直接通过本地 language_server 回环同步当前活跃账号的实时配额并落盘，避免定时轮询直连 Google API"""
+        self.load_pool()
+        target_id = account_id or self.get_active_account_id()
+        if not target_id:
+            return False, None, "无活跃账号"
+        target_acc = next((dict(a) for a in self._pool_cache.get("accounts", []) if a.get("id") == target_id), None)
+        if not target_acc:
+            return False, None, "活跃账号不存在"
+        email = str(target_acc.get("email") or "").strip()
+        if not email:
+            return False, None, "活跃账号缺少邮箱"
+        prev_q = dict(target_acc.get("quota") or {})
+        prev_status = str(prev_q.get("status") or "").upper()
+        if prev_status in ("EXPIRED", "FORBIDDEN"):
+            return False, None, "异常状态账号不通过本地回环覆盖"
+
+        local_summary = self.fetch_local_ls_quota_summary(email)
+        if not local_summary:
+            return False, None, "本地 language_server 不可用或当前登录账号不一致"
+
+        parsed = self._parse_quota_summary_groups(local_summary)
+        if not (parsed["gemini_found"] or parsed["claude_found"]):
+            return False, None, "本地配额摘要为空"
+
+        quota = dict(prev_q)
+        quota.pop("error", None)
+        if parsed["gemini_5h_found"]:
+            quota["gemini_5h_percent"] = parsed["gemini_5h_percent"]
+            quota["gemini_5h_reset"] = parsed["gemini_5h_reset"]
+        if parsed["gemini_weekly_found"]:
+            quota["gemini_weekly_percent"] = parsed["gemini_weekly_percent"]
+            quota["gemini_weekly_reset"] = parsed["gemini_weekly_reset"]
+            quota["gemini_weekly_available"] = True
+        if parsed["claude_5h_found"]:
+            quota["claude_5h_percent"] = parsed["claude_5h_percent"]
+            quota["claude_5h_reset"] = parsed["claude_5h_reset"]
+        if parsed["claude_weekly_found"]:
+            quota["claude_weekly_percent"] = parsed["claude_weekly_percent"]
+            quota["claude_weekly_reset"] = parsed["claude_weekly_reset"]
+        if parsed["five_hour_reset"]:
+            quota["five_hour_reset"] = parsed["five_hour_reset"]
+        if parsed["weekly_reset"]:
+            quota["weekly_reset"] = parsed["weekly_reset"]
+        if not (parsed["claude_5h_found"] or parsed["gemini_5h_found"]) and parsed["five_hour_percent"] is not None:
+            quota["five_hour_percent"] = parsed["five_hour_percent"]
+            quota["five_hour_fraction"] = parsed["five_hour_percent"] / 100.0
+            quota["five_hour_pct"] = parsed["five_hour_percent"]
+        if not (parsed["claude_weekly_found"] or parsed["gemini_weekly_found"]) and parsed["weekly_percent"] is not None:
+            quota["weekly_percent"] = parsed["weekly_percent"]
+            quota["weekly_fraction"] = parsed["weekly_percent"] / 100.0
+            quota["weekly_pct"] = parsed["weekly_percent"]
+
+        quota["last_refreshed"] = int(time.time())
+        if quota.get("status") == "ERROR":
+            quota["status"] = "HEALTHY"
+        self._recompute_quota_aggregates_and_status(quota, preserve_exhausted=False)
+        if "five_hour_percent" in quota:
+            quota["five_hour_pct"] = quota["five_hour_percent"]
+        if "weekly_percent" in quota:
+            quota["weekly_pct"] = quota["weekly_percent"]
+        self._update_account_fields_locked(target_id, quota=quota)
+        return True, quota, f"已通过本地 language_server 零外网同步 {email} 配额"
 
     @classmethod
     def fetch_account_quota_data(
@@ -1500,22 +1624,29 @@ class AccountPoolManager:
             return err_msg or default_msg
 
         def _is_quota_or_rate_limit_error(http_code: int, resp_data: Any, raw_text: str) -> bool:
-            """防御性识别 429 / 配额耗尽 / 频率限制报错（即使误包在 HTTP 403 中也绝不误判为 FORBIDDEN 权限受限）"""
+            """防御性识别 429 / 配额耗尽 / 频率限制报错（HTTP 200 正常响应体绝不按原始正文关键字误判；403 包裹限流错误亦绝不误标 FORBIDDEN）"""
             if http_code == 429:
                 return True
-            parts = [str(raw_text or "")]
-            if isinstance(resp_data, dict):
-                err_obj = resp_data.get("error")
-                if isinstance(err_obj, dict):
-                    parts.append(str(err_obj.get("status") or ""))
-                    parts.append(str(err_obj.get("message") or ""))
-                    details = err_obj.get("details")
-                    if isinstance(details, list):
-                        for d in details:
-                            if isinstance(d, dict):
-                                parts.append(str(d.get("reason") or ""))
-                elif isinstance(err_obj, str):
-                    parts.append(err_obj)
+            if http_code == 0:
+                return False
+            err_obj = resp_data.get("error") if isinstance(resp_data, dict) else None
+            if http_code == 200 and not err_obj:
+                return False
+            parts: List[str] = []
+            if http_code != 200 and raw_text:
+                parts.append(str(raw_text))
+            if isinstance(err_obj, dict):
+                if err_obj.get("code") == 429:
+                    return True
+                parts.append(str(err_obj.get("status") or ""))
+                parts.append(str(err_obj.get("message") or ""))
+                details = err_obj.get("details")
+                if isinstance(details, list):
+                    for d in details:
+                        if isinstance(d, dict):
+                            parts.append(str(d.get("reason") or ""))
+            elif isinstance(err_obj, str):
+                parts.append(err_obj)
             hay = " ".join(parts).lower()
             return any(
                 k in hay
@@ -1527,6 +1658,35 @@ class AccountPoolManager:
                     "too many requests",
                 )
             )
+
+        def _is_forbidden_error(
+            http_code: int,
+            resp_data: Any,
+            raw_text: str,
+            extra_phrases: Tuple[str, ...] = (),
+        ) -> bool:
+            """严格识别 403 / PERMISSION_DENIED 权限受限（HTTP 200 正常响应体绝不因原始正文子串误标 FORBIDDEN）"""
+            if http_code == 0:
+                return False
+            if http_code == 403:
+                return True
+            err_obj = resp_data.get("error") if isinstance(resp_data, dict) else None
+            if http_code == 200 and not err_obj:
+                return False
+            parts: List[str] = []
+            if http_code != 200 and raw_text:
+                parts.append(str(raw_text))
+            if isinstance(err_obj, dict):
+                if err_obj.get("code") == 403:
+                    return True
+                parts.append(str(err_obj.get("status") or ""))
+                parts.append(str(err_obj.get("message") or ""))
+            elif isinstance(err_obj, str):
+                parts.append(err_obj)
+            hay = " ".join(parts).lower()
+            if "permission_denied" in hay:
+                return True
+            return any(p in hay for p in extra_phrases)
 
         def _finalize_status(
             status_code: str,
@@ -1581,14 +1741,14 @@ class AccountPoolManager:
                 quota_result["status"] = "EXHAUSTED"
                 quota_result["five_hour_fraction"] = 0.0
                 quota_result["five_hour_percent"] = 0
-            elif code == 403 or "PERMISSION_DENIED" in (assist_err or ""):
+            elif _is_forbidden_error(code, assist_data, assist_err):
                 err_txt = _extract_api_error(assist_data, assist_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
                 return _finalize_status(
                     "FORBIDDEN",
                     err_txt,
                     forbidden_info=cls.classify_forbidden_error(assist_data, assist_err or err_txt),
                 )
-            if code == 200 and isinstance(assist_data, dict):
+            elif code == 200 and isinstance(assist_data, dict):
                 paid_tier = assist_data.get("paidTier") or {}
                 current_tier = assist_data.get("currentTier") or {}
                 ineligible = assist_data.get("ineligibleTiers") or []
@@ -1690,7 +1850,7 @@ class AccountPoolManager:
             claude_5h_found = True
             gemini_found = True
             gemini_5h_found = True
-        elif code == 403 or "PERMISSION_DENIED" in (err_text or ""):
+        elif _is_forbidden_error(code, summary_data, err_text):
             s_msg = _extract_api_error(summary_data, err_text, "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限")
             return _finalize_status(
                 "FORBIDDEN",
@@ -1782,7 +1942,7 @@ class AccountPoolManager:
             for m_id in quota_result.get("models", {}):
                 quota_result["models"][m_id]["percent"] = 0
                 quota_result["models"][m_id]["remainingFraction"] = 0.0
-        elif m_code == 403 or "PERMISSION_DENIED" in (m_err or ""):
+        elif _is_forbidden_error(m_code, models_data, m_err):
             m_msg = _extract_api_error(models_data, m_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
             return _finalize_status(
                 "FORBIDDEN",
@@ -1870,7 +2030,6 @@ class AccountPoolManager:
                 json_data=probe_payload,
                 timeout=10,
             )
-            g_err_l = (g_err or "").lower()
             if g_code == 401:
                 return _finalize_status("EXPIRED", "登录授权已失效 (401)，请重新登录或更新 Token")
             elif _is_quota_or_rate_limit_error(g_code, g_data, g_err):
@@ -1879,7 +2038,12 @@ class AccountPoolManager:
                 quota_result["five_hour_percent"] = 0
                 quota_result["gemini_5h_percent"] = 0
                 quota_result.pop("forbidden_info", None)
-            elif g_code == 403 or "permission_denied" in g_err_l or "violation of terms of service" in g_err_l or "disabled in this account" in g_err_l:
+            elif _is_forbidden_error(
+                g_code,
+                g_data,
+                g_err,
+                extra_phrases=("violation of terms of service", "disabled in this account"),
+            ):
                 detail_msg = _extract_api_error(
                     g_data,
                     g_err,
@@ -2079,9 +2243,9 @@ class AccountPoolManager:
         }
 
     def _background_enrich_account(self, account_id: str):
-        """后台异步静默丰富账号详情与配额"""
+        """后台异步静默丰富账号详情与配额（不主动发送 generateContent 探针以防风控）"""
         try:
-            self.refresh_single_account_quota(account_id)
+            self.refresh_single_account_quota(account_id, force_inference_check=False)
         except Exception:
             pass
 
@@ -2565,9 +2729,18 @@ class AccountPoolManager:
             refresh_token = token_data.get("refresh_token")
             cid = token_data.get("client_id")
             csec = token_data.get("client_secret")
+            prev_status = str((target_acc.get("quota") or {}).get("status") or "").upper()
 
+            # 防风控复用：若缓存的 access_token + id_token 距过期仍有 >= 10 分钟余量且原状态非 EXPIRED，
+            # 直接复用现有凭据免打 oauth2.googleapis.com/token，降低高频切号时的 OAuth 请求特征
+            can_reuse_cached_token = bool(
+                token_data.get("access_token")
+                and token_data.get("id_token")
+                and prev_status != "EXPIRED"
+                and self._is_access_token_fresh(token_data, min_ttl_sec=600)
+            )
             # 校验并刷新 token 保证切换后处于可用状态，且包含最新 id_token 与未来 expiry
-            if refresh_token:
+            if refresh_token and not can_reuse_cached_token:
                 ref_ok, ref_data, ref_msg = self.refresh_google_token(refresh_token, client_id=cid, client_secret=csec)
                 if ref_ok and ref_data:
                     token_data["access_token"] = ref_data.get("access_token") or token_data.get("access_token")
@@ -2877,6 +3050,26 @@ class AccountPoolManager:
             accounts = self._pool_cache.get("accounts", [])
             curr_acc = next((a for a in accounts if a.get("id") == curr_id), None)
 
+            db_key = str(self.db_path)
+            sw_hist = [
+                ts for ts in AccountPoolManager._auto_switch_history_by_db.get(db_key, [])
+                if (now_ts - ts) < AccountPoolManager.AUTO_SWITCH_WINDOW_SEC
+            ]
+            AccountPoolManager._auto_switch_history_by_db[db_key] = sw_hist
+            recent_from_raw = AccountPoolManager._recently_switched_from_by_db.get(db_key, {})
+            recent_from = {
+                aid: ts for aid, ts in recent_from_raw.items()
+                if (now_ts - ts) < AccountPoolManager.RECENT_DEPARTURE_PENALTY_SEC
+            }
+            AccountPoolManager._recently_switched_from_by_db[db_key] = recent_from
+
+            if not force and len(sw_hist) >= AccountPoolManager.AUTO_SWITCH_MAX_PER_WINDOW:
+                return (
+                    False,
+                    curr_acc,
+                    f"防风控保护：近 30 分钟内已自动切号 {AccountPoolManager.AUTO_SWITCH_MAX_PER_WINDOW} 次，暂缓自动切换以保护账号安全",
+                )
+
             should_switch = force
             curr_desc = ""
             if curr_acc:
@@ -2910,6 +3103,12 @@ class AccountPoolManager:
             if not ranked_candidates:
                 return False, curr_acc, "账号池中暂无可用的健康备用账号 (全部账号额度偏低或凭据失效)"
 
+            # 防乒乓降权：将最近 10 分钟内刚切离的账号排在其余健康备用号之后，避免两号间高频往返触发风控
+            if recent_from:
+                ranked_candidates.sort(
+                    key=lambda a: 1 if a.get("id") in recent_from else 0
+                )
+
             # 依次尝试得分最高的健康候选账号；跳过 5h 额度低于阈值的候选，继续检查后续可用账号
             last_fail_msg = ""
             eligible_found = False
@@ -2927,7 +3126,12 @@ class AccountPoolManager:
                 )
                 ok, msg = self.switch_account(target_id, force_reload=eff_interrupt, toast_message=auto_tip)
                 if ok:
-                    AccountPoolManager._last_auto_switch_ts = time.time()
+                    done_ts = time.time()
+                    AccountPoolManager._last_auto_switch_ts = done_ts
+                    if not force:
+                        AccountPoolManager._auto_switch_history_by_db.setdefault(db_key, []).append(done_ts)
+                    if curr_id:
+                        AccountPoolManager._recently_switched_from_by_db.setdefault(db_key, {})[curr_id] = done_ts
                     b_pct = self.get_account_quota_pct(best_acc)
                     b_pct_str = f"约 {b_pct:.0f}%"
                     if self.has_pending_reload():
@@ -3011,13 +3215,10 @@ class AccountPoolManager:
         if not access_token:
             return False, None, "缺少有效 Token"
 
-        # 决定是否执行轻量推理探活：手动刷新 / 之前网络出错 / 超过 6 小时未探活时才执行，避免后台高频打 generateContent 引发同 IP 风控
+        # 防风控策略：仅在显式手动刷新/刷新全部/重检异常 (force_inference_check=True) 时才执行轻量推理探活，
+        # 严禁任何后台定时轮询自动向多个账号发送合成 generateContent("1") 探针触发 Google 同 IP 反滥用风控
         prev_verified_at = int(prev_q.get("inference_verified_at") or 0)
-        need_inference = bool(
-            force_inference_check
-            or prev_status == "ERROR"
-            or (prev_status not in ("FORBIDDEN", "EXPIRED") and (int(time.time()) - prev_verified_at) >= 21600)
-        )
+        need_inference = bool(force_inference_check)
 
         # 重新获取配额（默认 check_inference=True，保持单参调用兼容）
         if need_inference:
@@ -3068,7 +3269,9 @@ class AccountPoolManager:
                 st = str(q.get("status") or "").upper()
                 if st in ("FORBIDDEN", "EXPIRED"):
                     continue
-                if (now - int(q.get("last_refreshed", 0) or 0)) < 1500:
+                if self._is_exhausted_in_cooldown(a, now_ts=now):
+                    continue
+                if (now - int(q.get("last_refreshed", 0) or 0)) < 3000:
                     continue
             account_ids.append(aid)
         if not account_ids:
@@ -3078,9 +3281,10 @@ class AccountPoolManager:
         success_count = 0
         try:
             for i, acc_id in enumerate(account_ids):
-                # 分段平滑刷新，错开请求峰值，彻底防止触发 Google 频率限制与风控
+                # 分段平滑刷新（后台模式加入随机抖动），错开请求峰值与固定节奏特征，降低触发 Google 风控概率
                 if i > 0 and interval_sec > 0:
-                    time.sleep(interval_sec)
+                    sleep_sec = random.uniform(interval_sec, interval_sec * 1.8) if background else interval_sec
+                    time.sleep(sleep_sec)
 
                 try:
                     ok, quota, _ = self.refresh_single_account_quota(acc_id, force_inference_check=(not background))
