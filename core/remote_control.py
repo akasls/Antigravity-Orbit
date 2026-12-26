@@ -245,6 +245,18 @@ def _normalize_custom_public_url(raw: str) -> str:
 class CloudflareTunnelManager:
     DOWNLOAD_URL_WIN = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
     URL_REGEX = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    RATE_LIMIT_MESSAGE = "Cloudflare 临时隧道接口触发 429 频控限流，已自动退避等待恢复，建议配置固定自定义公网域名避免限流"
+
+    @staticmethod
+    def _is_rate_limit_log(text: str) -> bool:
+        low = str(text or "").lower()
+        return (
+            "status 429" in low
+            or "429 too many requests" in low
+            or "too many requests" in low
+            or "http 429" in low
+            or ("rate limit" in low and "429" in low)
+        )
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -423,7 +435,15 @@ class CloudflareTunnelManager:
         self._terminate_processes()
         log_file = self.get_log_file()
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [str(bin_path), "tunnel", "--url", f"http://127.0.0.1:{int(port)}", "--no-autoupdate"]
+        cmd = [
+            str(bin_path),
+            "tunnel",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{int(port)}",
+            "--no-autoupdate",
+        ]
         log_fp = open(log_file, "wb")
         kwargs: Dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
@@ -490,21 +510,36 @@ class CloudflareTunnelManager:
             except Exception:
                 pass
             if proc.poll() is not None:
+                raw_log = ""
                 err_tail = ""
                 try:
-                    lines = [ln.strip() for ln in log_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    raw_log = log_file.read_text(encoding="utf-8", errors="ignore")
+                    lines = [ln.strip() for ln in raw_log.splitlines() if ln.strip()]
                     if lines:
                         err_tail = lines[-1][-180:]
                 except Exception:
                     pass
+                if self._is_rate_limit_log(raw_log):
+                    with self._lock:
+                        self._last_error = self.RATE_LIMIT_MESSAGE
+                    return {"success": False, "rate_limited": True, "message": self.RATE_LIMIT_MESSAGE}
                 with self._lock:
                     self._last_error = err_tail or f"cloudflared 提前退出 (code={proc.returncode})"
                 return {"success": False, "message": self._last_error}
             time.sleep(0.35)
 
+        raw_timeout_log = ""
+        try:
+            raw_timeout_log = log_file.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            pass
         # 超时后主动终止残留的 cloudflared 子进程，避免产生孤儿进程占用内存与端口
         if proc.poll() is None:
             self._terminate_processes()
+        if self._is_rate_limit_log(raw_timeout_log):
+            with self._lock:
+                self._last_error = self.RATE_LIMIT_MESSAGE
+            return {"success": False, "rate_limited": True, "message": self.RATE_LIMIT_MESSAGE}
         return {
             "success": False,
             "message": self._last_error or "等待 Cloudflare 分配公网域名超时，请检查网络连接",
@@ -2519,10 +2554,11 @@ class RemoteController:
                 "cascadeId": cid,
                 "items": [{"text": msg}],
             }
-            if model and str(model).strip() and str(model).strip() not in ("pro", "flash", "flash_lite"):
+            req_moa = cls._resolve_model_or_alias(model)
+            if req_moa:
                 rpc_payload["cascadeConfig"] = {
                     "plannerConfig": {
-                        "requestedModel": {"model": str(model).strip()}
+                        "requestedModel": req_moa
                     }
                 }
 
@@ -3009,8 +3045,38 @@ class RemoteController:
         return {"success": False, "message": err}
 
     @classmethod
+    def _resolve_model_or_alias(cls, model: str) -> Optional[Dict[str, str]]:
+        """将前端传入的模型标识（MODEL_PLACEHOLDER_* / MODEL_ALIAS_* / modelId / label）解析为 language_server 要求的精确 ModelOrAlias 对象"""
+        val = str(model or "").strip()
+        if not val or val.lower() in ("pro", "flash", "flash_lite", "inherit"):
+            return None
+        val_low = val.lower()
+        try:
+            info = cls._get_cached_ls_info()
+            us = (info or {}).get("user_status") or {}
+            cm = us.get("cascadeModelConfigData") or {}
+            for c in cm.get("clientModelConfigs") or []:
+                if not isinstance(c, dict):
+                    continue
+                moa = c.get("modelOrAlias") or {}
+                m_enum = str(moa.get("model") or "").strip()
+                m_alias = str(moa.get("alias") or "").strip()
+                m_uid = str(c.get("modelId") or "").strip()
+                m_lbl = str(c.get("label") or "").strip()
+                if val in (m_enum, m_alias) or val_low in (m_uid.lower(), m_lbl.lower()):
+                    if m_enum:
+                        return {"model": m_enum}
+                    if m_alias:
+                        return {"alias": m_alias}
+        except Exception:
+            pass
+        if val.startswith("MODEL_ALIAS_"):
+            return {"alias": val}
+        return {"model": val}
+
+    @classmethod
     def list_models(cls) -> Dict[str, Any]:
-        """读取当前账号在 Antigravity language_server 中真实的模型列表与默认选中模型（与客户端 1:1 对齐）"""
+        """读取当前账号在 Antigravity language_server 中真实的模型列表与默认选中模型（与客户端 1:1 对齐，含 Orchestrator 编排模型）"""
         models: List[Dict[str, Any]] = []
         default_model_id = ""
         seen = set()
@@ -3023,12 +3089,29 @@ class RemoteController:
             default_model_id = str(def_moa.get("model") or def_moa.get("alias") or "").strip()
 
             cfgs = cm.get("clientModelConfigs") or []
-            for c in cfgs:
-                if not isinstance(c, dict):
+            sort_order: List[str] = []
+            for sort_key in ("clientModelSorts", "agentModelSorts"):
+                for sort_block in cm.get(sort_key) or []:
+                    if not isinstance(sort_block, dict):
+                        continue
+                    for grp in sort_block.get("groups") or []:
+                        if isinstance(grp, dict):
+                            for lbl_item in grp.get("modelLabels") or []:
+                                lbl_s = str(lbl_item or "").strip()
+                                if lbl_s and lbl_s not in sort_order:
+                                    sort_order.append(lbl_s)
+            order_rank = {lbl_s: idx for idx, lbl_s in enumerate(sort_order)}
+
+            raw_items: List[Tuple[int, int, Dict[str, Any]]] = []
+            for idx, c in enumerate(cfgs):
+                if not isinstance(c, dict) or c.get("disabled") is True:
                     continue
                 label = str(c.get("label") or "").strip()
                 moa = c.get("modelOrAlias") or {}
-                mid = str(moa.get("model") or moa.get("alias") or "").strip()
+                m_enum = str(moa.get("model") or "").strip()
+                m_alias = str(moa.get("alias") or "").strip()
+                m_uid = str(c.get("modelId") or "").strip()
+                mid = m_enum or m_alias or m_uid
                 if not label or not mid or mid in seen:
                     continue
                 seen.add(mid)
@@ -3039,12 +3122,21 @@ class RemoteController:
                         rem_pct = max(0, min(100, int(round(float(q_info["remainingFraction"]) * 100))))
                     except Exception:
                         pass
-                models.append({
+                is_orch = ("orchestrator" in label.lower()) or ("orchestrator" in m_uid.lower()) or ("编排" in label)
+                item = {
                     "id": mid,
                     "label": label,
                     "remaining_pct": rem_pct,
                     "tag": str(c.get("tagTitle") or ""),
-                })
+                    "model_id": m_uid,
+                    "alias": m_alias,
+                    "is_alias": bool(not m_enum and m_alias),
+                    "is_orchestrator": is_orch,
+                }
+                rank = order_rank.get(label, len(sort_order) + idx)
+                raw_items.append((rank, idx, item))
+            raw_items.sort(key=lambda x: (x[0], x[1]))
+            models = [x[2] for x in raw_items]
         except Exception:
             pass
 
@@ -3139,23 +3231,39 @@ class RemoteController:
                 att_block = "[附件文件]\n" + "\n".join(att_lines)
                 msg = f"{msg}\n\n{att_block}" if msg else att_block
 
+        model_str = str(model or "").strip()
+        is_specific_model = bool(model_str and model_str.lower() not in ("pro", "flash", "flash_lite", "inherit"))
+
         payload: Dict[str, Any] = {}
         if title and str(title).strip():
             payload["title"] = str(title).strip()
         if project_id and str(project_id).strip():
             payload["projectId"] = str(project_id).strip()
-        if model and str(model).strip():
-            payload["model"] = str(model).strip()
+        if model_str:
+            payload["model"] = model_str
         if msg:
             payload["prompt"] = [{"text": msg}]
 
         resp = cls._call_ls_conversation_service("CreateConversation", payload)
+        used_fallback_send = False
+        # 若 CreateConversation 拒绝特定 MODEL_PLACEHOLDER_* / Orchestrator 模型名，则先建空会话再经 SendUserCascadeMessage 携带精确 requestedModel 发送
+        if not (isinstance(resp, dict) and isinstance(resp.get("conversation"), dict)) and is_specific_model:
+            fallback_payload: Dict[str, Any] = {}
+            if title and str(title).strip():
+                fallback_payload["title"] = str(title).strip()
+            if project_id and str(project_id).strip():
+                fallback_payload["projectId"] = str(project_id).strip()
+            resp = cls._call_ls_conversation_service("CreateConversation", fallback_payload)
+            used_fallback_send = bool(isinstance(resp, dict) and isinstance(resp.get("conversation"), dict) and msg)
+
         if isinstance(resp, dict) and isinstance(resp.get("conversation"), dict):
             conv = resp["conversation"]
             cid = str(conv.get("id") or "")
             ann = conv.get("annotations") or {}
             st = conv.get("state") or {}
             c_title = (ann.get("title") or st.get("summary") or msg[:28] or "新对话").strip()
+            if used_fallback_send and cid and msg:
+                cls.send_message(msg, conv_id=cid, conv_title=c_title, model=model_str)
             return {
                 "success": True,
                 "conversation_id": cid,
@@ -3166,33 +3274,70 @@ class RemoteController:
 
     @classmethod
     def switch_model_via_cdp(cls, model_label: str) -> Dict[str, Any]:
-        """尝试通过 CDP 同步切换 Antigravity 当前窗口的模型选择器（无 CDP 时仍作为新对话默认模型生效）"""
+        """尝试通过 CDP 同步切换 Antigravity 当前窗口的模型选择器（无 CDP 时仍作为发送与新对话默认模型生效）"""
         lbl = str(model_label or "").strip()
         if not lbl:
             return {"success": False, "message": "未指定模型"}
         ws_url = cls._get_cdp_page_ws()
         if not ws_url:
-            return {"success": True, "synced_cdp": False, "message": f"已选定模型：{lbl}（新建对话时生效）"}
+            return {"success": True, "synced_cdp": False, "message": f"已选定模型：{lbl}（发送与新建对话时生效）"}
 
         from core.localization import LocalizationManager
         js = f"""
         (async () => {{
-            const target = {json.dumps(lbl.lower(), ensure_ascii=False)};
+            const rawTarget = {json.dumps(lbl.lower(), ensure_ascii=False)};
+            const norm = (s) => String(s || '').toLowerCase()
+                .replace(/[()（）\\[\\]【】_\\-·•:,]+/g, ' ')
+                .replace(/\\s+/g, ' ')
+                .trim();
+            const targetNorm = norm(rawTarget);
+            const targetTokens = targetNorm.split(' ').filter(Boolean);
             const isVis = (el) => {{
                 if (!el) return false;
                 const r = el.getBoundingClientRect();
-                return r.width > 16 && r.height > 12;
+                const st = window.getComputedStyle(el);
+                return r.width > 16 && r.height > 12 && st.visibility !== 'hidden' && st.display !== 'none';
             }};
             const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVis);
-            const trigger = btns.find(b => {{
-                const t = (b.innerText || '').toLowerCase();
-                return t.includes('gemini') || t.includes('claude') || t.includes('gpt') || t.includes('flash') || t.includes('pro');
-            }});
+            const kwRe = /orchestrator|编排|gemini|claude|gpt|flash|pro|neon|carbon|helium|hydrogen|opus|sonnet/i;
+            let trigger = document.querySelector('[data-testid="model-selector-trigger"]');
+            if (!isVis(trigger)) trigger = null;
+            if (!trigger) {{
+                trigger = btns.find(b => {{
+                    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    return b.hasAttribute('data-model-selected') || aria.includes('select model') || aria.includes('选择模型');
+                }}) || null;
+            }}
+            if (!trigger) {{
+                trigger = btns.find(b => kwRe.test(b.innerText || '') || kwRe.test(b.getAttribute('data-model-label') || '')) || null;
+            }}
             if (!trigger) return {{ ok: false }};
             trigger.click();
-            await new Promise(r => setTimeout(r, 220));
-            const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li')).filter(isVis);
-            const pick = opts.find(o => (o.innerText || '').toLowerCase().includes(target));
+            await new Promise(r => setTimeout(r, 260));
+            const opts = Array.from(
+                document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-testid*="model-option"], button, li')
+            ).filter(o => isVis(o) && o !== trigger && !o.contains(trigger));
+            const getOptText = (o) => ((o.getAttribute('data-model-label') || '') + ' ' + (o.innerText || '')).trim();
+            const tokenMatches = (normTxt, tok) => {{
+                if (normTxt.includes(tok)) return true;
+                if (tok === 'orchestrator' && normTxt.includes('编排')) return true;
+                if (tok === '编排' && normTxt.includes('orchestrator')) return true;
+                return false;
+            }};
+            const pickBest = (list) => list.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0] || null;
+            let pick = pickBest(opts.filter(o => norm(o.getAttribute('data-model-label') || o.innerText) === targetNorm));
+            if (!pick) {{
+                pick = pickBest(opts.filter(o => {{
+                    const txt = getOptText(o).toLowerCase();
+                    return txt.includes(rawTarget) || norm(txt).includes(targetNorm);
+                }}));
+            }}
+            if (!pick && targetTokens.length > 0) {{
+                pick = pickBest(opts.filter(o => {{
+                    const nt = norm(getOptText(o));
+                    return nt && nt.length <= 160 && targetTokens.every(tok => tokenMatches(nt, tok));
+                }}));
+            }}
             if (pick) {{ pick.click(); return {{ ok: true }}; }}
             document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
             return {{ ok: false }};

@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Version-v3.8.4-10B981?style=for-the-badge" alt="Version v3.8.4" />
+  <img src="https://img.shields.io/badge/Version-v3.8.5-10B981?style=for-the-badge" alt="Version v3.8.5" />
   <img src="https://img.shields.io/badge/Antigravity-2.36.0%20~%202.42.0+-FF6F00?style=for-the-badge" alt="Antigravity 2.36.0 ~ 2.42.0+" />
   <img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="License MIT" />
 </p>
@@ -201,6 +201,20 @@ python main.py clean                  # 清理 Chromium 死缓存与临时日志
 ---
 
 ## 更新日志 (Changelog)
+
+### v3.8.5 (2026-12-26) — 额度误报与 Gemini 周限修复、隧道 429 退避、远程 Orchestrator 与全仓审计加固
+- 🛡️ **修复额度耗尽误判 403 权限异常与 Gemini 周限精准读取**：
+  - `AccountPoolManager.fetch_account_quota_data()` 在账号已耗尽（`EXHAUSTED` 或 5h 额度 `<= 0%`）时自动跳过 `v1internal:generateContent` 探测，并在所有探测阶段前置 `_is_quota_or_rate_limit_error()`，将 429 与包裹在 403 内的限流/配额耗尽统一归类为 `EXHAUSTED`；移除 `loadCodeAssist` 中过度宽泛的 `DISABLED` 硬阻断，避免付费有效账号因无关套餐 `ineligibleTiers` 被误标 `FORBIDDEN`；将 `EXHAUSTED` 严格收敛为 `<= 0%`（`1%–39%` 归类为 `LOW`）；
+  - 新增本地 `language_server` `RetrieveUserQuotaSummary` 同步通道，为当前活跃账号精准获取 Gemini 与 Claude 双 5h/周限额度；非活跃账号无云端 Gemini 周限时不再混用 Claude 周限/重置时间，前端显示 `--` 与提示并在健康度评分中排除空值，同时将 `EXHAUSTED` 移出「异常账号」筛选。
+- 🌐 **Cloudflare 临时隧道 429 频控退避与 HTTP/2 加固**：
+  - `CloudflareTunnelManager.start()` 启用 `--protocol http2` 规避 QUIC 劣化，精准检测 `status 429` / `Too Many Requests` 频控日志；
+  - `AntigravityMonitor._ensure_remote_tunnel_alive()` 新增指数退避（429 限流 `120 → 240 → 480 → 900s`，普通失败 `60 → 120 → 300 → 600s`）与去重日志，彻底消除重试风暴。
+- 📱 **远程 Web 端 Orchestrator 编排模型选择与账号状态优先级修复**：
+  - `RemoteController.list_models()`、`send_message()`、`create_conversation()` 与 CDP 切换全面支持 `Orchestrator (Neon)` / `Orchestrator (Carbon)`、排序配置、别名解析及 2.42+ `data-testid="model-selector-trigger"` 控件；
+  - 修复远程账号选择器状态优先级（`受限` / `已失效` / `耗尽` / `异常` / `紧张` / `可用`），并升级 Service Worker 缓存至 `orbit-remote-v9`。
+- 📊 **用量统计活跃时长去膨胀与全仓审计修复**：
+  - `AntigravityMonitor` 新增 `_sum_active_duration()`（相邻事件间隔超过 `900s` 不计入耗时）同时覆盖会话用量与单轮通知耗时，并升级磁盘缓存版本至 v2 自动失效旧膨胀缓存；额度恢复巡检豁免 `EXHAUSTED` 账号误跳过；
+  - 修复 `notifiers/telegram.py` 单例复用 / `ERROR` 文案 / 定向 `/switch` 预约反馈、`core/api_bridge.py` 守护进程无窗独立进程组与工作目录、`core/utils.py` 严格 `Host` 白名单校验（拦截 `localhost.evil.com`、支持 `[::1]`）及 `runtime_template.js` 动态读取 `lock_port`。
 
 ### v3.8.4 (2026-12-20) — Antigravity 2.42.0+ 真·全场景零中断实时热切号突破
 - 🔥 **彻底突破 Antigravity 2.42.0+ `cancelAuthSessionWork` 切号取消任务的底层限制**：

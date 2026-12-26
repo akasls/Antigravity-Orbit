@@ -1677,7 +1677,7 @@ class LocalizationManager:
         except Exception:
             return False
 
-    ORBIT_RUNTIME_VERSION = "3.8.4"
+    ORBIT_RUNTIME_VERSION = "3.8.5"
 
     _auto_heal_lock = threading.Lock()
 

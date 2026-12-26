@@ -211,7 +211,7 @@ class TelegramCommandPoller:
 
     def _format_status(self) -> str:
         from core.localization import LocalizationManager
-        from core.account_pool import AccountPoolManager
+        from core.account_pool import get_shared_account_pool_manager
 
         ag_running = False
         try:
@@ -221,7 +221,7 @@ class TelegramCommandPoller:
 
         running_tasks = self._get_running_tasks_count()
 
-        mgr = AccountPoolManager()
+        mgr = get_shared_account_pool_manager()
         summary = mgr.get_accounts_summary()
         accounts = summary.get("accounts", [])
         active = next((a for a in accounts if a.get("is_active")), None)
@@ -254,6 +254,7 @@ class TelegramCommandPoller:
                 "FORBIDDEN": "受限 (403)",
                 "RESTRICTED": "受限 (403)",
                 "EXPIRED": "已失效",
+                "ERROR": "异常",
             }
             raw_active_st = _acc_status(active)
             fi_act = active.get("forbidden_info") or q.get("forbidden_info") or {}
@@ -275,9 +276,9 @@ class TelegramCommandPoller:
         return "\n".join(lines)
 
     def _format_accounts(self) -> str:
-        from core.account_pool import AccountPoolManager
+        from core.account_pool import get_shared_account_pool_manager
 
-        mgr = AccountPoolManager()
+        mgr = get_shared_account_pool_manager()
         summary = mgr.get_accounts_summary()
         accounts = summary.get("accounts", [])
         if not accounts:
@@ -292,6 +293,7 @@ class TelegramCommandPoller:
             "FORBIDDEN": "受限",
             "RESTRICTED": "受限",
             "EXPIRED": "失效",
+            "ERROR": "异常",
         }
         lines = [f"【账号池列表（共 {len(accounts)} 个）】"]
         for idx, acc in enumerate(accounts[:25], 1):
@@ -391,6 +393,8 @@ class TelegramCommandPoller:
             return f"【无需切换】当前活跃账号已是：{email}"
         ok, desc = mgr.switch_account(matched["id"])
         if ok:
+            if mgr.has_pending_reload():
+                return f"【已预约切号】目标账号：{email}\n{desc}\n（发送 /switch force 立即强切，/switch cancel 取消）"
             return f"【切号成功】已切换至：{email}\n{desc}"
         return f"【切号失败】{desc}"
 

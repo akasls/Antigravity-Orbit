@@ -1302,7 +1302,7 @@ console.log('ALL_OK');
     def test_clean_sidebar_and_menu_config_and_version(self):
         """测试客户端版本号与极简侧栏顶栏配置项定义"""
         from core.config import APP_VERSION, DEFAULT_CONFIG
-        self.assertEqual(APP_VERSION, "3.8.4")
+        self.assertEqual(APP_VERSION, "3.8.5")
         self.assertIn("clean_sidebar_and_menu", DEFAULT_CONFIG["customization"])
         self.assertFalse(DEFAULT_CONFIG["customization"].get("orbit_auto_update"))
         self.assertTrue(DEFAULT_CONFIG["customization"].get("disable_auto_update"))
@@ -4131,7 +4131,7 @@ console.log('NODE_PROXY_PATCH_OK');
         sw_txt = (root / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
         css_txt = (root / "core" / "web" / "remote" / "app.css").read_text(encoding="utf-8")
         js_txt = (root / "core" / "web" / "remote" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v8", sw_txt)
+        self.assertIn("orbit-remote-v9", sw_txt)
         self.assertIn("cache.put", sw_txt)
         self.assertIn("top: 58px;", css_txt)
         self.assertIn("openArtifactsModal", js_txt)
@@ -5343,9 +5343,9 @@ process.stdout.write(JSON.stringify({
         self.assertIn("if (!/[A-Za-z]/.test(raw)) return null;", rt_js)
         self.assertIn("if (norm.length < 15) return null;", rt_js)
 
-        # 2. PWA Service Worker 缓存版本为 orbit-remote-v7
+        # 2. PWA Service Worker 缓存版本为 orbit-remote-v9
         sw_txt = (root_dir / "core" / "web" / "remote" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("orbit-remote-v8", sw_txt)
+        self.assertIn("orbit-remote-v9", sw_txt)
 
         # 3. Logger 超过 2MB 自动按行边界截断保留最新 512KB
         with tempfile.TemporaryDirectory() as td:
@@ -5653,8 +5653,8 @@ process.stdout.write(JSON.stringify({
         self.assertIn("document.documentElement.style.backgroundColor", js_txt)
         self.assertIn("document.body.style.backgroundColor", js_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", html_txt)
-        self.assertIn("/remote/app.js?v=3.7.6.3", html_txt)
-        self.assertIn("orbit-remote-v8", sw_txt)
+        self.assertIn("/remote/app.js?v=3.8.5", html_txt)
+        self.assertIn("orbit-remote-v9", sw_txt)
         self.assertIn("/remote/app.css?v=3.7.6.3", sw_txt)
 
     def test_remote_project_pid_fallback_and_account_alert_anti_risk(self):
@@ -6125,7 +6125,7 @@ console.log('MD_OK');
         # 7. 安装器 AppId 单右括号与版本号对齐；桌面端移除未实现的 ja/ko；GUI 窗口查找排除资源管理器
         iss_txt = (root / "scripts" / "installer.iss").read_text(encoding="utf-8")
         self.assertIn('AppId={{C8F8A77E-6564-42DF-A62E-0C4D9A0BC7E1}\n', iss_txt.replace("\r\n", "\n"))
-        self.assertIn('#define MyAppVersion "3.8.4"', iss_txt)
+        self.assertIn('#define MyAppVersion "3.8.5"', iss_txt)
         web_html = (root / "core" / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('value="ja"', web_html)
         self.assertNotIn('value="ko"', web_html)
@@ -6776,11 +6776,11 @@ console.log('MD_OK');
             (res_dir / "app.asar").write_bytes(b"old-asar")
             (res_dir / "app.asar.new").write_bytes(b"new-asar")
             meta_p = res_dir / ".localization_info.json"
-            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.4"}), encoding="utf-8")
+            meta_p.write_text(json.dumps({"runtime_version": "3.7.9", "staged_runtime_version": "3.8.5"}), encoding="utf-8")
             c_ok, _ = LocalizationManager.commit_staged_asar(td)
             self.assertTrue(c_ok)
             promoted = json.loads(meta_p.read_text(encoding="utf-8"))
-            self.assertEqual(promoted.get("runtime_version"), "3.8.4")
+            self.assertEqual(promoted.get("runtime_version"), "3.8.5")
             self.assertNotIn("staged_runtime_version", promoted)
 
             with patch.object(LocalizationManager, "get_status", return_value={"installed": True, "asar_patched": True, "is_localized": True, "resources_dir": str(res_dir)}), \
@@ -7147,6 +7147,590 @@ console.log('MD_OK');
                 ok_fail, msg_fail = mgr.switch_account("acc-1", reload_session=True, force_reload=False)
                 self.assertFalse(ok_fail)
                 self.assertIn("CredWrite denied", msg_fail)
+
+    def test_v385_quota_exhausted_no_probe_no_forbidden_and_paid_tier_ineligible(self):
+        """验证 v3.8.5(1)：耗尽账号绝不触发 generateContent 探活或误标 FORBIDDEN；429/配额错误永不误标 FORBIDDEN；有效 paidTier + 无关 ineligibleTiers 保持 HEALTHY"""
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        # 1a. 5h 额度为 0% 时，Step 4 generateContent 必须被跳过且状态为 EXHAUSTED（无 forbidden_info）
+        called_urls = []
+
+        def _mock_req_exhausted(method, url, headers=None, json_data=None, timeout=10, use_proxy=True):
+            called_urls.append(url)
+            if "loadCodeAssist" in url:
+                return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}, "cloudaicompanionProject": "proj-1"}, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {
+                    "groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "5h", "window": "5h", "remainingFraction": 0.0, "resetTime": "2026-12-27T00:00:00Z"},
+                            {"bucketId": "weekly", "window": "weekly", "remainingFraction": 0.5, "resetTime": "2027-01-01T00:00:00Z"},
+                        ],
+                    }]
+                }, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {"gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 0.8}}}}, ""
+            if "generateContent" in url:
+                return 403, {"error": {"message": "should never be called"}}, "should never be called"
+            return 200, {}, ""
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_req_exhausted):
+            q = AccountPoolManager.fetch_account_quota_data("tok-ex", check_inference=True)
+        self.assertEqual(q["status"], "EXHAUSTED")
+        self.assertNotIn("forbidden_info", q)
+        self.assertFalse(any("generateContent" in u for u in called_urls), f"generateContent must be skipped when exhausted: {called_urls}")
+
+        # 1b. generateContent 返回 HTTP 429 或 HTTP 403 包裹 RESOURCE_EXHAUSTED / quota 错误 -> 归类为 EXHAUSTED 而非 FORBIDDEN
+        for probe_code, probe_data, probe_err in [
+            (429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "Too many requests"}}, "RESOURCE_EXHAUSTED"),
+            (403, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for quota metric"}}, "Quota exceeded"),
+            (403, {"error": {"message": "Rate limit reached, please retry later"}}, "rate limit"),
+        ]:
+            def _mock_req_probe(method, url, headers=None, json_data=None, timeout=10, use_proxy=True,
+                                _c=probe_code, _d=probe_data, _e=probe_err):
+                if "loadCodeAssist" in url:
+                    return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}, "cloudaicompanionProject": "proj-1"}, ""
+                if "retrieveUserQuotaSummary" in url:
+                    return 200, {
+                        "groups": [{
+                            "displayName": "Claude and GPT models",
+                            "buckets": [
+                                {"bucketId": "5h", "window": "5h", "remainingFraction": 0.8},
+                                {"bucketId": "weekly", "window": "weekly", "remainingFraction": 0.9},
+                            ],
+                        }]
+                    }, ""
+                if "fetchAvailableModels" in url:
+                    return 200, {"models": {"gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 0.8}}}}, ""
+                if "generateContent" in url:
+                    return _c, _d, _e
+                return 200, {}, ""
+
+            with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_req_probe):
+                qp = AccountPoolManager.fetch_account_quota_data("tok-429", check_inference=True)
+            self.assertEqual(qp["status"], "EXHAUSTED")
+            self.assertNotIn("forbidden_info", qp)
+
+        # 1c. loadCodeAssist 返回有效 paidTier + 其他未购套餐的 DISABLED ineligibleTiers -> 保持 HEALTHY（不误标 FORBIDDEN）
+        def _mock_req_paid_ineligible(method, url, headers=None, json_data=None, timeout=10, use_proxy=True):
+            if "loadCodeAssist" in url:
+                return 200, {
+                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                    "ineligibleTiers": [{"tier": "g1-ultra-tier", "reasonCode": "DISABLED", "reasonMessage": "Ultra tier not enabled"}],
+                    "cloudaicompanionProject": "proj-ok",
+                }, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {
+                    "groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "5h", "window": "5h", "remainingFraction": 0.75},
+                            {"bucketId": "weekly", "window": "weekly", "remainingFraction": 0.85},
+                        ],
+                    }]
+                }, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {"gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 0.9}}}}, ""
+            if "generateContent" in url:
+                return 200, {"candidates": []}, ""
+            return 200, {}, ""
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_req_paid_ineligible):
+            q_ok = AccountPoolManager.fetch_account_quota_data("tok-pro", check_inference=True)
+        self.assertEqual(q_ok["status"], "HEALTHY")
+        self.assertNotIn("forbidden_info", q_ok)
+
+        # 1d. 真正的全局账号级拦截（VALIDATION_REQUIRED + validationUrl）仍精确拦截为 FORBIDDEN
+        def _mock_req_validation(method, url, headers=None, json_data=None, timeout=10, use_proxy=True):
+            if "loadCodeAssist" in url:
+                return 200, {
+                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                    "ineligibleTiers": [{
+                        "reasonCode": "VALIDATION_REQUIRED",
+                        "validationErrorMessage": "Account verification required",
+                        "validationUrl": "https://accounts.google.com/verify",
+                    }],
+                }, ""
+            return 200, {}, ""
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_req_validation):
+            q_val = AccountPoolManager.fetch_account_quota_data("tok-val", check_inference=True)
+        self.assertEqual(q_val["status"], "FORBIDDEN")
+        self.assertEqual((q_val.get("forbidden_info") or {}).get("reason_type"), "VALIDATION_REQUIRED")
+
+        # 1e. 1%~39% 保持 LOW（非 EXHAUSTED），<=0% 才是 EXHAUSTED
+        def _mock_req_low(method, url, headers=None, json_data=None, timeout=10, use_proxy=True):
+            if "loadCodeAssist" in url:
+                return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {
+                    "groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "5h", "window": "5h", "remainingFraction": 0.10},
+                            {"bucketId": "weekly", "window": "weekly", "remainingFraction": 0.50},
+                        ],
+                    }]
+                }, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {"gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 0.80}}}}, ""
+            if "generateContent" in url:
+                return 200, {}, ""
+            return 200, {}, ""
+
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_req_low):
+            q_low = AccountPoolManager.fetch_account_quota_data("tok-low", check_inference=True)
+        self.assertEqual(q_low["status"], "LOW")
+
+    def test_v385_gemini_weekly_local_ls_sync_and_non_active_none(self):
+        """验证 v3.8.5(2)：活跃账号通过本地 LS 同步精确 Gemini 周限；非活跃账号绝不拿 Claude 周限冒充 Gemini 周限且前端渲染 -- 与提示"""
+        import json
+        import subprocess
+        from unittest.mock import patch
+        from core.account_pool import AccountPoolManager
+
+        def _mock_cloud_claude_only(method, url, headers=None, json_data=None, timeout=10, use_proxy=True):
+            if "loadCodeAssist" in url:
+                return 200, {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}, ""
+            if "retrieveUserQuotaSummary" in url:
+                return 200, {
+                    "groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "claude-5h", "window": "5h", "remainingFraction": 0.53, "resetTime": "2026-12-27T01:00:00Z"},
+                            {"bucketId": "claude-weekly", "window": "weekly", "remainingFraction": 0.74, "resetTime": "2027-01-01T00:00:00Z"},
+                        ],
+                    }]
+                }, ""
+            if "fetchAvailableModels" in url:
+                return 200, {"models": {"gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-27T05:00:00Z"}}}}, ""
+            if "generateContent" in url:
+                return 200, {}, ""
+            return 200, {}, ""
+
+        local_ls_payload = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "c5", "window": "5h", "remainingFraction": 0.53, "resetTime": "2026-12-27T01:00:00Z"},
+                        {"bucketId": "cw", "window": "weekly", "remainingFraction": 0.74, "resetTime": "2027-01-01T00:00:00Z"},
+                    ],
+                },
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "g5", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-27T05:00:00Z"},
+                        {"bucketId": "gw", "window": "weekly", "remainingFraction": 0.85, "resetTime": "2027-01-02T00:00:00Z"},
+                    ],
+                },
+            ]
+        }
+
+        # 2a. 活跃账号：本地 LS 返回完整 Gemini & Claude 5h/周限
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_cloud_claude_only), \
+             patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=local_ls_payload):
+            q_active = AccountPoolManager.fetch_account_quota_data("tok-a", check_inference=True, account_email="active@test.com")
+        self.assertTrue(q_active["gemini_weekly_available"])
+        self.assertEqual(q_active["gemini_weekly_percent"], 85)
+        self.assertEqual(q_active["gemini_5h_percent"], 100)
+        self.assertEqual(q_active["claude_5h_percent"], 53)
+        self.assertEqual(q_active["claude_weekly_percent"], 74)
+
+        # 2b. 非活跃账号：本地 LS 未命中（返回 None），绝不把 Claude 74% 复制给 Gemini 周限
+        with patch.object(AccountPoolManager, "_make_request", side_effect=_mock_cloud_claude_only), \
+             patch.object(AccountPoolManager, "fetch_local_ls_quota_summary", return_value=None):
+            q_idle = AccountPoolManager.fetch_account_quota_data("tok-b", check_inference=True, account_email="idle@test.com")
+        self.assertFalse(q_idle["gemini_weekly_available"])
+        self.assertIsNone(q_idle["gemini_weekly_percent"])
+        self.assertEqual(q_idle["gemini_weekly_reset"], "")
+        self.assertEqual(q_idle["gemini_5h_percent"], 100)
+        self.assertEqual(q_idle["claude_weekly_percent"], 74)
+        self.assertEqual(AccountPoolManager.get_account_weekly_pct({"quota": q_idle}), 74.0)
+        self.assertGreater(AccountPoolManager._compute_account_quota_score({"quota": q_idle}), 50.0)
+
+        # 2c. 前端 core/web/app.js getGeminiWeeklyPercent 与 tooltip/状态展示检查（Node 实跑）
+        root = Path(__file__).resolve().parent.parent
+        node_check = r"""
+        const fs = require('fs');
+        const vm = require('vm');
+        const code = fs.readFileSync('./core/web/app.js', 'utf8');
+        const fnMatch = code.match(/function getGeminiWeeklyPercent\([\s\S]*?\n\}/);
+        const scoreMatch = code.match(/function getAccountQuotaScore\([\s\S]*?\n\}/);
+        if (!fnMatch || !scoreMatch) throw new Error('missing functions');
+        const sandbox = {};
+        vm.runInNewContext(fnMatch[0] + '\n' + scoreMatch[0] + '\nglobalThis.getGeminiWeeklyPercent = getGeminiWeeklyPercent;\nglobalThis.getAccountQuotaScore = getAccountQuotaScore;', sandbox);
+        const nullRes = sandbox.getGeminiWeeklyPercent({ gemini_weekly_available: false, gemini_weekly_percent: null, claude_weekly_percent: 74, weekly_percent: 74 });
+        const okRes = sandbox.getGeminiWeeklyPercent({ gemini_weekly_available: true, gemini_weekly_percent: 85, claude_weekly_percent: 74, weekly_percent: 74 });
+        const score = sandbox.getAccountQuotaScore({ quota: { status: 'HEALTHY', claude_5h_percent: 60, claude_weekly_percent: 74, gemini_5h_percent: 100, gemini_weekly_available: false, gemini_weekly_percent: null } });
+        console.log(JSON.stringify({
+            nullRes,
+            okRes,
+            scorePositive: score > 60,
+            hasTooltip: code.includes('仅当前活跃账号可通过本地进程读取 Gemini 周限'),
+            hasNeutralDash: code.includes('<span class="quota-cell-val" style="color: var(--text-dim);">--</span>'),
+        }));
+        """
+        proc = subprocess.run(["node", "-e", node_check], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIsNone(res["nullRes"])
+        self.assertEqual(res["okRes"], 85)
+        self.assertTrue(res["scorePositive"])
+        self.assertTrue(res["hasTooltip"])
+        self.assertTrue(res["hasNeutralDash"])
+
+    def test_v385_remote_tunnel_429_backoff_http2_and_message(self):
+        """验证 v3.8.5(3)：公网隧道 --protocol http2、429 友好提示与指数退避调度（120->240->480->900s）"""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from core.monitor import AntigravityMonitor
+        from core.remote_control import CloudflareTunnelManager
+
+        # 3a. CloudflareTunnelManager.start() 传入 --protocol http2，并在日志出现 status 429 时返回 rate_limited=True + 友好文案
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            log_file = td_p / "cloudflared.log"
+            state_file = td_p / "remote_tunnel.json"
+            tm = CloudflareTunnelManager()
+            captured_cmds = []
+
+            class _FakeProc429:
+                pid = 54321
+                returncode = 1
+
+                def poll(self):
+                    return 1
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    pass
+
+            def _fake_popen(cmd, **kwargs):
+                captured_cmds.append(list(cmd))
+                stderr_fp = kwargs.get("stderr")
+                if stderr_fp:
+                    stderr_fp.write(b"ERR failed to request quick Tunnel: quick tunnel provisioning failed with status 429 Too Many Requests\n")
+                    stderr_fp.flush()
+                return _FakeProc429()
+
+            with patch("core.remote_control.load_config", return_value={"customization": {"remote_access_enabled": True, "remote_access_password": "secret"}}), \
+                 patch.object(tm, "_try_adopt_existing", return_value=False), \
+                 patch.object(tm, "find_cloudflared", return_value=Path("C:/fake/cloudflared.exe")), \
+                 patch.object(tm, "get_log_file", return_value=log_file), \
+                 patch.object(tm, "get_state_file", return_value=state_file), \
+                 patch.object(tm, "_terminate_processes"), \
+                 patch("subprocess.Popen", side_effect=_fake_popen):
+                res_429 = tm.start(port=49222, auto_download=False)
+
+            self.assertFalse(res_429["success"])
+            self.assertTrue(res_429.get("rate_limited"))
+            self.assertIn("429", res_429["message"])
+            self.assertIn("固定自定义公网域名", res_429["message"])
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("--protocol", captured_cmds[0])
+            proto_idx = captured_cmds[0].index("--protocol")
+            self.assertEqual(captured_cmds[0][proto_idx + 1], "http2")
+
+        # 3b. AntigravityMonitor._ensure_remote_tunnel_alive() 429 指数退避 120->240->480->900s，退避期内跳过重连，成功后清零
+        mon = AntigravityMonitor()
+        mon.config = {
+            "customization": {
+                "remote_access_enabled": True,
+                "remote_access_password": "secret",
+                "remote_tunnel_enabled": True,
+            }
+        }
+        fake_tm = MagicMock()
+        fake_tm.is_running.return_value = False
+        fake_tm.start.return_value = {
+            "success": False,
+            "rate_limited": True,
+            "message": CloudflareTunnelManager.RATE_LIMIT_MESSAGE,
+        }
+
+        class _SyncThread:
+            def __init__(self, target=None, name=None, daemon=None):
+                self._target = target
+
+            def start(self):
+                if self._target:
+                    self._target()
+
+        now_clock = [10000.0]
+        with patch("core.remote_control.get_tunnel_manager", return_value=fake_tm), \
+             patch("core.monitor.threading.Thread", _SyncThread), \
+             patch("core.monitor.time.time", side_effect=lambda: now_clock[0]):
+            for expected_delay in (120, 240, 480, 900, 900):
+                before_calls = fake_tm.start.call_count
+                mon._ensure_remote_tunnel_alive(49222)
+                self.assertEqual(fake_tm.start.call_count, before_calls + 1)
+                self.assertAlmostEqual(mon._tunnel_next_retry_ts - now_clock[0], expected_delay, delta=1.0)
+                # 退避期内再次调用不得触发 start()
+                now_clock[0] += expected_delay - 10
+                mon._ensure_remote_tunnel_alive(49222)
+                self.assertEqual(fake_tm.start.call_count, before_calls + 1)
+                now_clock[0] += 15
+
+            # 恢复成功后退避状态清零
+            fake_tm.start.return_value = {
+                "success": True,
+                "remote_url": "https://ok-demo.trycloudflare.com/remote",
+                "reused": False,
+            }
+            with patch.object(mon, "dispatch_notification"):
+                mon._ensure_remote_tunnel_alive(49222)
+            self.assertEqual(mon._tunnel_fail_count, 0)
+            self.assertEqual(mon._tunnel_next_retry_ts, 0.0)
+
+    def test_v385_remote_orchestrator_models_send_and_cdp_switch(self):
+        """验证 v3.8.5(4)：远程端 list_models / send_message / create_conversation / switch_model_via_cdp 完整支持 Orchestrator 编排模型"""
+        from unittest.mock import patch
+        from core.remote_control import RemoteController
+        from core.localization import LocalizationManager
+
+        fake_ls_info = {
+            "user_status": {
+                "cascadeModelConfigData": {
+                    "defaultOverrideModelConfig": {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M537"}},
+                    "agentModelSorts": [{"groups": [{"modelLabels": ["Orchestrator (Neon)", "Orchestrator (Carbon)", "Gemini 3.1 Pro"]}]}],
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 3.1 Pro",
+                            "modelId": "gemini-3.1-pro",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M37"},
+                            "quotaInfo": {"remainingFraction": 0.9},
+                        },
+                        {
+                            "label": "Orchestrator (Neon)",
+                            "modelId": "gemini-pro-orchestrator-neon",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M537"},
+                            "quotaInfo": {"remainingFraction": 1.0},
+                            "tagTitle": "New",
+                        },
+                        {
+                            "label": "Orchestrator (Carbon)",
+                            "modelId": "gemini-pro-orchestrator",
+                            "modelOrAlias": {"alias": "MODEL_ALIAS_ORCH_CARBON"},
+                            "quotaInfo": {"remainingFraction": 0.8},
+                        },
+                        {
+                            "label": "Disabled Legacy Model",
+                            "disabled": True,
+                            "modelOrAlias": {"model": "MODEL_DISABLED"},
+                        },
+                    ],
+                }
+            }
+        }
+
+        with patch.object(RemoteController, "_get_cached_ls_info", return_value=fake_ls_info):
+            # 4a. list_models 按 agentModelSorts 排序、跳过 disabled，保留 Orchestrator 元信息
+            m_res = RemoteController.list_models()
+            self.assertTrue(m_res["success"])
+            labels = [m["label"] for m in m_res["models"]]
+            self.assertEqual(labels, ["Orchestrator (Neon)", "Orchestrator (Carbon)", "Gemini 3.1 Pro"])
+            self.assertEqual(m_res["default_model_id"], "MODEL_PLACEHOLDER_M537")
+            self.assertTrue(m_res["models"][0]["is_orchestrator"])
+            self.assertEqual(m_res["models"][0]["model_id"], "gemini-pro-orchestrator-neon")
+            self.assertTrue(m_res["models"][1]["is_alias"])
+            self.assertEqual(m_res["models"][1]["alias"], "MODEL_ALIAS_ORCH_CARBON")
+
+            # 4b. _resolve_model_or_alias 与 send_message 传递精确 requestedModel
+            self.assertEqual(RemoteController._resolve_model_or_alias("MODEL_PLACEHOLDER_M537"), {"model": "MODEL_PLACEHOLDER_M537"})
+            self.assertEqual(RemoteController._resolve_model_or_alias("gemini-pro-orchestrator-neon"), {"model": "MODEL_PLACEHOLDER_M537"})
+            self.assertEqual(RemoteController._resolve_model_or_alias("Orchestrator (Carbon)"), {"alias": "MODEL_ALIAS_ORCH_CARBON"})
+
+            sent_payloads = []
+            with patch.object(RemoteController, "_is_db_conversation_running", return_value=False), \
+                 patch.object(RemoteController, "_get_ls_trajectory_state", return_value=(False, [], "")), \
+                 patch.object(RemoteController, "_call_ls_rpc", side_effect=lambda ep, pl, timeout=15.0: (sent_payloads.append((ep, pl)) or (200, {}, ""))):
+                s_res = RemoteController.send_message("hello neon", conv_id="cid-orch", model="MODEL_PLACEHOLDER_M537")
+            self.assertTrue(s_res["success"])
+            self.assertEqual(
+                sent_payloads[0][1]["cascadeConfig"]["plannerConfig"]["requestedModel"],
+                {"model": "MODEL_PLACEHOLDER_M537"},
+            )
+
+            # 4c. create_conversation 当 CreateConversation 拒绝特定 Orchestrator 模型时回退为建空会话 + send_message
+            def _fake_conv_svc(method, payload):
+                if payload.get("model") == "MODEL_PLACEHOLDER_M537":
+                    return None
+                return {"conversation": {"id": "cid-new-orch", "annotations": {"title": "Orch Chat"}}}
+
+            with patch.object(RemoteController, "_call_ls_conversation_service", side_effect=_fake_conv_svc), \
+                 patch.object(RemoteController, "send_message", return_value={"success": True}) as mock_send:
+                c_res = RemoteController.create_conversation(prompt="start task", model="MODEL_PLACEHOLDER_M537")
+            self.assertTrue(c_res["success"])
+            self.assertEqual(c_res["conversation_id"], "cid-new-orch")
+            mock_send.assert_called_once_with("start task", conv_id="cid-new-orch", conv_title="Orch Chat", model="MODEL_PLACEHOLDER_M537")
+
+        # 4d. switch_model_via_cdp 生成的 JS 支持 model-selector-trigger 及 orchestrator/编排/neon/carbon
+        captured_js = []
+        with patch.object(RemoteController, "_get_cdp_page_ws", return_value="ws://127.0.0.1:9222/page/1"), \
+             patch.object(LocalizationManager, "_cdp_eval_js", side_effect=lambda ws, js, timeout=5.0: (captured_js.append(js) or {"ok": True})):
+            sw_res = RemoteController.switch_model_via_cdp("Orchestrator (Neon)")
+        self.assertTrue(sw_res["success"])
+        self.assertTrue(sw_res["synced_cdp"])
+        self.assertEqual(len(captured_js), 1)
+        self.assertIn('[data-testid="model-selector-trigger"]', captured_js[0])
+        self.assertIn("orchestrator", captured_js[0])
+        self.assertIn("编排", captured_js[0])
+        self.assertIn("neon", captured_js[0])
+        self.assertIn("carbon", captured_js[0])
+
+    def test_v385_remote_account_picker_status_priority(self):
+        """验证 v3.8.5(5)：远程网页账号选择器 getAccountStatusLabel 状态优先级（EXPIRED/EXHAUSTED/ERROR 绝不误标为「受限」）"""
+        import json
+        import subprocess
+
+        root = Path(__file__).resolve().parent.parent
+        node_check = r"""
+        const fs = require('fs');
+        const vm = require('vm');
+        const code = fs.readFileSync('./core/web/remote/app.js', 'utf8');
+        const m = code.match(/function getAccountStatusLabel\(acc\)\s*\{[\s\S]*?\n  \}/);
+        if (!m) throw new Error('getAccountStatusLabel not found');
+        const sandbox = {};
+        vm.runInNewContext(m[0] + '\nglobalThis.getAccountStatusLabel = getAccountStatusLabel;', sandbox);
+        const fn = sandbox.getAccountStatusLabel;
+        const cases = {
+            active: fn({ is_active: true, status: 'EXHAUSTED', error: 'err' }),
+            verify: fn({ is_active: false, status: 'FORBIDDEN', forbidden_info: { reason_type: 'VALIDATION_REQUIRED', short_tag: '待验证' } }),
+            forbidden: fn({ is_active: false, status: 'FORBIDDEN' }),
+            expired: fn({ is_active: false, status: 'EXPIRED', error: 'token expired' }),
+            exhaustedWithErr: fn({ is_active: false, status: 'EXHAUSTED', error: '429 quota exhausted', claude_5h_percent: 0, gemini_5h_percent: 0 }),
+            zeroPct: fn({ is_active: false, status: 'HEALTHY', claude_5h_percent: 0, gemini_5h_percent: 0 }),
+            errorStatus: fn({ is_active: false, status: 'ERROR', error: 'timeout' }),
+            lowStatus: fn({ is_active: false, status: 'LOW', claude_5h_percent: 20, gemini_5h_percent: 80 }),
+            fallbackErr: fn({ is_active: false, status: 'HEALTHY', error: 'network error' }),
+            healthy: fn({ is_active: false, status: 'HEALTHY', claude_5h_percent: 80, gemini_5h_percent: 90 }),
+        };
+        console.log(JSON.stringify(cases));
+        """
+        proc = subprocess.run(["node", "-e", node_check], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["active"]["text"], "当前")
+        self.assertEqual(res["verify"]["text"], "待验证")
+        self.assertEqual(res["forbidden"]["text"], "受限")
+        self.assertEqual(res["expired"]["text"], "已失效")
+        self.assertEqual(res["exhaustedWithErr"]["text"], "耗尽")
+        self.assertEqual(res["zeroPct"]["text"], "耗尽")
+        self.assertEqual(res["errorStatus"]["text"], "异常")
+        self.assertEqual(res["lowStatus"]["text"], "紧张")
+        self.assertEqual(res["fallbackErr"]["text"], "异常")
+        self.assertEqual(res["healthy"]["text"], "可用")
+
+    def test_v385_usage_stats_active_duration_cap_and_audit_fixes(self):
+        """验证 v3.8.5(6)：用量统计跨天长空闲断档截断与 v1 磁盘缓存失效、耗尽账号恢复监测、Telegram 指令与 Host 鉴权加固"""
+        import json
+        import tempfile
+        from datetime import datetime, timezone, timedelta
+        from unittest.mock import MagicMock, patch
+        from core.monitor import AntigravityMonitor
+        from notifiers.telegram import TelegramCommandPoller
+
+        # 6a. 单轮内含 48 小时跨天断档：仅计入 <= 900s 的活跃步间耗时，绝不把 48h 空闲算入今日耗时
+        now_dt = datetime.now(timezone.utc)
+        t0 = (now_dt - timedelta(hours=48, minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t1 = (now_dt - timedelta(hours=48, minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t2 = (now_dt - timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t3 = (now_dt - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = [
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "source": "USER", "created_at": t0}),
+            json.dumps({"step_index": 2, "type": "MODEL", "model": "gemini-3.1-pro", "created_at": t1, "input_tokens": 100, "output_tokens": 50}),
+            json.dumps({"step_index": 3, "type": "MODEL", "model": "gemini-3.1-pro", "created_at": t2, "input_tokens": 200, "output_tokens": 80}),
+            json.dumps({"step_index": 4, "type": "MODEL", "model": "gemini-3.1-pro", "created_at": t3, "input_tokens": 300, "output_tokens": 120}),
+        ]
+
+        turn_stat_str = AntigravityMonitor._compute_turn_stats(lines, max_step=4)
+        self.assertIn("2m", turn_stat_str)
+        self.assertNotIn("48h", turn_stat_str)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_brain = td_p / "brain"
+            log_dir = fake_brain / "conv-gap-1" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            tfile = log_dir / "transcript.jsonl"
+            tfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # 写入旧版 v1 膨胀磁盘缓存（208h），验证启动自动忽略旧缓存并重新按 v2 精确计算
+            disk_cache = td_p / "usage_index_cache.json"
+            st_stat = tfile.stat()
+            disk_cache.write_text(json.dumps({
+                "version": 1,
+                "files": {
+                    str(tfile): {
+                        "mtime_ns": st_stat.st_mtime_ns,
+                        "size": st_stat.st_size,
+                        "turns": [[now_dt.timestamp(), 750000.0, 600, 0, 250, "gemini-3.1-pro"]],
+                    }
+                },
+            }), encoding="utf-8")
+
+            with patch("core.monitor.BRAIN_DIR", fake_brain), \
+                 patch.object(AntigravityMonitor, "_get_usage_index_cache_path", return_value=disk_cache):
+                AntigravityMonitor._usage_cache.clear()
+                AntigravityMonitor._transcript_turns_cache.clear()
+                AntigravityMonitor._usage_disk_loaded = False
+                AntigravityMonitor._usage_disk_dirty = False
+                stats = AntigravityMonitor.compute_usage_stats(days=7, force_refresh=True)
+
+            self.assertEqual(stats["today"]["turns"], 1)
+            self.assertEqual(stats["today"]["duration_sec"], 120)
+            saved_cache = json.loads(disk_cache.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cache.get("version"), AntigravityMonitor._USAGE_DISK_CACHE_VERSION)
+
+        # 6b. _check_pool_quota_recovery 不跳过带 error 字符串的 EXHAUSTED 账号，可正常探测恢复
+        mon = AntigravityMonitor()
+        mon.config = {"customization": {"auto_switch_on_low_quota": False}}
+        mon._all_accounts_exhausted = True
+        mon._last_recovery_probe_ts = 0.0
+        fake_mgr = MagicMock()
+        fake_mgr._pool_cache = {
+            "accounts": [
+                {"id": "a1", "email": "ex@test.com", "quota": {"status": "EXHAUSTED", "five_hour_percent": 0, "error": "429 quota exhausted", "last_refreshed": 1}},
+                {"id": "a2", "email": "fb@test.com", "quota": {"status": "FORBIDDEN", "five_hour_percent": 100, "error": "403"}},
+            ]
+        }
+        fake_mgr.get_account_quota_pct.side_effect = lambda a: float((a.get("quota") or {}).get("five_hour_percent", 0))
+        fake_mgr.refresh_single_account_quota.return_value = (True, {"status": "HEALTHY", "five_hour_percent": 100}, "OK")
+        with patch.object(mon, "dispatch_notification") as mock_disp:
+            mon._check_pool_quota_recovery(fake_mgr, thresh=10.0)
+        fake_mgr.refresh_single_account_quota.assert_called_once_with("a1", force_inference_check=False)
+        mock_disp.assert_called_once()
+        self.assertFalse(mon._all_accounts_exhausted)
+
+        # 6c. Telegram 指令：ERROR 显示「异常」且指定目标切号排队时返回「已预约切号」
+        poller = TelegramCommandPoller("tok", "123")
+        tg_mgr = MagicMock()
+        tg_mgr.get_accounts_summary.return_value = {
+            "accounts": [
+                {"id": "a1", "email": "err@test.com", "is_active": True, "quota": {"status": "ERROR", "claude_5h_percent": 50, "gemini_5h_percent": 50}},
+                {"id": "a2", "email": "next@test.com", "is_active": False, "quota": {"status": "HEALTHY", "claude_5h_percent": 90, "gemini_5h_percent": 90}},
+            ],
+            "pending_reload": False,
+        }
+        tg_mgr.switch_account.return_value = (True, "任务运行中已预约")
+        tg_mgr.has_pending_reload.return_value = True
+        with patch("core.account_pool.get_shared_account_pool_manager", return_value=tg_mgr):
+            acc_txt = poller._format_accounts()
+            self.assertIn("[异常 |", acc_txt)
+            sw_txt = poller._handle_switch("next@test.com")
+            self.assertIn("已预约切号", sw_txt)
+            self.assertNotIn("【切号成功】", sw_txt)
+
+        # 6d. runtime_template.js sendOrbitNotification 读取 CUSTOM_CONFIG.lock_port 而非硬编码 49222
+        root = Path(__file__).resolve().parent.parent
+        rt_js = (root / "localization" / "core" / "runtime_template.js").read_text(encoding="utf-8")
+        self.assertIn("fetch(`http://127.0.0.1:${orbitPort}/notify`", rt_js)
+        self.assertIn("fetch(`http://127.0.0.1:${orbitPort + 1}/notify`", rt_js)
 
 
 if __name__ == "__main__":

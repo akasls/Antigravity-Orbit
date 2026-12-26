@@ -28,6 +28,25 @@ class AntigravityMonitor:
     _transcript_turns_cache: dict[str, tuple[int, int, list[tuple[float, float, int, int, int, str]]]] = {}
     _usage_disk_loaded: bool = False
     _usage_disk_dirty: bool = False
+    _USAGE_DISK_CACHE_VERSION: int = 2
+    # 单轮连续日志条目之间超过 15 分钟 (900s) 的空闲跨度不计入活跃耗时（防止跨天恢复旧会话将数十小时空闲算入今日耗时）
+    _MAX_ACTIVE_STEP_GAP_SEC: float = 900.0
+
+    @classmethod
+    def _sum_active_duration(cls, timestamps: list[float], max_gap_sec: float | None = None) -> float:
+        """按时间顺序累加相邻条目时间差，自动忽略超过 max_gap_sec（默认 900s）的空闲/跨天断档"""
+        if len(timestamps) < 2:
+            return 0.0
+        gap_cap = cls._MAX_ACTIVE_STEP_GAP_SEC if max_gap_sec is None else float(max_gap_sec)
+        ordered = sorted(timestamps)
+        total = 0.0
+        prev = ordered[0]
+        for ts in ordered[1:]:
+            delta = ts - prev
+            if 0.0 < delta <= gap_cap:
+                total += delta
+            prev = ts
+        return total
 
     @classmethod
     def _get_usage_index_cache_path(cls) -> Path:
@@ -46,7 +65,9 @@ class AntigravityMonitor:
                 if not cache_path.exists():
                     return
                 raw = json.loads(cache_path.read_text(encoding="utf-8"))
-                files = raw.get("files") if isinstance(raw, dict) else None
+                if not isinstance(raw, dict) or raw.get("version") != cls._USAGE_DISK_CACHE_VERSION:
+                    return
+                files = raw.get("files")
                 if not isinstance(files, dict):
                     return
                 for fpath, item in files.items():
@@ -74,7 +95,7 @@ class AntigravityMonitor:
             cls._usage_disk_dirty = False
             items = sorted(cls._transcript_turns_cache.items(), key=lambda kv: kv[1][0], reverse=True)[:200]
             payload = {
-                "version": 1,
+                "version": cls._USAGE_DISK_CACHE_VERSION,
                 "files": {
                     fp: {
                         "mtime_ns": m_ns,
@@ -107,6 +128,11 @@ class AntigravityMonitor:
         self._pending_completions: dict[str, tuple[int, float]] = {}
         # 已扫描 transcript 文件签名缓存: path -> (mtime_ns, size)，避免无变化文件每 3s 重复读盘
         self._seen_file_sig: dict[str, tuple[int, int]] = {}
+        # Cloudflare 公网隧道守护与指数退避状态
+        self._tunnel_reconnecting: bool = False
+        self._tunnel_fail_count: int = 0
+        self._tunnel_next_retry_ts: float = 0.0
+        self._tunnel_last_err_key: str = ""
 
     def get_conversation_info(self, conv_id: str) -> dict | None:
         if not DB_PATH.exists():
@@ -383,7 +409,7 @@ class AntigravityMonitor:
             return ""
         timestamps = [cls._parse_iso_ts(e.get("created_at")) for e in turn_entries]
         valid_ts = [t for t in timestamps if t is not None]
-        duration_sec = (max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else None
+        duration_sec = cls._sum_active_duration(valid_ts) if len(valid_ts) >= 2 else None
 
         total_in = 0
         total_cache = 0
@@ -530,7 +556,7 @@ class AntigravityMonitor:
                 return hit[2]
 
         turns_summary: list[tuple[float, float, int, int, int, str]] = []
-        cur_min_ts: float | None = None
+        cur_timestamps: list[float] = []
         cur_max_ts: float | None = None
         cur_in = 0
         cur_cache = 0
@@ -539,12 +565,12 @@ class AntigravityMonitor:
         cur_has_any = False
 
         def _flush_turn():
-            nonlocal cur_min_ts, cur_max_ts, cur_in, cur_cache, cur_out, cur_model, cur_has_any
+            nonlocal cur_timestamps, cur_max_ts, cur_in, cur_cache, cur_out, cur_model, cur_has_any
             if cur_has_any and (cur_in > 0 or cur_cache > 0 or cur_out > 0):
                 end_ts = cur_max_ts if cur_max_ts is not None else 0.0
-                dur = max(0.0, cur_max_ts - cur_min_ts) if (cur_min_ts is not None and cur_max_ts is not None and cur_max_ts > cur_min_ts) else 0.0
+                dur = cls._sum_active_duration(cur_timestamps)
                 turns_summary.append((end_ts, dur, cur_in, cur_cache, cur_out, cur_model or "unknown"))
-            cur_min_ts = None
+            cur_timestamps = []
             cur_max_ts = None
             cur_in = 0
             cur_cache = 0
@@ -575,8 +601,7 @@ class AntigravityMonitor:
                     cur_has_any = True
                     ts_val = cls._parse_iso_ts(e.get("created_at"))
                     if ts_val is not None:
-                        if cur_min_ts is None or ts_val < cur_min_ts:
-                            cur_min_ts = ts_val
+                        cur_timestamps.append(ts_val)
                         if cur_max_ts is None or ts_val > cur_max_ts:
                             cur_max_ts = ts_val
                     m_val = str(e.get("model") or "").strip()
@@ -1117,7 +1142,7 @@ class AntigravityMonitor:
             for a in accounts:
                 q = a.get("quota") or {}
                 st = str(q.get("status") or "").upper()
-                if st in ("EXPIRED", "FORBIDDEN", "RESTRICTED") or q.get("error"):
+                if st in ("EXPIRED", "FORBIDDEN", "RESTRICTED", "ERROR") or (q.get("error") and st != "EXHAUSTED"):
                     continue
                 valid_accs.append(a)
             if not valid_accs:
@@ -1176,7 +1201,7 @@ class AntigravityMonitor:
             Logger.log(f"额度恢复监测异常: {rec_err}", echo=False)
 
     def _ensure_remote_tunnel_alive(self, lock_port: int):
-        """守护 Cloudflare 公网隧道：优先复用原独立进程，掉线自动重连，若公网地址变更则自动推送通知"""
+        """守护 Cloudflare 公网隧道：优先复用原独立进程，掉线按指数退避重连，若公网地址变更则自动推送通知"""
         if getattr(self, "_tunnel_reconnecting", False):
             return
         custom = self.config.get("customization", {})
@@ -1185,22 +1210,60 @@ class AntigravityMonitor:
             and str(custom.get("remote_access_password", "")).strip()
             and custom.get("remote_tunnel_enabled", False)
         ):
+            self._tunnel_fail_count = 0
+            self._tunnel_next_retry_ts = 0.0
+            self._tunnel_last_err_key = ""
             return
         try:
             from core.remote_control import get_tunnel_manager
             tm = get_tunnel_manager()
             if tm.is_running(port=int(lock_port)):
+                self._tunnel_fail_count = 0
+                self._tunnel_next_retry_ts = 0.0
+                self._tunnel_last_err_key = ""
                 return
         except Exception:
             return
 
+        now_ts = time.time()
+        next_retry_ts = float(getattr(self, "_tunnel_next_retry_ts", 0.0) or 0.0)
+        if next_retry_ts > now_ts:
+            return
+
         self._tunnel_reconnecting = True
+
+        def _schedule_backoff(err_msg: str, rate_limited: bool = False):
+            fail_count = int(getattr(self, "_tunnel_fail_count", 0) or 0) + 1
+            self._tunnel_fail_count = fail_count
+            low = str(err_msg or "").lower()
+            is_rl = bool(
+                rate_limited
+                or "429" in low
+                or "too many requests" in low
+                or "rate limit" in low
+                or "限流" in str(err_msg or "")
+            )
+            schedule = (120, 240, 480, 900) if is_rl else (60, 120, 300, 600)
+            delay_sec = schedule[min(fail_count - 1, len(schedule) - 1)]
+            self._tunnel_next_retry_ts = time.time() + delay_sec
+            err_key = f"{'429' if is_rl else 'err'}:{err_msg}"
+            prev_key = str(getattr(self, "_tunnel_last_err_key", "") or "")
+            self._tunnel_last_err_key = err_key
+            # 同一 429/错误达到最大退避后降频打日志，避免刷屏，同时清晰记录下次重试间隔
+            if err_key != prev_key or fail_count <= len(schedule) or fail_count % 4 == 0:
+                Logger.log(
+                    f"[RemoteTunnel] 自动恢复公网隧道未就绪: {err_msg}（第 {fail_count} 次失败，已退避 {delay_sec}s 后重试）",
+                    echo=False,
+                )
 
         def _worker():
             try:
                 from core.remote_control import get_tunnel_manager
                 res = get_tunnel_manager().start(port=int(lock_port), auto_download=False)
                 if res.get("success") and res.get("remote_url"):
+                    self._tunnel_fail_count = 0
+                    self._tunnel_next_retry_ts = 0.0
+                    self._tunnel_last_err_key = ""
                     tag = "已复用原公网隧道" if res.get("reused") else "已自动恢复公网隧道"
                     Logger.log(f"[RemoteTunnel] {tag}: {res['remote_url']}")
                     # 若未配置固定自定义域名，且本次重连导致公网临时域名发生变化，自动推送新地址给用户（正文中展示并附带快捷直达按钮）
@@ -1212,9 +1275,9 @@ class AntigravityMonitor:
                             f"公网隧道已自动重连，新的远程访问地址如下：\n{new_url}\n\n远程查看: {new_url}",
                         )
                 else:
-                    Logger.log(f"[RemoteTunnel] 自动恢复公网隧道未就绪: {res.get('message', '')}", echo=False)
+                    _schedule_backoff(str(res.get("message", "") or "未知原因"), rate_limited=bool(res.get("rate_limited")))
             except Exception as te:
-                Logger.log(f"[RemoteTunnel] 自动恢复异常: {te}", echo=False)
+                _schedule_backoff(f"自动恢复异常: {te}", rate_limited=False)
             finally:
                 self._tunnel_reconnecting = False
 

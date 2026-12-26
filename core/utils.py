@@ -142,8 +142,22 @@ class SingleInstanceLock:
                         if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-Ray") or self.headers.get("X-Forwarded-For"):
                             return True
                         host_hdr = (self.headers.get("Host") or "").strip().lower()
-                        if host_hdr and not (host_hdr.startswith("127.0.0.1") or host_hdr.startswith("localhost")):
-                            return True
+                        if host_hdr:
+                            if host_hdr.startswith("["):
+                                end_br = host_hdr.find("]")
+                                if end_br == -1:
+                                    return True
+                                host_only = host_hdr[:end_br + 1]
+                                rest = host_hdr[end_br + 1:]
+                                if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+                                    return True
+                            else:
+                                host_part, sep, port_part = host_hdr.partition(":")
+                                if sep and not port_part.isdigit():
+                                    return True
+                                host_only = host_part
+                            if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                                return True
                         return False
 
                     def _get_client_key(self) -> str:

@@ -414,11 +414,12 @@ class OrbitApi:
 
                     subprocess.Popen(
                         cmd,
-                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
-                        close_fds=True
+                        cwd=str(PROJECT_ROOT),
+                        creationflags=subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                        close_fds=True,
                     )
                 else:
-                    subprocess.Popen([py_exe, str(main_py), "run"], start_new_session=True)
+                    subprocess.Popen([py_exe, str(main_py), "run"], cwd=str(PROJECT_ROOT), start_new_session=True)
 
                 time.sleep(0.5)
                 return {"success": True, "message": "守护监听服务已成功启动！"}

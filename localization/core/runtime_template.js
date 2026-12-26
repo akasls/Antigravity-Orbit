@@ -1091,12 +1091,14 @@
 
         // 1. 优先向本地守护服务分发
         try {
-            fetch('http://127.0.0.1:49222/notify', {
+            const cfg = (typeof CUSTOM_CONFIG !== 'undefined' ? CUSTOM_CONFIG : {}) || {};
+            const orbitPort = Number(cfg.lock_port) || 49222;
+            fetch(`http://127.0.0.1:${orbitPort}/notify`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: payload
             }).catch(() => {
-                fetch('http://127.0.0.1:49223/notify', {
+                fetch(`http://127.0.0.1:${orbitPort + 1}/notify`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: payload
@@ -1672,7 +1674,7 @@
         window.__agRefreshQuota = fetchQuotaSummary;
         window.__orbitRefreshOverview = () => refreshOverviewOrbitData(true);
         window.__orbitDismissPopups = () => autoDismissAntigravityPopups(document);
-        window.__orbitRuntimeVersion = '3.8.4';
+        window.__orbitRuntimeVersion = '3.8.5';
         window.__orbitRuntimeActive = true;
         window.__orbitRuntimeCleanup = () => {
             try { clearInterval(healingTimer); } catch (e) {}

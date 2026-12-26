@@ -448,7 +448,21 @@ function formatTierShort(tierRaw) {
 }
 
 /**
- * 计算账号健康与配额剩余综合得分用于自动排序 (高配额在前，失效/耗尽在后)
+ * 获取 Gemini 周限百分比；当明确标记为不可用或为 null 时返回 null（绝不拿 Claude 周限充数）
+ */
+function getGeminiWeeklyPercent(q) {
+  if (!q || typeof q !== 'object') return 100;
+  if (q.gemini_weekly_available === false || q.gemini_weekly_percent === null) {
+    return null;
+  }
+  if (typeof q.gemini_weekly_percent === 'number' && !Number.isNaN(q.gemini_weekly_percent)) {
+    return q.gemini_weekly_percent;
+  }
+  return (typeof q.weekly_percent === 'number' && !Number.isNaN(q.weekly_percent)) ? q.weekly_percent : 100;
+}
+
+/**
+ * 计算账号健康与配额剩余综合得分用于自动排序 (高配额在前，失效/耗尽在后；忽略 null 未知维度)
  */
 function getAccountQuotaScore(acc) {
   if (!acc) return -1000;
@@ -464,11 +478,12 @@ function getAccountQuotaScore(acc) {
     : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
   const g5h = (typeof q.gemini_5h_percent === 'number') ? q.gemini_5h_percent 
     : ((typeof q.five_hour_percent === 'number') ? q.five_hour_percent : 100);
-  const gW = (typeof q.gemini_weekly_percent === 'number') ? q.gemini_weekly_percent 
-    : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
+  const gW = getGeminiWeeklyPercent(q);
 
-  const minPct = Math.min(c5h, cW, g5h, gW);
-  const avgPct = (c5h + cW + g5h + gW) / 4;
+  const dims = [c5h, cW, g5h];
+  if (typeof gW === 'number') dims.push(gW);
+  const minPct = Math.min(...dims);
+  const avgPct = dims.reduce((sum, v) => sum + v, 0) / dims.length;
 
   let score = 0;
   if (status === 'EXHAUSTED' || minPct <= 0) {
@@ -527,8 +542,10 @@ function renderAccountPool() {
     const c5h = (typeof q.claude_5h_percent === 'number') ? q.claude_5h_percent : ((typeof q.five_hour_percent === 'number') ? q.five_hour_percent : 100);
     const cW = (typeof q.claude_weekly_percent === 'number') ? q.claude_weekly_percent : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
     const g5h = (typeof q.gemini_5h_percent === 'number') ? q.gemini_5h_percent : ((typeof q.five_hour_percent === 'number') ? q.five_hour_percent : 100);
-    const gW = (typeof q.gemini_weekly_percent === 'number') ? q.gemini_weekly_percent : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
-    return Math.min(c5h, cW, g5h, gW) >= 40 && q.status !== 'EXHAUSTED';
+    const gW = getGeminiWeeklyPercent(q);
+    const dims = [c5h, cW, g5h];
+    if (typeof gW === 'number') dims.push(gW);
+    return Math.min(...dims) >= 40 && q.status !== 'EXHAUSTED';
   }).length;
   const lowCount = accounts.length - healthyCount;
   const abnormalCount = accounts.filter(acc => {
@@ -592,7 +609,7 @@ function renderAccountPool() {
     if (activeFilter === 'usable') {
       if (st === 'FORBIDDEN' || st === 'EXPIRED' || st === 'ERROR' || st === 'EXHAUSTED') return false;
     } else if (activeFilter === 'abnormal') {
-      if (st !== 'FORBIDDEN' && st !== 'EXPIRED' && st !== 'ERROR' && st !== 'EXHAUSTED') return false;
+      if (st !== 'FORBIDDEN' && st !== 'EXPIRED' && st !== 'ERROR') return false;
     }
     if (!searchQuery) return true;
     const hay = [
@@ -649,27 +666,33 @@ function renderAccountPool() {
     const cW = (typeof q.claude_weekly_percent === 'number') ? q.claude_weekly_percent 
       : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
 
-    const c5hReset = formatResetCountdown(q.claude_5h_reset || q.five_hour_reset, c5h);
-    const c5hTimeStr = formatExactDateTime(q.claude_5h_reset || q.five_hour_reset);
+    const c5hResetRaw = q.claude_5h_reset || (typeof q.claude_5h_percent !== 'number' ? q.five_hour_reset : '');
+    const c5hReset = formatResetCountdown(c5hResetRaw, c5h);
+    const c5hTimeStr = formatExactDateTime(c5hResetRaw);
     const c5hExact = c5hTimeStr ? `下次重置: ${c5hTimeStr} (可用剩余: ${c5h}%)` : (c5h >= 100 ? '当前可用配额 100% 充足' : `当前可用配额: ${c5h}%`);
 
-    const cWReset = formatResetCountdown(q.claude_weekly_reset || q.weekly_reset, cW);
-    const cWTimeStr = formatExactDateTime(q.claude_weekly_reset || q.weekly_reset);
+    const cWResetRaw = q.claude_weekly_reset || (typeof q.claude_weekly_percent !== 'number' ? q.weekly_reset : '');
+    const cWReset = formatResetCountdown(cWResetRaw, cW);
+    const cWTimeStr = formatExactDateTime(cWResetRaw);
     const cWExact = cWTimeStr ? `下次重置: ${cWTimeStr} (可用剩余: ${cW}%)` : (cW >= 100 ? '当前可用配额 100% 充足' : `当前可用配额: ${cW}%`);
 
     // 解析 Gemini 限额与重置倒计时
     const g5h = (typeof q.gemini_5h_percent === 'number') ? q.gemini_5h_percent 
       : ((typeof q.five_hour_percent === 'number') ? q.five_hour_percent : 100);
-    const gW = (typeof q.gemini_weekly_percent === 'number') ? q.gemini_weekly_percent 
-      : ((typeof q.weekly_percent === 'number') ? q.weekly_percent : 100);
+    const gW = getGeminiWeeklyPercent(q);
+    const gWUnavailableTip = '仅当前活跃账号可通过本地进程读取 Gemini 周限';
 
-    const g5hReset = formatResetCountdown(q.gemini_5h_reset || q.five_hour_reset, g5h);
-    const g5hTimeStr = formatExactDateTime(q.gemini_5h_reset || q.five_hour_reset);
+    const g5hResetRaw = q.gemini_5h_reset || (typeof q.gemini_5h_percent !== 'number' ? q.five_hour_reset : '');
+    const g5hReset = formatResetCountdown(g5hResetRaw, g5h);
+    const g5hTimeStr = formatExactDateTime(g5hResetRaw);
     const g5hExact = g5hTimeStr ? `下次重置: ${g5hTimeStr} (可用剩余: ${g5h}%)` : (g5h >= 100 ? '当前可用配额 100% 充足' : `当前可用配额: ${g5h}%`);
 
-    const gWReset = formatResetCountdown(q.gemini_weekly_reset || q.weekly_reset, gW);
-    const gWTimeStr = formatExactDateTime(q.gemini_weekly_reset || q.weekly_reset);
-    const gWExact = gWTimeStr ? `下次重置: ${gWTimeStr} (可用剩余: ${gW}%)` : (gW >= 100 ? '当前可用配额 100% 充足' : `当前可用配额: ${gW}%`);
+    const gWResetRaw = (gW === null) ? '' : (q.gemini_weekly_reset || (typeof q.gemini_weekly_percent !== 'number' ? q.weekly_reset : ''));
+    const gWReset = (gW === null) ? '' : formatResetCountdown(gWResetRaw, gW);
+    const gWTimeStr = (gW === null) ? '' : formatExactDateTime(gWResetRaw);
+    const gWExact = (gW === null)
+      ? gWUnavailableTip
+      : (gWTimeStr ? `下次重置: ${gWTimeStr} (可用剩余: ${gW}%)` : (gW >= 100 ? '当前可用配额 100% 充足' : `当前可用配额: ${gW}%`));
 
     const tier = q.tier_display || q.tier || 'Google AI';
     const isPro = tier.toLowerCase().includes('pro');
@@ -679,29 +702,39 @@ function renderAccountPool() {
     const fillC5h = getProgressColorClass(c5h);
     const fillCW = getProgressColorClass(cW);
     const fillG5h = getProgressColorClass(g5h);
-    const fillGW = getProgressColorClass(gW);
+    const fillGW = (gW === null) ? '' : getProgressColorClass(gW);
 
-    const fInfo = (q.status === 'FORBIDDEN' && q.forbidden_info && typeof q.forbidden_info === 'object') ? q.forbidden_info : null;
-    const minPct = Math.min(c5h, cW, g5h, gW);
-    let statusBadge = `<button class="status-tag status-tag-btn status-tag-healthy" onclick="showAccountStatusModal('${acc.id}')" title="点击查看账号健康状态与诊断详情">正常</button>`;
-    if (appState.isSyncingPool || refreshingAccountIds.has(acc.id) || q.status === 'SYNCING') {
+    const safeEmail = escapeHtml(acc.email || '');
+    const safeName = escapeHtml(acc.name || 'Antigravity 用户');
+    const safeAvatar = acc.avatar ? escapeHtml(acc.avatar) : '';
+    const escapeJsAttr = (v) => escapeHtml(String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\r\n]+/g, ' '));
+    const safeIdJs = escapeJsAttr(acc.id);
+    const safeEmailJs = escapeJsAttr(acc.email);
+
+    const statusNorm = String(q.status || 'HEALTHY').toUpperCase();
+    const fInfo = (statusNorm === 'FORBIDDEN' && q.forbidden_info && typeof q.forbidden_info === 'object') ? q.forbidden_info : null;
+    const cardDims = [c5h, cW, g5h];
+    if (typeof gW === 'number') cardDims.push(gW);
+    const minPct = Math.min(...cardDims);
+    let statusBadge = `<button class="status-tag status-tag-btn status-tag-healthy" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看账号健康状态与诊断详情">正常</button>`;
+    if (appState.isSyncingPool || refreshingAccountIds.has(acc.id) || statusNorm === 'SYNCING') {
       statusBadge = '<span class="status-tag status-syncing">刷新中</span>';
-    } else if (q.status === 'FORBIDDEN') {
+    } else if (statusNorm === 'FORBIDDEN') {
       const fTag = escapeHtml((fInfo && fInfo.short_tag) || '受限');
       const fTagCls = (fInfo && fInfo.reason_type === 'VALIDATION_REQUIRED') ? 'status-tag-verify' : 'status-tag-forbidden';
-      statusBadge = `<button class="status-tag status-tag-btn ${fTagCls}" onclick="showAccountStatusModal('${acc.id}')" title="点击查看受限原因与官方处理链接">${fTag}</button>`;
-    } else if (q.status === 'EXPIRED') {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-expired" onclick="showAccountStatusModal('${acc.id}')" title="点击查看失效原因与诊断详情">已失效</button>`;
-    } else if (q.status === 'ERROR') {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-error" onclick="showAccountStatusModal('${acc.id}')" title="点击查看异常原因与诊断详情">异常</button>`;
-    } else if (minPct <= 0 || q.status === 'EXHAUSTED' || minPct < 15) {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-exhausted" onclick="showAccountStatusModal('${acc.id}')" title="点击查看耗尽状态与诊断详情">耗尽</button>`;
-    } else if (minPct < 40 || q.status === 'LOW') {
-      statusBadge = `<button class="status-tag status-tag-btn status-tag-low" onclick="showAccountStatusModal('${acc.id}')" title="点击查看配额状态与诊断详情">紧张</button>`;
+      statusBadge = `<button class="status-tag status-tag-btn ${fTagCls}" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看受限原因与官方处理链接">${fTag}</button>`;
+    } else if (statusNorm === 'EXPIRED') {
+      statusBadge = `<button class="status-tag status-tag-btn status-tag-expired" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看失效原因与诊断详情">已失效</button>`;
+    } else if (statusNorm === 'ERROR') {
+      statusBadge = `<button class="status-tag status-tag-btn status-tag-error" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看同步异常详情（非权限受限）">异常</button>`;
+    } else if (minPct <= 0 || statusNorm === 'EXHAUSTED') {
+      statusBadge = `<button class="status-tag status-tag-btn status-tag-exhausted" onclick="showAccountStatusModal('${safeIdJs}')" title="配额已用尽，等待重置（非权限受限）">耗尽</button>`;
+    } else if (minPct < 40 || statusNorm === 'LOW') {
+      statusBadge = `<button class="status-tag status-tag-btn status-tag-low" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看配额状态与诊断详情">紧张</button>`;
     }
 
-    const isAbnormal = (q.status === 'FORBIDDEN' || q.status === 'EXPIRED' || q.status === 'ERROR');
-    let anomalyPrefix = q.status === 'FORBIDDEN' ? '账号受限 (403)' : (q.status === 'EXPIRED' ? '授权已失效 (401)' : '状态异常');
+    const isAbnormal = (statusNorm === 'FORBIDDEN' || statusNorm === 'EXPIRED' || statusNorm === 'ERROR');
+    let anomalyPrefix = statusNorm === 'FORBIDDEN' ? '账号受限 (403)' : (statusNorm === 'EXPIRED' ? '授权已失效 (401)' : '同步异常');
     if (fInfo) {
       if (fInfo.reason_type === 'VALIDATION_REQUIRED') anomalyPrefix = '需安全验证 (403)';
       else if (fInfo.reason_type === 'TOS_VIOLATION') anomalyPrefix = '反重力已封禁 (403)';
@@ -713,14 +746,10 @@ function renderAccountPool() {
         ? fInfo.title
         : ((q.error && String(q.error).trim())
             ? String(q.error).trim()
-            : (q.status === 'FORBIDDEN' ? 'Google 拒绝访问，账号已被限制使用 Antigravity' : '点击查看详细报错原因'))
+            : (statusNorm === 'FORBIDDEN'
+                ? 'Google 拒绝访问，账号已被限制使用 Antigravity'
+                : (statusNorm === 'ERROR' ? '网络或接口临时异常，点击查看详情' : '点击查看详细报错原因')))
     );
-    const safeEmail = escapeHtml(acc.email || '');
-    const safeName = escapeHtml(acc.name || 'Antigravity 用户');
-    const safeAvatar = acc.avatar ? escapeHtml(acc.avatar) : '';
-    const escapeJsAttr = (v) => escapeHtml(String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\r\n]+/g, ' '));
-    const safeIdJs = escapeJsAttr(acc.id);
-    const safeEmailJs = escapeJsAttr(acc.email);
     const anomalyBannerHtml = isAbnormal ? `
         <button type="button" class="account-anomaly-banner" onclick="showAccountStatusModal('${safeIdJs}')" title="点击查看完整异常原因与诊断详情">
           <span class="account-anomaly-tag">${anomalyPrefix}</span>
@@ -808,12 +837,21 @@ function renderAccountPool() {
                 <span class="quota-cell-label">周限</span>
                 ${gWReset ? `<span class="quota-cell-reset" title="${gWExact}">${gWReset}</span>` : ''}
               </div>
+              ${gW === null ? `
+              <div class="quota-cell-bar-wrap" title="${gWUnavailableTip}">
+                <div class="progress-track" style="height: 5px;">
+                  <div class="progress-fill" style="width: 0%;"></div>
+                </div>
+                <span class="quota-cell-val" style="color: var(--text-dim);">--</span>
+              </div>
+              ` : `
               <div class="quota-cell-bar-wrap" title="可用剩余: ${gW}%">
                 <div class="progress-track" style="height: 5px;">
                   <div class="progress-fill ${fillGW}" style="width: ${gW}%;"></div>
                 </div>
                 <span class="quota-cell-val">${gW}%</span>
               </div>
+              `}
             </div>
           </div>
         </div>
@@ -2902,7 +2940,7 @@ async function handleRefreshAbnormalQuotas() {
   const targets = allAccounts.filter(acc => {
     const q = acc.quota || {};
     const st = String(q.status || acc.status || '').toUpperCase();
-    return ['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) || Boolean(q.error);
+    return ['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) || (st !== 'EXHAUSTED' && Boolean(q.error));
   });
 
   if (!targets.length) {
@@ -2934,7 +2972,7 @@ async function handleRefreshAbnormalQuotas() {
         const q = (res && res.quota) || {};
         const st = String(q.status || '').toUpperCase();
         const fi = q.forbidden_info || {};
-        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && !q.error) {
+        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && (st === 'EXHAUSTED' || !q.error)) {
           recovered++;
         } else if (st === 'FORBIDDEN' || st === 'RESTRICTED') {
           if (fi.reason_type === 'VALIDATION_REQUIRED') needVerify++;
@@ -2996,7 +3034,7 @@ async function handleRefreshAllQuotas() {
         }
         const q = (res && res.quota) || {};
         const st = String(q.status || '').toUpperCase();
-        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && !q.error) {
+        if (res && res.success && !['FORBIDDEN', 'RESTRICTED', 'EXPIRED', 'ERROR'].includes(st) && (st === 'EXHAUSTED' || !q.error)) {
           okCount++;
         } else {
           abnCount++;
@@ -3173,7 +3211,7 @@ window.showAccountStatusModal = function(accountId) {
   const actionUrlEl = document.getElementById('diag-action-url-text');
 
   const q = acc.quota || {};
-  const status = q.status || 'HEALTHY';
+  const status = String(q.status || 'HEALTHY').toUpperCase();
   const tier = q.tier_display || q.tier || 'Google AI Free';
 
   if (emailEl) emailEl.textContent = acc.email || '未知邮箱';
@@ -3182,8 +3220,8 @@ window.showAccountStatusModal = function(accountId) {
 
   if (avatarEl) {
     avatarEl.innerHTML = acc.avatar 
-      ? `<img src="${acc.avatar}" alt="Avatar">`
-      : (acc.email || "A").charAt(0).toUpperCase();
+      ? `<img src="${escapeHtml(acc.avatar)}" alt="Avatar">`
+      : escapeHtml((acc.email || "A").charAt(0).toUpperCase());
   }
 
   // 状态识别与精细原因分类
@@ -3257,7 +3295,14 @@ window.showAccountStatusModal = function(accountId) {
   }
   if (errorTextEl) {
     const codePrefix = (fInfo && fInfo.reason_code) ? `[${fInfo.reason_code}] ` : '';
-    const detailTxt = rawErr || (status === 'FORBIDDEN' ? 'Google API 拒绝访问 (HTTP 403 Forbidden)：无访问权限或账号受限' : '无详细报错信息 (状态正常)');
+    const defaultDetail = status === 'FORBIDDEN'
+      ? 'Google API 拒绝访问 (HTTP 403 Forbidden)：无访问权限或账号受限'
+      : (status === 'EXHAUSTED'
+          ? '当前周期内模型配额已用尽，非账号权限问题，等待周期重置即可自动恢复'
+          : (status === 'ERROR'
+              ? '请求配额接口超时或网络通信受阻，非账号权限问题，请检查代理后重试'
+              : '无详细报错信息 (状态正常)'));
+    const detailTxt = rawErr || defaultDetail;
     errorTextEl.textContent = codePrefix && !detailTxt.includes(codePrefix.trim()) ? `${codePrefix}${detailTxt}` : detailTxt;
   }
 

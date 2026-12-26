@@ -2,15 +2,18 @@
   const READ_KEY = 'orbit_remote_read_mtimes_v1';
   const COLLAPSED_KEY = 'orbit_remote_collapsed_projects_v1';
   const MODEL_KEY = 'orbit_remote_model_v1';
+  const MODEL_LABEL_KEY = 'orbit_remote_model_label_v1';
   const THEME_KEY = 'orbit_remote_theme';
   const DRAFT_KEY = 'orbit_remote_drafts_v1';
   let readMtimes = {};
   let draftsMap = {};
   let initialCollapsed = [];
   let savedModelId = '';
+  let savedModelLabel = '';
   try { readMtimes = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch (_) {}
   try { draftsMap = JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}') || {}; } catch (_) {}
   try { savedModelId = String(localStorage.getItem(MODEL_KEY) || '').trim(); } catch (_) {}
+  try { savedModelLabel = String(localStorage.getItem(MODEL_LABEL_KEY) || '').trim(); } catch (_) {}
   try {
     const parsedCol = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]');
     if (Array.isArray(parsedCol)) initialCollapsed = parsedCol.map(x => String(x || '').trim()).filter(Boolean);
@@ -30,7 +33,7 @@
     poolAccounts: [],
     selectedSwitchAccountId: '',
     selectedModel: savedModelId,
-    selectedModelLabel: '',
+    selectedModelLabel: savedModelLabel,
     selectedProjectId: '',
     selectedProjectName: '默认项目',
     pendingAttachments: [],
@@ -615,7 +618,9 @@
   function renderModelDropdown() {
     const menu = $('model-dropdown-menu');
     const lbl = $('model-dropdown-label');
+    const triggerBtn = $('model-dropdown-btn');
     if (lbl) lbl.textContent = state.selectedModelLabel || '选择模型';
+    if (triggerBtn) triggerBtn.title = state.selectedModelLabel || '选择模型';
     if (!menu) return;
     menu.innerHTML = state.models.map(m => {
       const sel = m.id === state.selectedModel;
@@ -627,18 +632,24 @@
       `;
     }).join('');
     menu.querySelectorAll('.dropdown-item').forEach(btn => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
         const mid = btn.getAttribute('data-model-id');
         const found = state.models.find(x => x.id === mid);
         state.selectedModel = mid;
         state.selectedModelLabel = found ? found.label : mid;
         try { localStorage.setItem(MODEL_KEY, state.selectedModel || ''); } catch (_) {}
+        try { localStorage.setItem(MODEL_LABEL_KEY, state.selectedModelLabel || ''); } catch (_) {}
         renderModelDropdown();
         closeAllDropdowns();
         try {
           const res = await api('/api/remote/switch_model', {
             method: 'POST',
-            body: JSON.stringify({ id: state.selectedModel, label: state.selectedModelLabel }),
+            body: JSON.stringify({
+              id: state.selectedModel,
+              label: state.selectedModelLabel,
+              model_id: found && found.model_id ? found.model_id : '',
+            }),
           });
           const ok = !res || res.success !== false;
           toast((res && res.message) || (ok ? `已切换模型：${state.selectedModelLabel}` : '切换模型失败'), ok ? 'ok' : 'err');
@@ -680,15 +691,26 @@
       const res = await api('/api/remote/models');
       if (!res || !res.success || !Array.isArray(res.models)) return;
       state.models = res.models;
-      const preferred = (state.selectedModel && state.models.some(m => m.id === state.selectedModel))
-        ? state.selectedModel
-        : (res.default_model_id && state.models.some(m => m.id === res.default_model_id)
-          ? res.default_model_id
-          : (state.models[0] ? state.models[0].id : ''));
-      if (preferred) {
-        state.selectedModel = preferred;
-        const found = state.models.find(m => m.id === preferred);
-        state.selectedModelLabel = found ? found.label : preferred;
+      const findModel = (idOrKey, labelKey) => {
+        if (idOrKey) {
+          const exact = state.models.find(m => m.id === idOrKey || (m.model_id && m.model_id === idOrKey));
+          if (exact) return exact;
+        }
+        if (labelKey) {
+          const byLbl = state.models.find(m => m.label === labelKey);
+          if (byLbl) return byLbl;
+        }
+        return null;
+      };
+      const matched = findModel(state.selectedModel, state.selectedModelLabel)
+        || findModel(res.default_model_id, '')
+        || state.models[0]
+        || null;
+      if (matched) {
+        state.selectedModel = matched.id;
+        state.selectedModelLabel = matched.label || matched.id;
+        try { localStorage.setItem(MODEL_KEY, state.selectedModel || ''); } catch (_) {}
+        try { localStorage.setItem(MODEL_LABEL_KEY, state.selectedModelLabel || ''); } catch (_) {}
       }
       renderModelDropdown();
     } catch (_) {}
@@ -2065,6 +2087,12 @@
     });
   }
   bindDropdown('model-dropdown', 'model-dropdown-btn');
+  if ($('model-dropdown-btn')) {
+    $('model-dropdown-btn').addEventListener('click', () => {
+      const isFallback = !state.models.length || state.models.every(m => ['pro', 'flash', 'flash_lite'].includes(m.id));
+      if (isFallback) loadModels();
+    });
+  }
   bindDropdown('project-dropdown', 'project-dropdown-btn');
   document.addEventListener('click', closeAllDropdowns);
 
@@ -2130,16 +2158,19 @@
   function getAccountStatusLabel(acc) {
     if (acc.is_active) return { text: '当前', cls: 'active' };
     const fInfo = acc.forbidden_info && typeof acc.forbidden_info === 'object' ? acc.forbidden_info : null;
+    const stUpper = String(acc.status || '').toUpperCase();
     if (fInfo) {
       const isVerify = fInfo.reason_type === 'VALIDATION_REQUIRED';
       return { text: fInfo.short_tag || (isVerify ? '待验证' : '受限'), cls: isVerify ? 'warn' : 'err' };
     }
-    if (acc.error || String(acc.status || '').toUpperCase() === 'FORBIDDEN') return { text: '受限', cls: 'err' };
-    const st = String(acc.status || '').toLowerCase();
-    if (st === 'exhausted' || (acc.claude_5h_percent === 0 && acc.gemini_5h_percent === 0)) {
+    if (stUpper === 'FORBIDDEN' || stUpper === 'RESTRICTED') return { text: '受限', cls: 'err' };
+    if (stUpper === 'EXPIRED') return { text: '已失效', cls: 'err' };
+    if (stUpper === 'EXHAUSTED' || (acc.claude_5h_percent === 0 && acc.gemini_5h_percent === 0)) {
       return { text: '耗尽', cls: 'err' };
     }
-    if (st === 'warning' || st === 'low') return { text: '紧张', cls: 'warn' };
+    if (stUpper === 'ERROR') return { text: '异常', cls: 'err' };
+    if (stUpper === 'WARNING' || stUpper === 'LOW') return { text: '紧张', cls: 'warn' };
+    if (acc.error) return { text: '异常', cls: 'err' };
     return { text: '可用', cls: 'ok' };
   }
 

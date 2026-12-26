@@ -468,7 +468,7 @@ class AccountPoolManager:
         pct_vals = []
         for key in ("five_hour_percent", "claude_5h_percent", "gemini_5h_percent", "five_hour_pct"):
             val = q.get(key)
-            if val is not None and isinstance(val, (int, float)):
+            if val is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
                 pct_vals.append(float(val))
         if pct_vals:
             return min(pct_vals)
@@ -476,7 +476,7 @@ class AccountPoolManager:
         frac_vals = []
         for key in ("five_hour_fraction", "claude_5h_fraction", "gemini_5h_fraction"):
             val = q.get(key)
-            if val is not None and isinstance(val, (int, float)):
+            if val is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
                 frac_vals.append(float(val) * 100.0)
         if frac_vals:
             return min(frac_vals)
@@ -486,7 +486,7 @@ class AccountPoolManager:
 
     @staticmethod
     def get_account_weekly_pct(acc: Optional[Dict[str, Any]]) -> float:
-        """获取账号周度剩余配额百分比 (0.0 - 100.0)，取各模型周度木桶最小值"""
+        """获取账号周度剩余配额百分比 (0.0 - 100.0)，取各模型周度木桶最小值（自动忽略 None）"""
         if not acc:
             return 0.0
         q = acc.get("quota", {})
@@ -495,14 +495,14 @@ class AccountPoolManager:
         pct_vals = []
         for key in ("weekly_percent", "claude_weekly_percent", "gemini_weekly_percent", "weekly_pct"):
             val = q.get(key)
-            if val is not None and isinstance(val, (int, float)):
+            if val is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
                 pct_vals.append(float(val))
         if pct_vals:
             return min(pct_vals)
         frac_vals = []
         for key in ("weekly_fraction", "claude_weekly_fraction", "gemini_weekly_fraction"):
             val = q.get(key)
-            if val is not None and isinstance(val, (int, float)):
+            if val is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
                 frac_vals.append(float(val) * 100.0)
         if frac_vals:
             return min(frac_vals)
@@ -1187,14 +1187,275 @@ class AccountPoolManager:
             "raw_message": err_msg,
         }
 
+    @staticmethod
+    def _parse_quota_summary_groups(summary_data: Any) -> Dict[str, Any]:
+        """解析 cloud/local RetrieveUserQuotaSummary 返回的 groups/buckets 为标准 Claude/Gemini 5h 与周度配额"""
+        parsed: Dict[str, Any] = {
+            "claude_found": False,
+            "claude_5h_found": False,
+            "claude_weekly_found": False,
+            "gemini_found": False,
+            "gemini_5h_found": False,
+            "gemini_weekly_found": False,
+            "claude_5h_percent": None,
+            "claude_5h_reset": "",
+            "claude_weekly_percent": None,
+            "claude_weekly_reset": "",
+            "gemini_5h_percent": None,
+            "gemini_5h_reset": "",
+            "gemini_weekly_percent": None,
+            "gemini_weekly_reset": "",
+            "five_hour_fraction": None,
+            "five_hour_percent": None,
+            "five_hour_reset": "",
+            "weekly_fraction": None,
+            "weekly_percent": None,
+            "weekly_reset": "",
+        }
+        if not isinstance(summary_data, dict):
+            return parsed
+
+        groups = summary_data.get("groups") or []
+        if not groups and isinstance(summary_data.get("response"), dict):
+            groups = summary_data["response"].get("groups", [])
+        if not groups and isinstance(summary_data.get("data"), dict):
+            groups = summary_data["data"].get("groups", [])
+        if not isinstance(groups, list):
+            return parsed
+
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            g_name = (group.get("displayName") or group.get("name") or "").lower()
+            is_gemini_group = "gemini" in g_name
+            is_claude_group = ("claude" in g_name) or ("3p" in g_name) or ("gpt" in g_name)
+
+            for bucket in group.get("buckets", []) or []:
+                if not isinstance(bucket, dict):
+                    continue
+                b_id = (bucket.get("bucketId") or "").lower()
+                d_name = (bucket.get("displayName") or "").lower()
+                window = (bucket.get("window") or bucket.get("period") or "").lower()
+                frac = bucket.get("remainingFraction")
+                reset = bucket.get("resetTime") or ""
+                if frac is None:
+                    # Proto3 中 0.0 为默认值在 JSON 序列化时被省略
+                    if reset or b_id:
+                        frac = 0.0
+                    else:
+                        frac = 1.0
+
+                try:
+                    frac_f = float(frac)
+                except (ValueError, TypeError):
+                    frac_f = 1.0
+                percent = max(0, min(100, int(round(frac_f * 100))))
+                is_5h = ("5h" in window or "5h" in b_id or "five" in d_name or "5 hour" in d_name or "5-hour" in window)
+                is_weekly = ("week" in window or "week" in b_id or "week" in d_name or "7d" in window)
+
+                is_gemini = is_gemini_group or ("gemini" in b_id)
+                is_claude = is_claude_group or ("claude" in b_id) or ("3p" in b_id) or ("gpt" in b_id)
+
+                if is_gemini:
+                    parsed["gemini_found"] = True
+                    if is_5h:
+                        parsed["gemini_5h_found"] = True
+                        parsed["gemini_5h_percent"] = percent
+                        parsed["gemini_5h_reset"] = reset
+                    elif is_weekly:
+                        parsed["gemini_weekly_found"] = True
+                        parsed["gemini_weekly_percent"] = percent
+                        parsed["gemini_weekly_reset"] = reset
+
+                if is_claude or not is_gemini:
+                    parsed["claude_found"] = True
+                    if is_5h:
+                        parsed["claude_5h_found"] = True
+                        parsed["claude_5h_percent"] = percent
+                        parsed["claude_5h_reset"] = reset
+                    elif is_weekly:
+                        parsed["claude_weekly_found"] = True
+                        parsed["claude_weekly_percent"] = percent
+                        parsed["claude_weekly_reset"] = reset
+
+                if is_5h:
+                    if parsed["five_hour_fraction"] is None or frac_f < parsed["five_hour_fraction"]:
+                        parsed["five_hour_fraction"] = frac_f
+                    if parsed["five_hour_percent"] is None or percent < parsed["five_hour_percent"]:
+                        parsed["five_hour_percent"] = percent
+                        if reset:
+                            parsed["five_hour_reset"] = reset
+                    elif not parsed["five_hour_reset"] and reset:
+                        parsed["five_hour_reset"] = reset
+                elif is_weekly:
+                    if parsed["weekly_fraction"] is None or frac_f < parsed["weekly_fraction"]:
+                        parsed["weekly_fraction"] = frac_f
+                    if parsed["weekly_percent"] is None or percent < parsed["weekly_percent"]:
+                        parsed["weekly_percent"] = percent
+                        if reset:
+                            parsed["weekly_reset"] = reset
+                    elif not parsed["weekly_reset"] and reset:
+                        parsed["weekly_reset"] = reset
+
+        return parsed
+
+    @classmethod
+    def fetch_local_ls_quota_summary(cls, expected_email: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """零外网开销查询本地运行中 language_server 的 RetrieveUserQuotaSummary（严格校验邮箱与当前活跃账号一致）"""
+        target_email = str(expected_email or "").strip().lower()
+        if not target_email or target_email in ("unknown@gmail.com", "external@gmail.com", "google_user@gmail.com"):
+            return None
+        try:
+            import ssl
+            from .localization import LocalizationManager
+
+            ls_info = LocalizationManager.get_live_language_server_info()
+            if not isinstance(ls_info, dict):
+                return None
+            us = ls_info.get("user_status")
+            live_email = str((us or {}).get("email") or "").strip().lower() if isinstance(us, dict) else ""
+            if not live_email or live_email != target_email:
+                return None
+
+            scheme = ls_info.get("scheme")
+            port = ls_info.get("port")
+            csrf = ls_info.get("csrf")
+            if not scheme or not port or not csrf:
+                return None
+
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+                "x-codeium-csrf-token": csrf,
+            }
+            url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+            req = urllib.request.Request(url, data=b"{}", headers=headers, method="POST")
+            with opener.open(req, timeout=2.0) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(body, dict):
+                return body
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _recompute_quota_aggregates_and_status(
+        cls,
+        quota_result: Dict[str, Any],
+        preserve_exhausted: bool = False,
+    ) -> None:
+        """统一汇总 5h/周限木桶最小值与健康状态（<=0% 或显式 429 为 EXHAUSTED，0%<x<40% 为 LOW，>=40% 为 HEALTHY）"""
+        if not isinstance(quota_result, dict):
+            return
+        if quota_result.get("status") in ("EXPIRED", "ERROR", "FORBIDDEN"):
+            return
+
+        five_h_vals = [
+            v for v in (
+                quota_result.get("claude_5h_percent"),
+                quota_result.get("gemini_5h_percent"),
+            )
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        if five_h_vals:
+            min_5h = int(round(min(five_h_vals)))
+            quota_result["five_hour_percent"] = min_5h
+            quota_result["five_hour_fraction"] = min_5h / 100.0
+            quota_result["five_hour_pct"] = min_5h
+
+        weekly_vals = [
+            v for v in (
+                quota_result.get("claude_weekly_percent"),
+                quota_result.get("gemini_weekly_percent"),
+            )
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        if weekly_vals:
+            min_wk = int(round(min(weekly_vals)))
+            quota_result["weekly_percent"] = min_wk
+            quota_result["weekly_fraction"] = min_wk / 100.0
+            quota_result["weekly_pct"] = min_wk
+
+        pct_dims = [
+            v for v in (
+                quota_result.get("five_hour_percent"),
+                quota_result.get("weekly_percent"),
+                quota_result.get("claude_5h_percent"),
+                quota_result.get("claude_weekly_percent"),
+                quota_result.get("gemini_5h_percent"),
+                quota_result.get("gemini_weekly_percent"),
+            )
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        min_percent = min(pct_dims) if pct_dims else 100
+        if min_percent <= 0 or (preserve_exhausted and quota_result.get("status") == "EXHAUSTED"):
+            quota_result["status"] = "EXHAUSTED"
+        elif min_percent < 40:
+            quota_result["status"] = "LOW"
+        else:
+            quota_result["status"] = "HEALTHY"
+
+    @classmethod
+    def _enrich_quota_with_local_ls(
+        cls,
+        quota_result: Dict[str, Any],
+        account_email: Optional[str],
+    ) -> bool:
+        """若刷新对象正是本地 language_server 当前活跃账号，通过本地 RetrieveUserQuotaSummary 补全精确的 Gemini & Claude 5h/周限"""
+        if not isinstance(quota_result, dict) or not account_email:
+            return False
+        if quota_result.get("status") in ("EXPIRED", "ERROR", "FORBIDDEN"):
+            return False
+
+        local_summary = cls.fetch_local_ls_quota_summary(account_email)
+        if not local_summary:
+            return False
+
+        parsed = cls._parse_quota_summary_groups(local_summary)
+        if not (parsed["gemini_found"] or parsed["claude_found"]):
+            return False
+
+        if parsed["gemini_5h_found"]:
+            quota_result["gemini_5h_percent"] = parsed["gemini_5h_percent"]
+            quota_result["gemini_5h_reset"] = parsed["gemini_5h_reset"]
+        if parsed["gemini_weekly_found"]:
+            quota_result["gemini_weekly_percent"] = parsed["gemini_weekly_percent"]
+            quota_result["gemini_weekly_reset"] = parsed["gemini_weekly_reset"]
+            quota_result["gemini_weekly_available"] = True
+
+        if parsed["claude_5h_found"]:
+            quota_result["claude_5h_percent"] = parsed["claude_5h_percent"]
+            quota_result["claude_5h_reset"] = parsed["claude_5h_reset"]
+        if parsed["claude_weekly_found"]:
+            quota_result["claude_weekly_percent"] = parsed["claude_weekly_percent"]
+            quota_result["claude_weekly_reset"] = parsed["claude_weekly_reset"]
+
+        if parsed["five_hour_reset"]:
+            quota_result["five_hour_reset"] = parsed["five_hour_reset"]
+        if parsed["weekly_reset"]:
+            quota_result["weekly_reset"] = parsed["weekly_reset"]
+
+        was_exhausted = quota_result.get("status") == "EXHAUSTED"
+        cls._recompute_quota_aggregates_and_status(quota_result, preserve_exhausted=was_exhausted)
+        return True
+
     @classmethod
     def fetch_account_quota_data(
         cls,
         access_token: str,
         project_id: Optional[str] = None,
         check_inference: bool = True,
+        account_email: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """深度查询账号额度（订阅计划、5h额度、周度额度、各模型额度及推理权限探活），杜绝 403 受限账号假正常"""
+        """深度查询账号额度（订阅计划、5h额度、周度额度、各模型额度及推理权限探活），杜绝 403 受限账号假正常与限流误判"""
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
@@ -1219,6 +1480,7 @@ class AccountPoolManager:
             "gemini_5h_reset": "",
             "gemini_weekly_percent": 100,
             "gemini_weekly_reset": "",
+            "gemini_weekly_available": True,
             "models": {},
             "raw_credits": [],
             "last_refreshed": int(time.time()),
@@ -1236,6 +1498,35 @@ class AccountPoolManager:
             if not err_msg and raw_text:
                 err_msg = raw_text.strip()
             return err_msg or default_msg
+
+        def _is_quota_or_rate_limit_error(http_code: int, resp_data: Any, raw_text: str) -> bool:
+            """防御性识别 429 / 配额耗尽 / 频率限制报错（即使误包在 HTTP 403 中也绝不误判为 FORBIDDEN 权限受限）"""
+            if http_code == 429:
+                return True
+            parts = [str(raw_text or "")]
+            if isinstance(resp_data, dict):
+                err_obj = resp_data.get("error")
+                if isinstance(err_obj, dict):
+                    parts.append(str(err_obj.get("status") or ""))
+                    parts.append(str(err_obj.get("message") or ""))
+                    details = err_obj.get("details")
+                    if isinstance(details, list):
+                        for d in details:
+                            if isinstance(d, dict):
+                                parts.append(str(d.get("reason") or ""))
+                elif isinstance(err_obj, str):
+                    parts.append(err_obj)
+            hay = " ".join(parts).lower()
+            return any(
+                k in hay
+                for k in (
+                    "resource_exhausted",
+                    "quota",
+                    "rate limit",
+                    "rate_limit",
+                    "too many requests",
+                )
+            )
 
         def _finalize_status(
             status_code: str,
@@ -1261,7 +1552,7 @@ class AccountPoolManager:
             quota_result["tier"] = quota_result["tier_display"]
             return quota_result
 
-        # 1. 查询 loadCodeAssist 识别订阅计划与账号准入资格 (严格拦截 403 受限与 ineligibleTiers)
+        # 1. 查询 loadCodeAssist 识别订阅计划与账号准入资格 (严格拦截 403 受限与全局账号级 ineligibleTiers)
         assist_ineligible: List[Dict[str, Any]] = []
         try:
             assist_payload = {
@@ -1286,7 +1577,11 @@ class AccountPoolManager:
             )
             if code == 401:
                 return _finalize_status("EXPIRED", "登录凭据已过期，请重新登录")
-            if code == 403 or "PERMISSION_DENIED" in (assist_err or ""):
+            if _is_quota_or_rate_limit_error(code, assist_data, assist_err):
+                quota_result["status"] = "EXHAUSTED"
+                quota_result["five_hour_fraction"] = 0.0
+                quota_result["five_hour_percent"] = 0
+            elif code == 403 or "PERMISSION_DENIED" in (assist_err or ""):
                 err_txt = _extract_api_error(assist_data, assist_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
                 return _finalize_status(
                     "FORBIDDEN",
@@ -1320,26 +1615,28 @@ class AccountPoolManager:
                     elif isinstance(proj, dict) and proj.get("id"):
                         quota_result["project_id"] = proj.get("id")
 
-                # 短路检测：若 ineligibleTiers 已明确返回账号级拦截码（如 VALIDATION_REQUIRED / 封禁 / 地区受限），
-                # 或账号无任何有效订阅/免费资格，直接返回 FORBIDDEN 并提取验证/申诉链接，跳过后续 3 次无效请求以提速并降低风控风险。
-                hard_block_codes = (
+                # 短路检测：当账号已具备 paid_tier 或 current_tier 时，其他未购入套餐的 DISABLED/ineligible 条目
+                # 不得误判为账号级 FORBIDDEN；仅当无任何有效 tier 或存在明确全局账号级拦截码时才拦截。
+                global_hard_block_codes = (
                     "VALIDATION_REQUIRED",
                     "TOS_VIOLATION",
                     "ACCOUNT_SUSPENDED",
                     "SUSPENDED",
                     "BANNED",
-                    "DISABLED",
                     "UNSUPPORTED_REGION",
                     "UNSUPPORTED_LOCATION",
                 )
-                has_hard_block = any(
-                    any(k in str(item.get("reasonCode") or "").upper() for k in hard_block_codes)
-                    or bool(item.get("validationUrl"))
+                hard_block_items = [
+                    item
                     for item in assist_ineligible
-                )
+                    if any(k in str(item.get("reasonCode") or "").upper() for k in global_hard_block_codes)
+                    or bool(item.get("validationUrl"))
+                ]
+                has_hard_block = bool(hard_block_items)
                 if has_hard_block or (not paid_tier and not current_tier and len(assist_ineligible) > 0):
+                    block_items = hard_block_items if has_hard_block else assist_ineligible
                     reasons = []
-                    for item in assist_ineligible:
+                    for item in block_items:
                         r_code = str(item.get("reasonCode") or "").strip()
                         r_msg = str(item.get("validationErrorMessage") or item.get("reasonMessage") or "").strip()
                         if r_msg or r_code:
@@ -1348,14 +1645,20 @@ class AccountPoolManager:
                     return _finalize_status(
                         "FORBIDDEN",
                         reason_text,
-                        forbidden_info=cls.classify_forbidden_error(None, reason_text, ineligible_tiers=assist_ineligible),
+                        forbidden_info=cls.classify_forbidden_error(None, reason_text, ineligible_tiers=block_items),
                     )
+                if paid_tier or current_tier:
+                    # 有效 Pro/Free 账号下残留的无关未拥有套餐 ineligible 条目不应污染后续 403 分类
+                    assist_ineligible = []
         except Exception:
             pass
 
         # 2. 查询 retrieveUserQuotaSummary 获取 Claude 与 Gemini 的 5h 和 周度额度
         claude_found = False
+        claude_5h_found = False
         gemini_found = False
+        gemini_5h_found = False
+        gemini_weekly_found = False
         code, summary_data, err_text = cls._make_request(
             "POST",
             f"{CLOUD_CODE_PROD_URL}/v1internal:retrieveUserQuotaSummary",
@@ -1377,14 +1680,16 @@ class AccountPoolManager:
 
         if code == 401:
             return _finalize_status("EXPIRED", "登录授权已失效，请重新登录或更新 Token")
-        elif code == 429 or "RESOURCE_EXHAUSTED" in err_text:
+        elif _is_quota_or_rate_limit_error(code, summary_data, err_text):
             quota_result["five_hour_fraction"] = 0.0
             quota_result["five_hour_percent"] = 0
             quota_result["claude_5h_percent"] = 0
             quota_result["gemini_5h_percent"] = 0
             quota_result["status"] = "EXHAUSTED"
             claude_found = True
+            claude_5h_found = True
             gemini_found = True
+            gemini_5h_found = True
         elif code == 403 or "PERMISSION_DENIED" in (err_text or ""):
             s_msg = _extract_api_error(summary_data, err_text, "Google API 拒绝访问 (403 Forbidden)：无访问权限或账号受限")
             return _finalize_status(
@@ -1393,81 +1698,60 @@ class AccountPoolManager:
                 forbidden_info=cls.classify_forbidden_error(summary_data, err_text or s_msg, ineligible_tiers=assist_ineligible),
             )
         elif code == 200 and isinstance(summary_data, dict):
-            groups = summary_data.get("groups") or []
-            if not groups and isinstance(summary_data.get("response"), dict):
-                groups = summary_data["response"].get("groups", [])
-            if not groups and isinstance(summary_data.get("data"), dict):
-                groups = summary_data["data"].get("groups", [])
+            parsed = cls._parse_quota_summary_groups(summary_data)
+            claude_found = parsed["claude_found"]
+            claude_5h_found = parsed["claude_5h_found"]
+            gemini_found = parsed["gemini_found"]
+            gemini_5h_found = parsed["gemini_5h_found"]
+            gemini_weekly_found = parsed["gemini_weekly_found"]
 
-            for group in groups:
-                g_name = (group.get("displayName") or group.get("name") or "").lower()
-                is_gemini_group = "gemini" in g_name
-                is_claude_group = ("claude" in g_name) or ("3p" in g_name) or ("gpt" in g_name)
+            if parsed["claude_5h_found"]:
+                quota_result["claude_5h_percent"] = parsed["claude_5h_percent"]
+                quota_result["claude_5h_reset"] = parsed["claude_5h_reset"]
+            if parsed["claude_weekly_found"]:
+                quota_result["claude_weekly_percent"] = parsed["claude_weekly_percent"]
+                quota_result["claude_weekly_reset"] = parsed["claude_weekly_reset"]
+            if parsed["gemini_5h_found"]:
+                quota_result["gemini_5h_percent"] = parsed["gemini_5h_percent"]
+                quota_result["gemini_5h_reset"] = parsed["gemini_5h_reset"]
+            if parsed["gemini_weekly_found"]:
+                quota_result["gemini_weekly_percent"] = parsed["gemini_weekly_percent"]
+                quota_result["gemini_weekly_reset"] = parsed["gemini_weekly_reset"]
+                quota_result["gemini_weekly_available"] = True
 
-                for bucket in group.get("buckets", []):
-                    b_id = (bucket.get("bucketId") or "").lower()
-                    d_name = (bucket.get("displayName") or "").lower()
-                    window = (bucket.get("window") or bucket.get("period") or "").lower()
-                    frac = bucket.get("remainingFraction")
-                    reset = bucket.get("resetTime") or ""
-                    if frac is None:
-                        # Proto3 中 0.0 为默认值在 JSON 序列化时被省略
-                        if reset or b_id:
-                            frac = 0.0
-                        else:
-                            frac = 1.0
-
-                    percent = max(0, min(100, int(round(float(frac) * 100))))
-                    is_5h = ("5h" in window or "5h" in b_id or "five" in d_name or "5 hour" in d_name or "5-hour" in window)
-                    is_weekly = ("week" in window or "week" in b_id or "week" in d_name or "7d" in window)
-
-                    is_gemini = is_gemini_group or ("gemini" in b_id)
-                    is_claude = is_claude_group or ("claude" in b_id) or ("3p" in b_id) or ("gpt" in b_id)
-
-                    if is_gemini:
-                        gemini_found = True
-                        if is_5h:
-                            quota_result["gemini_5h_percent"] = percent
-                            quota_result["gemini_5h_reset"] = reset
-                        elif is_weekly:
-                            quota_result["gemini_weekly_percent"] = percent
-                            quota_result["gemini_weekly_reset"] = reset
-
-                    if is_claude or not is_gemini:
-                        claude_found = True
-                        if is_5h:
-                            quota_result["claude_5h_percent"] = percent
-                            quota_result["claude_5h_reset"] = reset
-                        elif is_weekly:
-                            quota_result["claude_weekly_percent"] = percent
-                            quota_result["claude_weekly_reset"] = reset
-
-                    # 通用限额取低值
-                    if is_5h:
-                        quota_result["five_hour_fraction"] = min(quota_result["five_hour_fraction"], float(frac))
-                        quota_result["five_hour_percent"] = min(quota_result["five_hour_percent"], percent)
-                        if not quota_result["five_hour_reset"] and reset:
-                            quota_result["five_hour_reset"] = reset
-                    elif is_weekly:
-                        quota_result["weekly_fraction"] = min(quota_result["weekly_fraction"], float(frac))
-                        quota_result["weekly_percent"] = min(quota_result["weekly_percent"], percent)
-                        if not quota_result["weekly_reset"] and reset:
-                            quota_result["weekly_reset"] = reset
+            if parsed["five_hour_fraction"] is not None:
+                quota_result["five_hour_fraction"] = min(quota_result["five_hour_fraction"], parsed["five_hour_fraction"])
+            if parsed["five_hour_percent"] is not None:
+                quota_result["five_hour_percent"] = min(quota_result["five_hour_percent"], parsed["five_hour_percent"])
+            if not quota_result["five_hour_reset"] and parsed["five_hour_reset"]:
+                quota_result["five_hour_reset"] = parsed["five_hour_reset"]
+            if parsed["weekly_fraction"] is not None:
+                quota_result["weekly_fraction"] = min(quota_result["weekly_fraction"], parsed["weekly_fraction"])
+            if parsed["weekly_percent"] is not None:
+                quota_result["weekly_percent"] = min(quota_result["weekly_percent"], parsed["weekly_percent"])
+            if not quota_result["weekly_reset"] and parsed["weekly_reset"]:
+                quota_result["weekly_reset"] = parsed["weekly_reset"]
         elif code == 0:
             quota_result["status"] = "ERROR"
             quota_result["error"] = err_text
 
-        # 若未独立返回，默认继承通用额度
-        if not claude_found and quota_result["status"] == "HEALTHY":
-            quota_result["claude_5h_percent"] = quota_result["five_hour_percent"]
-            quota_result["claude_5h_reset"] = quota_result["five_hour_reset"]
-            quota_result["claude_weekly_percent"] = quota_result["weekly_percent"]
-            quota_result["claude_weekly_reset"] = quota_result["weekly_reset"]
-        if not gemini_found and quota_result["status"] == "HEALTHY":
-            quota_result["gemini_5h_percent"] = quota_result["five_hour_percent"]
-            quota_result["gemini_5h_reset"] = quota_result["five_hour_reset"]
-            quota_result["gemini_weekly_percent"] = quota_result["weekly_percent"]
-            quota_result["gemini_weekly_reset"] = quota_result["weekly_reset"]
+        # 若云端 retrieveUserQuotaSummary 返回了 Claude 但未返回 Gemini 周限（aicode-consumers 常见行为），
+        # 绝不把 Claude 周限复制到 Gemini 周限，而是如实标记 gemini_weekly_available=False / gemini_weekly_percent=None
+        if quota_result["status"] == "HEALTHY":
+            if not claude_found:
+                quota_result["claude_5h_percent"] = quota_result["five_hour_percent"]
+                quota_result["claude_5h_reset"] = quota_result["five_hour_reset"]
+                quota_result["claude_weekly_percent"] = quota_result["weekly_percent"]
+                quota_result["claude_weekly_reset"] = quota_result["weekly_reset"]
+            if claude_found and not gemini_weekly_found:
+                quota_result["gemini_weekly_available"] = False
+                quota_result["gemini_weekly_percent"] = None
+                quota_result["gemini_weekly_reset"] = ""
+            elif not gemini_found and not claude_found:
+                quota_result["gemini_5h_percent"] = quota_result["five_hour_percent"]
+                quota_result["gemini_5h_reset"] = quota_result["five_hour_reset"]
+                quota_result["gemini_weekly_percent"] = quota_result["weekly_percent"]
+                quota_result["gemini_weekly_reset"] = quota_result["weekly_reset"]
 
         # 3. 查询 fetchAvailableModels 获取各模型独立配额并相互校准
         m_code, models_data, m_err = cls._make_request(
@@ -1477,7 +1761,7 @@ class AccountPoolManager:
             json_data={},
             timeout=12
         )
-        if m_code != 200 and m_code != 401 and m_code != 403:
+        if m_code != 200 and m_code != 401 and m_code != 403 and m_code != 429:
             fb_m_code, fb_m_data, fb_m_err = cls._make_request(
                 "POST",
                 f"{CLOUD_CODE_FALLBACK_URL}/v1internal:fetchAvailableModels",
@@ -1489,6 +1773,15 @@ class AccountPoolManager:
                 m_code, models_data, m_err = fb_m_code, fb_m_data, fb_m_err
         if m_code == 401:
             return _finalize_status("EXPIRED", "登录授权已失效，请重新登录或更新 Token")
+        elif _is_quota_or_rate_limit_error(m_code, models_data, m_err):
+            quota_result["status"] = "EXHAUSTED"
+            quota_result["five_hour_fraction"] = 0.0
+            quota_result["five_hour_percent"] = 0
+            quota_result["claude_5h_percent"] = 0
+            quota_result["gemini_5h_percent"] = 0
+            for m_id in quota_result.get("models", {}):
+                quota_result["models"][m_id]["percent"] = 0
+                quota_result["models"][m_id]["remainingFraction"] = 0.0
         elif m_code == 403 or "PERMISSION_DENIED" in (m_err or ""):
             m_msg = _extract_api_error(models_data, m_err, "Google API 拒绝访问 (403 Forbidden)：账号已被限制使用 Antigravity")
             return _finalize_status(
@@ -1522,37 +1815,44 @@ class AccountPoolManager:
             gemini_models = [m for mid, m in quota_result["models"].items() if "gemini" in mid]
             if claude_models:
                 min_c = min(m["percent"] for m in claude_models)
-                if min_c < quota_result["claude_5h_percent"]:
+                if (not claude_5h_found) or (min_c < quota_result["claude_5h_percent"]):
                     quota_result["claude_5h_percent"] = min_c
                     for m in claude_models:
                         if m["percent"] == min_c and m.get("resetTime"):
                             quota_result["claude_5h_reset"] = m["resetTime"]
                             break
+                    claude_5h_found = True
             if gemini_models:
                 min_g = min(m["percent"] for m in gemini_models)
-                if min_g < quota_result["gemini_5h_percent"]:
+                if (not gemini_5h_found) or (min_g < quota_result["gemini_5h_percent"]):
                     quota_result["gemini_5h_percent"] = min_g
                     for m in gemini_models:
                         if m["percent"] == min_g and m.get("resetTime"):
                             quota_result["gemini_5h_reset"] = m["resetTime"]
                             break
-        elif m_code == 429:
-            quota_result["status"] = "EXHAUSTED"
-            quota_result["five_hour_fraction"] = 0.0
-            quota_result["five_hour_percent"] = 0
-            quota_result["claude_5h_percent"] = 0
-            quota_result["gemini_5h_percent"] = 0
-            for m_id in quota_result.get("models", {}):
-                quota_result["models"][m_id]["percent"] = 0
-                quota_result["models"][m_id]["remainingFraction"] = 0.0
+                    gemini_5h_found = True
         elif code not in (200, 401, 403, 429) and m_code not in (200, 401, 403, 429):
             quota_result["status"] = "ERROR"
             quota_result["error"] = err_text or m_err or f"配额服务返回异常状态码 ({code}/{m_code})"
 
+        # 若调用方直接传入了 account_email 且匹配本地 language_server 活跃账号，先通过本地进程补全精确 Gemini/Claude 额度
+        if account_email and quota_result["status"] not in ("EXPIRED", "ERROR", "FORBIDDEN"):
+            cls._enrich_quota_with_local_ls(quota_result, account_email)
+
         # 4. 轻量推理权限探活 (v1internal:generateContent, maxOutputTokens=1)
         # Google 对 ToS 封禁/受限账号在 loadCodeAssist / retrieveUserQuotaSummary / fetchAvailableModels 均可能返回 200，
-        # 只有在真正调用 generateContent 时才返回 403 PERMISSION_DENIED，因此必须执行一次极轻量推理探活以彻底杜绝假正常。
-        if check_inference and quota_result["status"] not in ["EXPIRED", "ERROR", "FORBIDDEN"]:
+        # 只有在真正调用 generateContent 时才返回 403 PERMISSION_DENIED，因此必须执行一次极轻量推理探活以彻底杜绝假正常；
+        # 但对于已耗尽（EXHAUSTED 或 5h 任意维度 <= 0%）的账号严禁再调用 generateContent，避免触发限流并被误标为权限问题。
+        min_5h_for_probe = min(
+            quota_result["five_hour_percent"],
+            quota_result["claude_5h_percent"],
+            quota_result["gemini_5h_percent"],
+        )
+        if (
+            check_inference
+            and quota_result["status"] not in ["EXPIRED", "ERROR", "FORBIDDEN", "EXHAUSTED"]
+            and min_5h_for_probe > 0
+        ):
             probe_proj = quota_result.get("project_id") or ""
             probe_payload: Dict[str, Any] = {
                 "model": "gemini-2.5-flash",
@@ -1573,6 +1873,12 @@ class AccountPoolManager:
             g_err_l = (g_err or "").lower()
             if g_code == 401:
                 return _finalize_status("EXPIRED", "登录授权已失效 (401)，请重新登录或更新 Token")
+            elif _is_quota_or_rate_limit_error(g_code, g_data, g_err):
+                quota_result["status"] = "EXHAUSTED"
+                quota_result["five_hour_fraction"] = 0.0
+                quota_result["five_hour_percent"] = 0
+                quota_result["gemini_5h_percent"] = 0
+                quota_result.pop("forbidden_info", None)
             elif g_code == 403 or "permission_denied" in g_err_l or "violation of terms of service" in g_err_l or "disabled in this account" in g_err_l:
                 detail_msg = _extract_api_error(
                     g_data,
@@ -1587,7 +1893,7 @@ class AccountPoolManager:
             elif g_code == 200:
                 quota_result["inference_verified_at"] = int(time.time())
 
-        # 综合评定健康度 (低于15%极低/耗尽，低于40%紧张，>=40%健康充足)
+        # 综合评定健康度 (<=0% 或 429 耗尽，0%<x<40% 紧张，>=40% 健康充足；自动忽略 None)
         if quota_result["status"] not in ["EXPIRED", "ERROR", "FORBIDDEN"]:
             quota_result["five_hour_percent"] = min(
                 quota_result["five_hour_percent"],
@@ -1598,15 +1904,19 @@ class AccountPoolManager:
                 quota_result["five_hour_fraction"],
                 quota_result["five_hour_percent"] / 100.0,
             )
-            min_percent = min(
-                quota_result["five_hour_percent"],
-                quota_result["weekly_percent"],
-                quota_result["claude_5h_percent"],
-                quota_result["gemini_5h_percent"],
-            )
+            pct_dims = [
+                v for v in (
+                    quota_result.get("five_hour_percent"),
+                    quota_result.get("weekly_percent"),
+                    quota_result.get("claude_5h_percent"),
+                    quota_result.get("claude_weekly_percent"),
+                    quota_result.get("gemini_5h_percent"),
+                    quota_result.get("gemini_weekly_percent"),
+                )
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            min_percent = min(pct_dims) if pct_dims else 100
             if min_percent <= 0 or quota_result["status"] == "EXHAUSTED":
-                quota_result["status"] = "EXHAUSTED"
-            elif min_percent < 15:
                 quota_result["status"] = "EXHAUSTED"
             elif min_percent < 40 or quota_result["status"] == "LOW":
                 quota_result["status"] = "LOW"
@@ -1625,7 +1935,7 @@ class AccountPoolManager:
     # ------------------------------------------------------------------
     @staticmethod
     def _compute_account_quota_score(acc: Dict[str, Any]) -> float:
-        """计算账号健康与配额剩余综合得分用于自动排序 (高配额在前，失效/耗尽在后)"""
+        """计算账号健康与配额剩余综合得分用于自动排序 (高配额在前，失效/耗尽在后；忽略为 None 的未知维度)"""
         quota = acc.get("quota") or {}
         status = quota.get("status", "HEALTHY")
 
@@ -1634,21 +1944,33 @@ class AccountPoolManager:
         if status == "ERROR":
             return -500.0
 
-        c5h = quota.get("claude_5h_percent", quota.get("five_hour_percent", 100))
-        cW = quota.get("claude_weekly_percent", quota.get("weekly_percent", 100))
-        g5h = quota.get("gemini_5h_percent", quota.get("five_hour_percent", 100))
-        gW = quota.get("gemini_weekly_percent", quota.get("weekly_percent", 100))
+        def _extract_pct(val: Any, fallback: Any = None) -> Optional[float]:
+            if val is not None and not isinstance(val, bool):
+                try:
+                    return float(val)
+                except (ValueError, TypeError):
+                    pass
+            if fallback is not None and not isinstance(fallback, bool):
+                try:
+                    return float(fallback)
+                except (ValueError, TypeError):
+                    pass
+            return None
 
-        try:
-            c5h = float(c5h) if c5h is not None else 100.0
-            cW = float(cW) if cW is not None else 100.0
-            g5h = float(g5h) if g5h is not None else 100.0
-            gW = float(gW) if gW is not None else 100.0
-        except (ValueError, TypeError):
-            c5h, cW, g5h, gW = 100.0, 100.0, 100.0, 100.0
+        c5h = _extract_pct(quota.get("claude_5h_percent"), quota.get("five_hour_percent"))
+        cW = _extract_pct(quota.get("claude_weekly_percent"), quota.get("weekly_percent"))
+        g5h = _extract_pct(quota.get("gemini_5h_percent"), quota.get("five_hour_percent"))
+        if "gemini_weekly_percent" in quota or quota.get("gemini_weekly_available") is False:
+            gW = _extract_pct(quota.get("gemini_weekly_percent"), None)
+        else:
+            gW = _extract_pct(None, quota.get("weekly_percent"))
 
-        min_pct = min(c5h, cW, g5h, gW)
-        avg_pct = (c5h + cW + g5h + gW) / 4.0
+        dims = [v for v in (c5h, cW, g5h, gW) if v is not None]
+        if not dims:
+            dims = [100.0]
+
+        min_pct = min(dims)
+        avg_pct = sum(dims) / float(len(dims))
 
         if status == "EXHAUSTED" or min_pct <= 0:
             score = avg_pct * 0.05
@@ -1706,14 +2028,18 @@ class AccountPoolManager:
             # 格式化上次刷新时间与保持真实状态
             quota = dict(acc_copy.get("quota", {}))
             if quota.get("status") == "SYNCING":
-                # 启动读取缓存时若残留临时 SYNCING 标记，自动平滑恢复为真实状态
-                min_pct = min(
-                    quota.get("claude_5h_percent", 100),
-                    quota.get("claude_weekly_percent", 100),
-                    quota.get("gemini_5h_percent", 100),
-                    quota.get("gemini_weekly_percent", 100)
-                )
-                if min_pct <= 0 or min_pct < 15:
+                # 启动读取缓存时若残留临时 SYNCING 标记，自动平滑恢复为真实状态（忽略为 None 的未知维度）
+                pct_candidates = [
+                    v for v in (
+                        quota.get("claude_5h_percent"),
+                        quota.get("claude_weekly_percent"),
+                        quota.get("gemini_5h_percent"),
+                        quota.get("gemini_weekly_percent"),
+                    )
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                ]
+                min_pct = min(pct_candidates) if pct_candidates else 100
+                if min_pct <= 0:
                     quota["status"] = "EXHAUSTED"
                 elif min_pct < 40:
                     quota["status"] = "LOW"
@@ -1838,8 +2164,8 @@ class AccountPoolManager:
 
         # 获取额度数据
         quota_data = self.fetch_account_quota_data(access_token)
-
-        # 检查账号池是否已存在（加锁重载防覆盖并发修改；占位邮箱不按 email 误合并）
+        if real_email and isinstance(quota_data, dict):
+            self._enrich_quota_with_local_ls(quota_data, real_email)
         with self._pool_io_lock:
             self.load_pool()
             account_id = None
@@ -2050,6 +2376,8 @@ class AccountPoolManager:
 
         # 获取额度数据
         quota_data = self.fetch_account_quota_data(access_token)
+        if real_email and isinstance(quota_data, dict):
+            self._enrich_quota_with_local_ls(quota_data, real_email)
 
         # 查找或创建（占位邮箱不按 email 误覆盖他人账号）
         with self._pool_io_lock:
@@ -2711,6 +3039,10 @@ class AccountPoolManager:
             # 临时网络/5xx 异常：绝不用默认 Free/ERROR 覆盖原 Pro/Ultra 套餐与配额
             return False, prev_q, f"额度接口临时异常，已保留上次状态 ({quota.get('error', '')})"
 
+        # 若为当前本地 language_server 正在运行的活跃账号，零外网开销补全精确 Gemini & Claude 5h/周限
+        if isinstance(quota, dict) and quota.get("status") not in ("EXPIRED", "ERROR", "FORBIDDEN"):
+            self._enrich_quota_with_local_ls(quota, target_acc.get("email"))
+
         if not need_inference and prev_verified_at and "inference_verified_at" not in quota:
             quota["inference_verified_at"] = prev_verified_at
         self._update_account_fields_locked(account_id, token_updates=tok, quota=quota)
@@ -2894,6 +3226,8 @@ class AccountPoolManager:
 
         # 获取配额
         quota_data = self.fetch_account_quota_data(access_token)
+        if real_email and isinstance(quota_data, dict):
+            self._enrich_quota_with_local_ls(quota_data, real_email)
 
         # 查重保存（加锁重载防覆盖并发修改；占位邮箱不按 email 误合并）
         with self._pool_io_lock:
